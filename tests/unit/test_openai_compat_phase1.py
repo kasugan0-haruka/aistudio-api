@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 
 from aistudio_api.api import routes_openai
 from aistudio_api.api.app import app
@@ -764,3 +764,218 @@ def test_functions_named_choice_and_response_formats(kind):
         len(declarations) == 1
         and norm.function_name_map[declarations[0][0]] == names[0]
     )
+
+
+async def test_search_signature_carriers_keep_raw_indices_and_visible_offsets(
+    api, upstream
+):
+    text = "😀中文"
+    metadata = {
+        **META,
+        "groundingSupports": [
+            {"segment": segment, "groundingChunkIndices": [0]}
+            for segment in [
+                {"endIndex": 4},
+                {"startIndex": 4, "endIndex": 10, "text": text[1:]},
+                {"partIndex": 2, "startIndex": 4, "endIndex": 7},
+                {"partIndex": 1, "endIndex": 4},
+                {"endIndex": 2},
+                {"endIndex": 4, "text": "wrong"},
+            ]
+        ],
+    }
+    cand = Candidate(
+        parts=[
+            CandidatePart("standalone_signature", thought_signature="a"),
+            CandidatePart("standalone_signature", thought_signature="b"),
+            CandidatePart("text", text=text),
+            CandidatePart("standalone_signature", has_text=True, thought_signature="c"),
+        ],
+        finish_reason=1,
+        grounding_metadata=metadata,
+    )
+    upstream.generate_content = AsyncMock(return_value=ModelOutput(candidates=[cand]))
+    upstream.stream_generate_content = events(
+        ("thought_signature", ThoughtSignatureEvent("a", standalone=True)),
+        ("thought_signature", ThoughtSignatureEvent("b", standalone=True)),
+        ("body", text[0]),
+        ("body", text[1:]),
+        (
+            "thought_signature",
+            ThoughtSignatureEvent("c", standalone=True, empty_text_carrier=True),
+        ),
+        ("grounding_metadata", metadata),
+        ("finish_reason", 1),
+    )
+    plain = (await api.post(CHAT, json=PAYLOAD)).json()
+    refs = plain["choices"][0]["message"]["annotations"]
+    assert [
+        (r["url_citation"]["start_index"], r["url_citation"]["end_index"]) for r in refs
+    ] == [(0, 1), (1, 3), (1, 2)]
+    chunks = frames(await api.post(CHAT, json={**PAYLOAD, "stream": True}))
+    assert chunks[-2]["choices"][0]["delta"]["annotations"] == refs
+
+
+def test_citation_fallback_requires_matching_text_for_nonempty_part():
+    parts = [{"text": "a"}, {"text": "bc"}]
+    metadata = {
+        **META,
+        "groundingSupports": [
+            {"segment": seg, "groundingChunkIndices": [0]}
+            for seg in [
+                {"partIndex": 1, "endIndex": 1, "text": "a"},
+                {"endIndex": 3},
+                {"partIndex": 1, "endIndex": 1},
+            ]
+        ],
+    }
+    refs = openai_annotations(metadata, parts)
+    assert [r["url_citation"]["start_index"] for r in refs] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "mime,fmt", [("audio/mpeg", "mp3"), ("Audio/X-WAV; rate=8000", "wav")]
+)
+async def test_audio_is_structured_in_both_modes(api, upstream, mime, fmt):
+    audio = GeneratedImage(mime, b"a", 1)
+    upstream.generate_content = AsyncMock(
+        return_value=ModelOutput(
+            candidates=[
+                Candidate(parts=[CandidatePart("image", image=audio)], finish_reason=1)
+            ]
+        )
+    )
+    upstream.stream_generate_content = events(("images", [audio]), ("finish_reason", 1))
+    msg = (await api.post(CHAT, json=PAYLOAD)).json()["choices"][0]["message"]
+    assert msg["content"] is None
+    assert msg["audio"].pop("id").startswith("audio_")
+    chunks = frames(await api.post(CHAT, json={**PAYLOAD, "stream": True}))
+    delta = chunks[0]["choices"][0]["delta"]
+    assert "content" not in delta
+    assert msg["audio"] == delta["audio"] == {"data": "YQ==", "format": fmt}
+
+
+@pytest.mark.parametrize("prefix", ["v1", "v1beta"])
+async def test_native_clean_response_and_usage_fallback(api, upstream, prefix):
+    usage = {**USAGE, "total_tokens": 0, "tool_use_prompt_tokens": 2}
+    upstream.generate_content = AsyncMock(
+        return_value=ModelOutput(
+            candidates=[Candidate(text="ok", finish_reason=1)], usage=usage
+        )
+    )
+    response = await api.post(
+        f"/{prefix}/models/{MODEL}:generateContent",
+        json={"contents": [{"parts": [{"text": "hello"}]}]},
+    )
+    payload = response.json()
+    assert payload["candidates"][0]["content"]["parts"] == [{"text": "ok"}]
+    assert payload["usageMetadata"] == {
+        "promptTokenCount": 4,
+        "candidatesTokenCount": 3,
+        "thoughtsTokenCount": 3,
+        "toolUsePromptTokenCount": 2,
+        "totalTokenCount": 12,
+    }
+    chat = (await api.post(CHAT, json=PAYLOAD)).json()
+    assert chat["usage"]["completion_tokens"] == 6
+
+
+async def test_native_stream_rejects_empty_contents_before_opening(api, upstream):
+    res = await api.post(
+        f"/v1beta/models/{MODEL}:streamGenerateContent", json={"contents": []}
+    )
+    assert res.status_code == 400 and "contents" in res.text
+    upstream.prepare_request.assert_not_called()
+
+
+async def test_unclosed_thought_is_literal_when_thoughts_hidden(api, upstream):
+    text = "  <thought>  example  "
+    chunk = [[[[[[None, text]], "model"], 1]]]
+    output = parse_text_output(json.dumps([[chunk]]))
+    upstream.generate_content = AsyncMock(return_value=output)
+    res = await api.post(CHAT, json={**PAYLOAD, "include_thoughts": False})
+    assert res.json()["choices"][0]["message"]["content"] == text
+
+
+async def test_flash_missing_terminal_is_transport_error(monkeypatch, upstream):
+    upstream.generate_content = AsyncMock(
+        return_value=ModelOutput(
+            candidates=[Candidate(text="partial", finish_reason=None)]
+        )
+    )
+    monkeypatch.setattr(
+        service, "handle_attempt_exception", AsyncMock(return_value=False)
+    )
+    model = "gemini-3.8-flash"
+    with pytest.raises(TransportError, match="terminal finish_reason"):
+        await service._do_generate_content(
+            model, openai_request_to_gemini(PAYLOAD, model), upstream
+        )
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        {"type": "function", "function": {"name": "missing"}},
+        {"type": "wrong", "function": {"name": "fn"}},
+        {"type": "function", "function": {"name": 1}},
+        {"name": "fn"},
+    ],
+)
+async def test_bad_specific_choice_is_400(api, upstream, choice):
+    res = await api.post(
+        CHAT,
+        json={
+            **PAYLOAD,
+            "tool_choice": choice,
+            "tools": [{"type": "function", "function": {"name": "fn"}}],
+        },
+    )
+    assert res.status_code == 400
+    upstream.prepare_request.assert_not_called()
+
+
+def test_specific_choice_and_empty_safety_settings_preserved():
+    norm = normalize(
+        tool_choice={"type": "function", "function": {"name": "fn"}},
+        tools=[{"type": "function", "function": {"name": n}} for n in ["fn", "other"]],
+        safetySettings=[],
+    )
+    assert [fn[0] for fn in wire(norm)[TopLevelIndex.TOOLS][0][1]] == ["fn"]
+    assert (
+        json.loads(
+            encode_request_body(
+                model=norm.model,
+                contents=norm.contents,
+                safety_settings=norm.safety_settings,
+            )
+        )[2]
+        == []
+    )
+
+
+async def test_native_disconnect_cancels_before_keepalive(monkeypatch, upstream):
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    async def generate(*args):
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(service, "_do_generate_content", generate)
+    request = MagicMock()
+    request.is_disconnected = AsyncMock(return_value=True)
+    res = await asyncio.wait_for(
+        service.handle_gemini_generate_content(
+            MODEL,
+            openai_request_to_gemini(PAYLOAD, MODEL),
+            upstream,
+            stream=False,
+            request=request,
+        ),
+        1,
+    )
+    assert isinstance(res, Response) and res.status_code == 499
+    assert started.is_set() and closed.is_set()

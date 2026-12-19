@@ -45,14 +45,19 @@ def to_gemini_usage_metadata(
     reasoning_tokens = _coerce_usage_int(completion_details.get("reasoning_tokens"))
     visible_tokens = _coerce_usage_int(completion_details.get("visible_tokens"))
     completion_tokens = _coerce_usage_int(usage.get("completion_tokens"))
-    if completion_tokens == 0:
-        completion_tokens = visible_tokens + reasoning_tokens
-    candidates_tokens = completion_tokens
+    if completion_details.get("visible_tokens") is not None:
+        candidates_tokens = visible_tokens
+    elif completion_tokens >= reasoning_tokens > 0:
+        candidates_tokens = completion_tokens - reasoning_tokens
+    else:
+        candidates_tokens = completion_tokens
     prompt_tokens = _coerce_usage_int(usage.get("prompt_tokens"))
     tool_tokens = _coerce_usage_int(usage.get("tool_use_prompt_tokens"))
     total_tokens = _coerce_usage_int(usage.get("total_tokens"))
     if total_tokens == 0:
-        total_tokens = prompt_tokens + candidates_tokens + tool_tokens
+        total_tokens = (
+            prompt_tokens + candidates_tokens + reasoning_tokens + tool_tokens
+        )
     raw_cached = usage.get("cached_tokens")
     cached_tokens = (
         _coerce_usage_int(raw_cached)

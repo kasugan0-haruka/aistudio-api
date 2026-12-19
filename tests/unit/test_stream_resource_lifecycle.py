@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from starlette.requests import ClientDisconnect
 
 from aistudio_api.api.schemas import GeminiGenerateContentRequest
+from aistudio_api.api.sse import iter_events_with_keepalive
 from aistudio_api.application import api_service_gemini as gemini
 from aistudio_api.infrastructure.gateway.client import AIStudioClient, PreparedRequest
 from aistudio_api.infrastructure.gateway.session import SessionContext
@@ -318,4 +319,25 @@ async def test_stream_iterator_close_awaits_inner_generator_finally(monkeypatch)
     assert isinstance(iterator, AsyncGenerator)
     await iterator.__anext__()
     await iterator.aclose()
+    assert closed.is_set()
+
+
+@pytest.mark.parametrize("idle", [False, True])
+async def test_keepalive_close_drains_read_before_closing_source(idle):
+    closed = asyncio.Event()
+
+    async def source():
+        try:
+            if idle:
+                await asyncio.Event().wait()
+            yield ("body", "ok")
+        finally:
+            await asyncio.sleep(0)
+            closed.set()
+
+    events = iter_events_with_keepalive(source(), interval=0.01)
+    first = await anext(events)
+    assert first == (("_keepalive", None) if idle else ("body", "ok"))
+    assert not closed.is_set()
+    await events.aclose()
     assert closed.is_set()

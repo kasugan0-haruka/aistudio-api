@@ -193,7 +193,9 @@ class InlineThought:
             return parts
         text = "".join(p.text for p in parts).lstrip()
         opening = next(o for o, c in self._pairs if c == self.closing)
-        thought, _, body = text[len(opening) :].partition(self.closing)
+        thought, sep, body = text[len(opening) :].partition(self.closing)
+        if not sep:
+            return parts
         thought = thought.strip()
         body = body.lstrip("\r\n ")
         # Only the frame containing the body can sign it.

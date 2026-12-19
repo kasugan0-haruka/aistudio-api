@@ -183,9 +183,20 @@ loop:
 					break
 				}
 			} else {
+				// The next input line can cancel this send before its goroutine runs.
+				var reqCtx context.Context
+				var reqCancel context.CancelFunc
+				if req.Method == "rpc.send" {
+					reqCtx, reqCancel = context.WithCancel(ipcCtx)
+					registerCancel(req.ID, reqCancel)
+				}
 				select {
 				case sem <- struct{}{}:
 				case <-ipcCtx.Done():
+					if reqCancel != nil {
+						unregisterCancel(req.ID)
+						reqCancel()
+					}
 					break loop
 				}
 				wg.Add(1)
@@ -208,6 +219,10 @@ loop:
 							_ = writeLine(resp)
 						}
 					case "rpc.send":
+						defer func() {
+							unregisterCancel(r.ID)
+							reqCancel()
+						}()
 						var sendReq SendRequest
 						if len(r.Params) == 0 {
 							if ipcCtx.Err() == nil {
@@ -218,7 +233,7 @@ loop:
 								_ = writeLine(ipcResponse{ID: r.ID, OK: false, Error: "invalid send params: " + paramErr.Error()})
 							}
 						} else {
-							handleSendRPC(ipcCtx, r.ID, pool, sendReq, writeLine, registerCancel, unregisterCancel)
+							handleSendRPC(reqCtx, r.ID, pool, sendReq, writeLine)
 						}
 					default:
 						if ipcCtx.Err() == nil {

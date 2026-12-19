@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncGenerator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from anyio import CancelScope
 from fastapi.responses import StreamingResponse
@@ -228,38 +228,38 @@ def format_sse_error(exc: Exception) -> str:
     )
 
 
+_Event = TypeVar("_Event")
+
+
 async def iter_events_with_keepalive(
-    events: AsyncGenerator[tuple[str, object | None], None],
+    events: AsyncGenerator[_Event, None],
     *,
     interval: float = SSE_KEEPALIVE_INTERVAL,
-) -> AsyncGenerator[tuple[str, object | None], None]:
-    """Yield upstream events while emitting keepalive ticks on long silent pauses."""
-    it = events.__aiter__()
+) -> AsyncGenerator[_Event | tuple[Literal["_keepalive"], None], None]:
+    """Yield keepalive ticks, keeping exactly one upstream read in flight."""
 
-    async def _next_event() -> tuple[str, object | None]:
-        return await it.__anext__()
+    async def read() -> _Event:
+        return await anext(events)
 
-    next_task: asyncio.Task[tuple[str, object | None]] | None = None
+    next_task: asyncio.Task[_Event] | None = None
     try:
         while True:
             if next_task is None:
-                next_task = asyncio.create_task(_next_event())
-            try:
-                item = await asyncio.wait_for(
-                    asyncio.shield(next_task), timeout=interval
-                )
-                next_task = None
-                yield item
-            except TimeoutError:
-                if next_task.done():
-                    next_task = None
-                    raise
+                next_task = asyncio.create_task(read())
+            done, _ = await asyncio.wait([next_task], timeout=interval)
+            if not done:
                 yield ("_keepalive", None)
+                continue
+            try:
+                item = next_task.result()
             except StopAsyncIteration:
-                next_task = None
                 break
+            next_task = None
+            yield item
     finally:
-        if next_task is not None:
-            if not next_task.done():
+        with CancelScope(shield=True):
+            if next_task is not None:
                 next_task.cancel()
-            await asyncio.gather(next_task, return_exceptions=True)
+                await asyncio.gather(next_task, return_exceptions=True)
+            if hasattr(events, "aclose"):
+                await events.aclose()

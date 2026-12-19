@@ -19,6 +19,7 @@ from aistudio_api.api.sse import (
     RequestStreamingResponse,
     close_generation_task,
     format_sse_json,
+    iter_events_with_keepalive,
 )
 from aistudio_api.api.state import RuntimeState
 from aistudio_api.application.api_service_gemini import (
@@ -108,21 +109,14 @@ async def _stream(
 ) -> AsyncGenerator[str, None]:
     converter = ChatCompletion(model, stream=True, include_usage=include_usage)
     # The internal Gemini formatter yields one complete SSE frame at a time.
-    async with aclosing(source):
-        pending: asyncio.Task[str] | None = None
+    async with aclosing(
+        iter_events_with_keepalive(source, interval=SSE_KEEPALIVE_INTERVAL)
+    ) as frames:
         try:
-            while True:
-                if pending is None:
-                    pending = asyncio.create_task(anext(source))
-                ready, _ = await asyncio.wait([pending], timeout=SSE_KEEPALIVE_INTERVAL)
-                if not ready:
+            async for frame in frames:
+                if isinstance(frame, tuple):
                     yield ": keepalive\n\n"
                     continue
-                try:
-                    frame = pending.result()
-                except StopAsyncIteration:
-                    break
-                pending = None
                 if frame.startswith(":"):
                     yield frame
                     continue
@@ -132,10 +126,6 @@ async def _stream(
         except Exception as exc:
             code, msg, _ = classify_gemini_error_payload(exc)
             yield "data: " + format_sse_json(openai_error(code, msg)) + "\n\n"
-        finally:
-            if pending is not None:
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
     yield "data: [DONE]\n\n"
 
 

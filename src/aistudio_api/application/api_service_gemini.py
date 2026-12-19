@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from aistudio_api.api.response_models import (
@@ -70,7 +70,6 @@ from aistudio_api.domain.errors import (
     SessionExpiredError,
     TransportError,
 )
-from aistudio_api.infrastructure.config import is_gemini4_model
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.session import SessionContext
 from aistudio_api.infrastructure.gateway.wire_parser import (
@@ -171,9 +170,11 @@ async def _do_generate_content(
                 raise EmptyOutputError(
                     f"Upstream returned no visible output (finish_reason={raw_fr!r})"
                 )
-            if is_gemini4_model(
-                normalized.model
-            ) and not is_terminal_wire_finish_reason(raw_fr):
+            if (
+                not cand.prompt_feedback
+                and final_fr not in BLOCKED_REASONS
+                and not is_terminal_wire_finish_reason(raw_fr)
+            ):
                 raise TransportError(
                     f"Non-streaming response ended without a terminal finish_reason (got {raw_fr!r})"
                 )
@@ -298,12 +299,20 @@ def _build_gemini_streaming_response(
     )
 
 
+async def _watch_disconnect(request: Request) -> None:
+    while True:
+        if await request.is_disconnected():
+            return
+        await asyncio.sleep(0.2)
+
+
 async def handle_gemini_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient,
     *,
     stream: bool,
+    request: Request | None = None,
 ):
     if stream:
         return _build_gemini_streaming_response(
@@ -311,7 +320,21 @@ async def handle_gemini_generate_content(
         )
     gen_task = asyncio.create_task(_do_generate_content(model_path, req, client))
     try:
-        return await asyncio.wait_for(asyncio.shield(gen_task), timeout=10.0)
+        if request is None:
+            return await asyncio.wait_for(asyncio.shield(gen_task), timeout=10.0)
+        watcher = asyncio.create_task(_watch_disconnect(request))
+        try:
+            done, _ = await asyncio.wait_for(
+                asyncio.wait((gen_task, watcher), return_when=asyncio.FIRST_COMPLETED),
+                timeout=10.0,
+            )
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+        if watcher in done:
+            await close_generation_task(gen_task)
+            return Response(status_code=499)
+        return gen_task.result()
     except asyncio.CancelledError:
         await close_generation_task(gen_task)
         raise

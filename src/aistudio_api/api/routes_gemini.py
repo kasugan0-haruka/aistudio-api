@@ -55,13 +55,16 @@ def _expand_cached_request(
 
 @router.post(
     "/v1beta/{model_path:path}:generateContent",
+    response_model_exclude_none=True,
     response_model=GeminiGenerateContentResponse,
 )
 @router.post(
     "/v1/{model_path:path}:generateContent",
+    response_model_exclude_none=True,
     response_model=GeminiGenerateContentResponse,
 )
 async def generate_content(
+    request: Request,
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient = Depends(get_client),
@@ -69,7 +72,7 @@ async def generate_content(
     logger.debug("收到 generateContent 请求: model=%s", model_path)
     expanded_req, cached_tokens = _expand_cached_request(req)
     res = await handle_gemini_generate_content(
-        model_path, expanded_req, client, stream=False
+        model_path, expanded_req, client, stream=False, request=request
     )
     if (
         cached_tokens is not None
@@ -97,10 +100,12 @@ async def stream_generate_content(
 
 @router.post(
     "/v1beta/{model_path:path}:countTokens",
+    response_model_exclude_none=True,
     response_model=GeminiCountTokensResponse,
 )
 @router.post(
     "/v1/{model_path:path}:countTokens",
+    response_model_exclude_none=True,
     response_model=GeminiCountTokensResponse,
 )
 async def count_tokens(
@@ -133,10 +138,12 @@ async def count_tokens(
 
 @router.post(
     "/v1beta/decisions",
+    response_model_exclude_none=True,
     response_model=GeminiCreateDecisionResponse,
 )
 @router.post(
     "/v1/decisions",
+    response_model_exclude_none=True,
     response_model=GeminiCreateDecisionResponse,
 )
 async def create_decision(

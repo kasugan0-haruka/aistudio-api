@@ -127,13 +127,11 @@ func handleMintProof(ctx context.Context, pool *WorkerPool, req MintRequest) ipc
 }
 
 func handleSendRPC(
-	ctx context.Context,
+	reqCtx context.Context,
 	reqID uint64,
 	pool *WorkerPool,
 	req SendRequest,
 	writeLine func(ipcResponse) error,
-	registerCancel func(uint64, context.CancelFunc),
-	unregisterCancel func(uint64),
 ) {
 	fail := func(msg string) {
 		var err error
@@ -166,14 +164,10 @@ func handleSendRPC(
 		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	registerCancel(reqID, cancel)
-	defer func() {
-		unregisterCancel(reqID)
-		cancel()
-	}()
+	timeoutCtx, timeoutCancel := context.WithTimeout(reqCtx, timeout)
+	defer timeoutCancel()
 
-	prepCtx, prepCancel := context.WithTimeout(reqCtx, 90*time.Second)
+	prepCtx, prepCancel := context.WithTimeout(timeoutCtx, 90*time.Second)
 	lease, err := pool.AcquireWorker(prepCtx, req.Cookies, authUser, req.Model, req.Proxy)
 	if err != nil {
 		prepCancel()
@@ -222,7 +216,7 @@ func handleSendRPC(
 
 	sendReq := aistudio.ProtectedRequest{
 		URL:        req.URL,
-		Headers:    mergeSendHeaders(reqCtx, worker, prepared.Headers, req.Headers, req.G1Tier),
+		Headers:    mergeSendHeaders(timeoutCtx, worker, prepared.Headers, req.Headers, req.G1Tier),
 		Body:       prepared.Body,
 		Prompt:     bindingPrompt,
 		PagePrompt: prepared.PagePrompt,
@@ -231,7 +225,7 @@ func handleSendRPC(
 		Model:      req.Model,
 	}
 
-	resp, err := worker.SendProtected(reqCtx, sendReq)
+	resp, err := worker.SendProtected(timeoutCtx, sendReq)
 	lease.Release()
 	if err != nil {
 		fail(err.Error())

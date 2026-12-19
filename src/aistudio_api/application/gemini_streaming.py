@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 
+from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
 from aistudio_api.api.schemas import GeminiGenerateContentRequest
@@ -106,7 +107,9 @@ class _ThoughtSignatureBuffer:
                 self.value.empty_text_carrier
                 and event_type in ("tool_calls", "candidate_part")
             )
-            if incompatible_affinity:
+            if incompatible_affinity or (
+                self.value.standalone and event_type == "body"
+            ):
                 sig_chunk = self.flush(
                     model_version=model_version, response_id=response_id
                 )
@@ -154,7 +157,7 @@ async def _iter_single_stream_attempt(
     state: _StreamAttemptState,
     stream_start_time: float,
 ) -> AsyncGenerator[str, None]:
-    async for event_type, text in iter_events_with_keepalive(events):
+    async for event_type, text in events:
         if event_type == "_keepalive":
             yield ": keepalive\n\n"
             continue
@@ -333,8 +336,12 @@ def build_gemini_streaming_response(
     normalize_fn = normalize_request_fn or normalize_gemini_request
     handle_exc_fn = handle_exception_fn or handle_attempt_exception
 
+    try:
+        normalized = normalize_fn(req, model_path)
+    except ValueError as exc:
+        raise HTTPException(400, detail={"message": str(exc)}) from exc
+
     async def stream_with_retries() -> AsyncGenerator[str, None]:
-        normalized: NormalizedGeminiRequest | None = None
         request_ctx: SessionContext | None = None
         stream_start_time = time.perf_counter()
         try:
@@ -346,7 +353,6 @@ def build_gemini_streaming_response(
             max_retries = effective_max_retries()
             total_attempts = max_retries + AUTH_403_MAX_RETRIES
             ordinary_attempt = 0
-            normalized = normalize_fn(req, model_path)
 
             for stream_attempt in range(total_attempts):
                 if ordinary_attempt >= max_retries:
@@ -377,17 +383,21 @@ def build_gemini_streaming_response(
                     )
                     request_ctx = prepared.ctx or effective_ctx
                     auth_manager.current_prepared = prepared
-                    async with aclosing(
-                        client.stream_generate_content(
-                            model=normalized.model, prepared=prepared
-                        )
-                    ) as events:
-                        async for chunk in _iter_single_stream_attempt(
-                            events=events,
-                            normalized=normalized,
-                            state=state,
-                            stream_start_time=stream_start_time,
-                        ):
+                    source = client.stream_generate_content(
+                        model=normalized.model, prepared=prepared
+                    )
+                    async with (
+                        aclosing(iter_events_with_keepalive(source)) as events,
+                        aclosing(
+                            _iter_single_stream_attempt(
+                                events=events,
+                                normalized=normalized,
+                                state=state,
+                                stream_start_time=stream_start_time,
+                            )
+                        ) as chunks,
+                    ):
+                        async for chunk in chunks:
                             yield chunk
                     if (
                         not state.has_visible_output

@@ -181,10 +181,16 @@ def _history(payload: Obj) -> Obj:
 def _tools(payload: Obj) -> Obj:
     choice = payload.get("tool_choice", payload.get("function_call"))
     result: Obj = {}
+    name = None
     if choice is not None:
         if isinstance(choice, dict):
-            name = _object(choice.get("function")).get("name") or choice.get("name")
-            if not name:
+            if "tool_choice" in payload:
+                if choice.get("type") != "function":
+                    raise ValueError("Invalid tool_choice type")
+                name = _object(choice.get("function")).get("name")
+            else:
+                name = choice.get("name")
+            if not isinstance(name, str) or not name.strip():
                 raise ValueError("tool_choice requires a function name")
             config = {"mode": "ANY", "allowedFunctionNames": [name]}
         else:
@@ -204,6 +210,10 @@ def _tools(payload: Obj) -> Obj:
             declarations.append(tool["function"])
         else:
             raise ValueError("Unsupported tool declaration")
+    if name is not None and not any(
+        _object(fn).get("name") == name for fn in declarations
+    ):
+        raise ValueError("tool_choice names an undeclared function")
     tools: list[Obj] = []
     if declarations:
         if any(not _object(fn).get("name") for fn in declarations):
@@ -366,6 +376,7 @@ def openai_annotations(metadata: Obj, parts: list[Obj]) -> list[Obj]:
         if isinstance(text, str) and not part.get("thought"):
             visible[i] = (text.encode(), offset)
             offset += len(text)
+    full_visible = (b"".join(data for data, _ in visible.values()), 0)
     annotations: list[Obj] = []
     seen: set[tuple[str, str, int, int]] = set()
     for raw in _items(metadata.get("groundingSupports")):
@@ -376,20 +387,29 @@ def openai_annotations(metadata: Obj, parts: list[Obj]) -> list[Obj]:
         end = segment.get("endIndex")
         if (
             not isinstance(index, int)
-            or index not in visible
             or not isinstance(start, int)
             or not isinstance(end, int)
         ):
             continue
-        data, base = visible[index]
-        if not 0 <= start < end <= len(data):
-            continue
-        try:
-            fragment = data[start:end].decode()
-            lower = base + len(data[:start].decode())
-        except UnicodeDecodeError:
-            continue
-        if segment.get("text") and segment["text"] != fragment:
+        target = visible.get(index)
+        expected = segment.get("text")
+        targets = [target] if target else []
+        # Frame-local offsets can refer to the full answer after signature frames.
+        if full_visible[0] and (
+            expected or (index == 0 and not (target and target[0]))
+        ):
+            targets.append(full_visible)
+        for data, base in targets:
+            if not 0 <= start < end <= len(data):
+                continue
+            try:
+                fragment = data[start:end].decode()
+                lower = base + len(data[:start].decode())
+            except UnicodeDecodeError:
+                continue
+            if not expected or expected == fragment:
+                break
+        else:
             continue
         upper = lower + len(fragment)
         for slot in _items(support.get("groundingChunkIndices")):
@@ -441,7 +461,8 @@ def _tool_call(fn: Obj, sig: str | None) -> Obj:
 def _usage(metadata: Obj) -> Obj:
     return {
         "prompt_tokens": metadata.get("promptTokenCount", 0),
-        "completion_tokens": metadata.get("candidatesTokenCount", 0),
+        "completion_tokens": metadata.get("candidatesTokenCount", 0)
+        + metadata.get("thoughtsTokenCount", 0),
         "total_tokens": metadata.get("totalTokenCount", 0),
         "completion_tokens_details": {
             "reasoning_tokens": metadata.get("thoughtsTokenCount", 0)
@@ -486,7 +507,15 @@ class ChatCompletion:
             text = part.get("text") or ""
             media = part.get("inlineData")
             if media:
-                text += f"![media](data:{media['mimeType']};base64,{media['data']})"
+                mime = str(media.get("mimeType") or "")
+                if mime.lower().startswith("audio/"):
+                    fmt = mime.split("/", 1)[1].split(";", 1)[0].strip().lower()
+                    fmt = {"mpeg": "mp3", "x-wav": "wav"}.get(fmt, fmt)
+                    message["audio"] = {"data": media["data"], "format": fmt}
+                    if not self.stream:
+                        message["audio"]["id"] = f"audio_{uuid.uuid4().hex[:12]}"
+                else:
+                    text += f"![media](data:{mime};base64,{media['data']})"
             if file := part.get("fileData"):
                 text += file["fileUri"]
             if text:
@@ -502,7 +531,7 @@ class ChatCompletion:
                 self.parts.append(
                     {
                         "thought": thought,
-                        "text": None if thought else part.get("text"),
+                        "text": None if thought else part.get("text") or None,
                         "signed": bool(part.get("thoughtSignature")),
                     }
                 )
@@ -510,12 +539,7 @@ class ChatCompletion:
 
     def _citation_parts(self) -> list[Obj]:
         """Reassemble text deltas at the same boundaries as the Wire parser."""
-        supports = _items(self.grounding.get("groundingSupports"))
-        if all(
-            _object(_object(s).get("segment")).get("partIndex", 0) == 0
-            for s in supports
-        ) and all(part["text"] is not None for part in self.parts):
-            return [{"text": "".join(part["text"] for part in self.parts)}]
+        # Keep empty slots for raw partIndex, without merging signature carriers into text.
         result: list[Obj] = []
         texts: list[str] = []
         previous = None
