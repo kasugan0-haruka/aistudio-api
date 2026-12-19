@@ -4,6 +4,14 @@ from __future__ import annotations
 
 from .fallback_models import MODEL_CAPABILITY_NAMES
 
+_GENERATIVE_CODES = {1, 19, 20, 21, 22, 26, 37, 53, 59}
+_EMBEDDING_METHODS = {
+    "embedContent",
+    "batchEmbedContents",
+    "embedText",
+    "batchEmbedText",
+}
+
 # ListModels JSPB array slot indices
 _LM_ID = 0
 _LM_VERSION = 2
@@ -27,6 +35,11 @@ _LM_INTERACTION_BACKGROUND = 2
 _LM_INTERACTION_TARGET = 3
 _LM_INTERACTION_FALLBACK_MODEL = 5
 _LM_ACCESS_MODES = 82
+_LM_CONTINUED_OUTPUT_LIMIT = 85
+_LM_REQUIRES_PAID = 95
+
+# ListModels and GenerateContent use different XHIGH enum values.
+_LEVEL_NAMES = {1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "MINIMAL", 5: "XHIGH"}
 
 # ListModels capability IDs
 _CAP_VIDEO_GEN = 20
@@ -128,7 +141,14 @@ def _parse_raw_models(raw_data: object) -> list[dict[str, object]]:
         if not isinstance(item, list) or not item or not isinstance(item[0], str):
             continue
         raw_id = item[_LM_ID]  # e.g. "models/gemini-3.7-flash"
-        model_id = raw_id.replace("models/", "")
+        model_id = raw_id.removeprefix("models/")
+        if (
+            not raw_id.startswith("models/")
+            or not model_id
+            or "/" in model_id
+            or any(c.isspace() for c in model_id)
+        ):
+            continue
         version = (
             str(item[_LM_VERSION]).strip()
             if len(item) > _LM_VERSION
@@ -158,6 +178,7 @@ def _parse_raw_models(raw_data: object) -> list[dict[str, object]]:
             item[_LM_OUTPUT_TOKEN_LIMIT]
             if len(item) > _LM_OUTPUT_TOKEN_LIMIT
             and isinstance(item[_LM_OUTPUT_TOKEN_LIMIT], (int, float))
+            and not isinstance(item[_LM_OUTPUT_TOKEN_LIMIT], bool)
             else 0
         )
         methods = (
@@ -214,7 +235,24 @@ def _parse_raw_models(raw_data: object) -> list[dict[str, object]]:
                 default_thinking_level = t_cfg[_LM_THINKING_DEFAULT_LEVEL]
             if len(t_cfg) > _LM_THINKING_LEVELS:
                 thinking_levels = _extract_int_list(t_cfg[_LM_THINKING_LEVELS])
-        paid = bool(len(item) > _LM_PAID_FLAG and item[_LM_PAID_FLAG] == 2)
+        paid = (len(item) > _LM_PAID_FLAG and item[_LM_PAID_FLAG] == 2) or (
+            len(item) > _LM_REQUIRES_PAID
+            and isinstance(item[_LM_REQUIRES_PAID], int)
+            and item[_LM_REQUIRES_PAID] == 1
+        )
+        continued_limit = (
+            item[_LM_CONTINUED_OUTPUT_LIMIT]
+            if len(item) > _LM_CONTINUED_OUTPUT_LIMIT
+            else None
+        )
+        if (
+            not isinstance(continued_limit, int)
+            or isinstance(continued_limit, bool)
+            or continued_limit <= 0
+        ):
+            continued_limit = (
+                int(output_token_limit) if output_token_limit > 0 else None
+            )
         interaction_cfg = None
         if len(item) > _LM_INTERACTION_CONFIG and isinstance(
             item[_LM_INTERACTION_CONFIG], list
@@ -241,21 +279,17 @@ def _parse_raw_models(raw_data: object) -> list[dict[str, object]]:
             else []
         )
 
-        # 过滤支持内容生成、决策评估、实时语音或预测的模型
-        if not any(
-            m_str
-            in (
-                "generateContent",
-                "createDecision",
-                "bidiGenerateContent",
-                "predict",
-            )
-            or "generateContent" in m_str
-            or "createDecision" in m_str
-            for m_str in (str(m) for m in methods)
-        ) and not any(
-            kw in model_id
-            for kw in ("image", "veo", "lyria", "omni", "tts", "decision", "live")
+        interactions_only = (
+            interaction_cfg is not None
+            and interaction_cfg["target"] == 1
+            and "generateContent" not in supported_methods
+        )
+        methods_set = set(supported_methods)
+        if (
+            methods_set & _EMBEDDING_METHODS
+            and methods_set <= _EMBEDDING_METHODS | {"countTokens"}
+            and _GENERATIVE_CODES.isdisjoint(capability_codes)
+            and not interactions_only
         ):
             continue
         voices: list[str] = []
@@ -270,7 +304,8 @@ def _parse_raw_models(raw_data: object) -> list[dict[str, object]]:
                     voices.append(v_row[0].strip())
 
         is_image = (
-            _CAP_IMAGE_GEN in capability_codes
+            19 in capability_codes
+            or _CAP_IMAGE_GEN in capability_codes
             or "image" in model_id
             or "imagen" in model_id
         )
@@ -281,7 +316,8 @@ def _parse_raw_models(raw_data: object) -> list[dict[str, object]]:
             or "video" in model_id
         )
         is_audio = (
-            _CAP_AUDIO_MUSIC in capability_codes
+            22 in capability_codes
+            or _CAP_AUDIO_MUSIC in capability_codes
             or _CAP_AUDIO_TTS in capability_codes
             or "lyria" in model_id
             or "tts" in model_id
@@ -310,12 +346,10 @@ def _parse_raw_models(raw_data: object) -> list[dict[str, object]]:
                 "category": category,
                 "inputTokenLimit": int(input_token_limit),
                 "outputTokenLimit": int(output_token_limit),
-                "supportedGenerationMethods": supported_methods
-                or [
-                    "generateContent",
-                    "countTokens",
-                    "createCachedContent",
-                ],
+                "supportedGenerationMethods": supported_methods,
+                "interactions_only": interactions_only,
+                "continuedOutputTokenLimit": continued_limit,
+                "requiresPaidPlan": paid,
                 "temperature": temperature,
                 "topP": top_p,
                 "topK": top_k,
@@ -324,7 +358,10 @@ def _parse_raw_models(raw_data: object) -> list[dict[str, object]]:
                 "capabilities": capabilities,
                 "capabilityCodes": capability_codes,
                 "defaultThinkingLevel": default_thinking_level,
-                "thinkingLevels": thinking_levels,
+                "thinkingLevels": [
+                    _LEVEL_NAMES[c] for c in thinking_levels if c in _LEVEL_NAMES
+                ],
+                "thinkingLevelCodes": thinking_levels,
                 "paid": paid,
                 "accessModes": access_modes,
                 "interactionConfig": interaction_cfg,

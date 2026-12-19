@@ -11,8 +11,28 @@ def _build_client() -> httpx.AsyncClient:
     )
 
 
+@pytest.fixture
+def discovered_model(monkeypatch):
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    row = [
+        "models/gemini-3.7-flash",
+        None,
+        None,
+        "Flash",
+        None,
+        1000,
+        500,
+        ["generateContent"],
+    ]
+    monkeypatch.setattr(
+        model_discovery, "_cached_models", model_discovery._parse_raw_models([[row]])
+    )
+    monkeypatch.setattr(model_discovery, "_last_fetched_at", float("inf"))
+
+
 @pytest.mark.asyncio
-async def test_list_models_returns_gemini_format(monkeypatch):
+async def test_list_models_returns_gemini_format(monkeypatch, discovered_model):
     monkeypatch.setattr(settings, "api_keys", frozenset())
     async with _build_client() as client:
         response = await client.get("/v1beta/models")
@@ -30,7 +50,7 @@ async def test_list_models_returns_gemini_format(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_get_single_model_returns_model_object(monkeypatch):
+async def test_get_single_model_returns_model_object(monkeypatch, discovered_model):
     monkeypatch.setattr(settings, "api_keys", frozenset())
     async with _build_client() as client:
         response = await client.get("/v1beta/models/gemini-3.7-flash")

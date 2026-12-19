@@ -8,22 +8,17 @@ def supports_long_output_capability(model: str | None) -> bool:
     if not model:
         return False
     clean = model.strip().removeprefix("models/").lower()
-    try:
-        from .model_discovery import model_discovery
+    from .model_discovery import model_discovery
 
-        info = model_discovery.get_cached_model_info(clean)
-        if info:
-            codes = info.get("capabilityCodes")
-            if isinstance(codes, list) and 91 in codes:
-                return True
-            caps = info.get("capabilities")
-            if isinstance(caps, list) and "output_continuation" in caps:
-                return True
-    except Exception:
-        pass
+    info = model_discovery.get_cached_model_info(clean)
+    if info is not None:
+        codes = info.get("capabilityCodes")
+        if isinstance(codes, list):
+            return 91 in codes
+        caps = info.get("capabilities")
+        return isinstance(caps, list) and "output_continuation" in caps
     return any(
-        token in clean
-        for token in ("carbon", "hydrogen", "helium", "neon", "gemini-4")
+        token in clean for token in ("carbon", "hydrogen", "helium", "neon", "gemini-4")
     )
 
 

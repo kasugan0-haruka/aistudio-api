@@ -1,8 +1,11 @@
-"""Streaming workflow for chat completions with Gemini 4 output_continuation support."""
+"""Streaming workflow for chat completions with strict Wire framing and output continuation."""
 
 from __future__ import annotations
 
+import asyncio
 import codecs
+import math
+import os
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
@@ -14,20 +17,18 @@ from aistudio_api.domain.errors import (
     is_html_payload,
     is_login_redirect_payload,
 )
-from aistudio_api.domain.models import ThoughtSignatureEvent
-from aistudio_api.infrastructure.config import is_gemini4_model
-from aistudio_api.infrastructure.gateway.builtin_tools import (
-    supports_long_output_capability,
-)
+from aistudio_api.domain.models import CandidatePart, ThoughtSignatureEvent
 from aistudio_api.infrastructure.gateway.client import PreparedRequest
 from aistudio_api.infrastructure.gateway.continuation import (
-    MAX_CONTINUATION_ROUNDS,
-    build_continuation_body,
+    OutputContinuation,
     merge_continuation_usage,
-    should_continue_output,
 )
+from aistudio_api.infrastructure.gateway.grounding_parser import GroundingMetadata
+from aistudio_api.infrastructure.gateway.model_defaults import resolve_model_defaults
+from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from aistudio_api.infrastructure.gateway.session import GatewaySession
 from aistudio_api.infrastructure.gateway.stream_parser import (
+    MAX_CHUNK_BYTES,
     IncrementalJSONStreamParser,
 )
 from aistudio_api.infrastructure.gateway.wire_parser import (
@@ -36,11 +37,123 @@ from aistudio_api.infrastructure.gateway.wire_parser import (
     is_upstream_policy_block_text,
     parse_response_chunk,
 )
-from aistudio_api.infrastructure.gateway.wire_spec import WIRE_FINISH_REASON_CONTINUING
-from aistudio_api.infrastructure.gateway.wire_usage_parser import parse_chunk_usage
+from aistudio_api.infrastructure.gateway.wire_usage_parser import (
+    merge_round_usage,
+    parse_chunk_usage,
+)
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("streaming")
+
+
+def _first_byte_timeout(model: str) -> float | None:
+    info = model_discovery.get_cached_model_info(model)
+    if info:
+        codes = info.get("capabilityCodes")
+        if isinstance(codes, list) and any(
+            c in codes for c in (19, 20, 21, 22, 37, 53)
+        ):
+            return None
+        if any(
+            info.get(key)
+            for key in ("is_image_model", "is_video_model", "is_audio_model")
+        ):
+            return None
+    elif resolve_model_defaults(model).is_image_model or any(
+        token in model.lower()
+        for token in ("image", "veo", "video", "omni", "tts", "lyria", "audio")
+    ):
+        return None
+    try:
+        seconds = float(os.getenv("AISTUDIO_FIRST_BYTE_TIMEOUT", "90"))
+    except ValueError:
+        return 90.0
+    if not math.isfinite(seconds) or seconds < 0:
+        return 90.0
+    return seconds or None
+
+
+class _InlineThought:
+    """Split an initial inline thought, keeping each signature with its carrier."""
+
+    _pairs = (
+        ("[:thought", ":]"),
+        ("[_thought", "]_"),
+        ("⌊thought", "⌋"),
+        ("<thought>", "</thought>"),
+        ("【_thought", "_】"),
+        ("【thought", "】"),
+    )
+
+    def __init__(self) -> None:
+        self.started = False
+        self.pending: list[CandidatePart] = []
+        self.size = 0
+        self.closing = ""
+        self.tail = ""
+
+    def feed(self, part: CandidatePart) -> list[CandidatePart]:
+        if self.started or part.kind != "text":
+            return [*self.flush(), part] if self.pending else [part]
+        self.pending.append(part)
+        self.size += len(part.text.encode("utf-8"))
+        if self.size > MAX_CHUNK_BYTES:
+            raise TransportError("Inline thought exceeds 16 MiB buffer limit")
+        if not self.closing:
+            prefix = "".join(p.text for p in self.pending).lstrip().lower()
+            for opening, closing in self._pairs:
+                if opening.startswith(prefix):
+                    return []
+                if prefix.startswith(opening):
+                    if opening != "<thought>" and prefix[len(opening)].isalnum():
+                        break
+                    self.closing = closing
+                    break
+            if not self.closing:
+                return self.flush()
+        window = self.tail + part.text
+        if self.closing in window:
+            return self.flush()
+        self.tail = window[-len(self.closing) :]
+        return []
+
+    def flush(self) -> list[CandidatePart]:
+        self.started = True
+        parts, self.pending = self.pending, []
+        if not self.closing or not parts:
+            return parts
+        text = "".join(p.text for p in parts).lstrip()
+        opening = next(o for o, c in self._pairs if c == self.closing)
+        thought, _, body = text[len(opening) :].partition(self.closing)
+        thought = thought.strip()
+        body = body.lstrip("\r\n ")
+        # Only the frame containing the body can sign it.
+        carriers = parts[:-1] if body else parts
+        signatures = [p.thought_signature for p in carriers if p.thought_signature]
+        result = [
+            CandidatePart(
+                kind="standalone_signature", thought=True, thought_signature=sig
+            )
+            for sig in (signatures[:-1] if thought else signatures)
+        ]
+        if thought:
+            result.append(
+                CandidatePart(
+                    kind="thinking",
+                    thought=True,
+                    text=thought,
+                    thought_signature=signatures[-1] if signatures else "",
+                )
+            )
+        if body:
+            result.append(
+                CandidatePart(
+                    kind="text",
+                    text=body,
+                    thought_signature=parts[-1].thought_signature,
+                )
+            )
+        return result
 
 
 class StreamingGateway:
@@ -59,21 +172,21 @@ class StreamingGateway:
             raise RuntimeError("gateway session is required for streaming")
         request_body = request.body
         logger.debug("开始流式解析: model=%s, body_len=%d", model, len(request_body))
-        supports_continuation = supports_long_output_capability(model)
-        total_output_limit = request.max_tokens or 1048576
+        continuation = OutputContinuation(model, request.max_tokens, request_body)
         cumulative_usage: dict[str, object] | None = None
-        final_finish_reason: int | None = None
         current_body = request_body
-
-        for continuation_round in range(MAX_CONTINUATION_ROUNDS + 1):
+        grounding = GroundingMetadata()
+        inline = _InlineThought()
+        timeout = _first_byte_timeout(model)
+        while True:
             parser = IncrementalJSONStreamParser()
             utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             latest_usage: dict[str, object] | None = None
             latest_finish_reason: int | None = None
-            latest_raw_finish_reason: int | None = None
             latest_continuation_token: str = ""
             latest_response_id: str | None = None
             raw_parts: list[str] = []
+            error_bytes = 0
             head_sample: str = ""
             emitted_any_chunk = False
             has_received_chunks = False
@@ -84,12 +197,13 @@ class StreamingGateway:
 
             def emit_parsed_chunk(
                 parsed_chunk: list[object],
+                *,
+                final: bool = False,
                 _acc_parts: list[str] = accumulated_text_parts,
             ) -> list[tuple[str, object | None]]:
                 nonlocal \
                     latest_usage, \
                     latest_finish_reason, \
-                    latest_raw_finish_reason, \
                     latest_continuation_token, \
                     latest_response_id, \
                     accumulated_text_len, \
@@ -97,7 +211,7 @@ class StreamingGateway:
                 events: list[tuple[str, object | None]] = []
                 usage = parse_chunk_usage(parsed_chunk)
                 if usage:
-                    latest_usage = usage
+                    latest_usage = merge_round_usage(latest_usage, usage)
                 if (
                     isinstance(parsed_chunk, list)
                     and len(parsed_chunk) > WIRE_RESPONSE_ID_INDEX
@@ -106,13 +220,11 @@ class StreamingGateway:
                 ):
                     latest_response_id = str(parsed_chunk[WIRE_RESPONSE_ID_INDEX])
                     events.append(("response_id", latest_response_id))
-                candidate = parse_response_chunk(parsed_chunk)
+                candidate = parse_response_chunk(parsed_chunk, grounding=grounding)
                 if candidate.continuation_token:
                     latest_continuation_token = candidate.continuation_token
-                if candidate.finish_reason is not None and candidate.finish_reason != 0:
-                    latest_raw_finish_reason = candidate.finish_reason
-                    if candidate.finish_reason != WIRE_FINISH_REASON_CONTINUING:
-                        latest_finish_reason = candidate.finish_reason
+                if candidate.raw_finish_reason:
+                    latest_finish_reason = candidate.raw_finish_reason
 
                 def _flush_batch(kind: str, items: list[object]) -> None:
                     if not items:
@@ -127,7 +239,12 @@ class StreamingGateway:
 
                 batch_kind = ""
                 batch_items: list[object] = []
-                for part in candidate.parts:
+                parts = (
+                    inline.flush()
+                    if final
+                    else [p for item in candidate.parts for p in inline.feed(item)]
+                )
+                for part in parts:
                     if part.kind in ("function_call", "image", "reasoning_image"):
                         item: object | None = (
                             part.payload if part.kind == "function_call" else part.image
@@ -216,7 +333,21 @@ class StreamingGateway:
                     ctx=request.ctx,
                 )
             ) as events:
-                async for event_type, payload in events:
+                deadline = (
+                    asyncio.get_running_loop().time() + timeout if timeout else None
+                )
+                while True:
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            event_type, payload = await anext(events)
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        raise TransportError(
+                            "Upstream first byte timeout"
+                            if deadline
+                            else "Upstream stream timeout"
+                        ) from exc
                     if event_type == "error":
                         err_msg = (
                             str(payload).strip()
@@ -227,6 +358,7 @@ class StreamingGateway:
                     if event_type == "status" and payload and not status_code:
                         status_code = int(str(payload))
                     elif event_type == "chunk" and payload:
+                        deadline = None
                         has_received_chunks = True
                         if isinstance(payload, bytes):
                             text_payload = utf8_decoder.decode(payload, final=False)
@@ -235,8 +367,14 @@ class StreamingGateway:
                         if not text_payload:
                             continue
                         if status_code != 200:
+                            error_bytes += len(text_payload.encode("utf-8"))
+                            if error_bytes > MAX_CHUNK_BYTES:
+                                raise TransportError(
+                                    "Upstream error body exceeds buffer limit"
+                                )
                             raw_parts.append(text_payload)
-                        elif len(head_sample) < 512:
+                            continue
+                        if len(head_sample) < 512:
                             head_sample += text_payload[: 512 - len(head_sample)]
                         for parsed_chunk in parser.feed(text_payload):
                             for event in emit_parsed_chunk(parsed_chunk):
@@ -251,14 +389,11 @@ class StreamingGateway:
                         emitted_any_chunk = True
                         yield event
 
-            for parsed_chunk in parser.finish():
-                for event in emit_parsed_chunk(parsed_chunk):
-                    emitted_any_chunk = True
-                    yield event
+            parser.finish()
             logger.debug(
                 "流式读取结束: model=%s, round=%d, 收到分块=%s",
                 model,
-                continuation_round,
+                continuation.round,
                 has_received_chunks,
             )
             raw_response = "".join(raw_parts)
@@ -280,43 +415,24 @@ class StreamingGateway:
                         "upstream returned HTML error page on HTTP 200"
                     )
 
+            if not parser.complete:
+                raise TransportError("Truncated or malformed Wire JSON envelope")
             cumulative_usage = merge_continuation_usage(cumulative_usage, latest_usage)
-
-            if should_continue_output(
-                supports_continuation=supports_continuation,
-                continuation_round=continuation_round,
-                continuation_token=latest_continuation_token,
-                raw_finish_reason=latest_raw_finish_reason,
-                final_finish_reason=latest_finish_reason,
-                total_output_limit=total_output_limit,
-                require_token_on_continuing=True,
-            ):
-                logger.info(
-                    "触发 Gemini 4 自动续写: model=%s, round=%d",
-                    model,
-                    continuation_round + 1,
-                )
-                current_body = build_continuation_body(
-                    request_body,
-                    latest_continuation_token,
-                    continuation_round + 1,
-                    total_output_limit,
-                )
-                continue
-
-            json_truncated = (
-                parser.depth > 0 or parser.chunk_start is not None or parser.in_string
+            next_body = continuation.advance(
+                latest_finish_reason, latest_continuation_token
             )
-            if is_terminal_wire_finish_reason(latest_finish_reason):
-                final_finish_reason = latest_finish_reason
-            elif json_truncated or is_gemini4_model(model):
-                raise TransportError(
-                    "stream ended without a terminal finish_reason (incomplete response)"
-                )
-            else:
-                final_finish_reason = 1
-            break
+            if next_body is None:
+                if not is_terminal_wire_finish_reason(latest_finish_reason):
+                    raise TransportError(
+                        "stream ended without a terminal finish_reason (incomplete response)"
+                    )
+                break
+            current_body = next_body
 
-        yield ("finish_reason", final_finish_reason or 1)
+        for event in emit_parsed_chunk([], final=True):
+            yield event
+        if metadata := grounding.render():
+            yield ("grounding_metadata", metadata)
+        yield ("finish_reason", latest_finish_reason)
         yield ("usage", cumulative_usage)
         yield ("done", None)

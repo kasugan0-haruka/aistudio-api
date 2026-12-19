@@ -25,7 +25,6 @@ from aistudio_api.infrastructure.config import (
 )
 from aistudio_api.infrastructure.utils.logger import get_logger
 
-from .fallback_models import _FALLBACK_MODELS
 from .model_wire_parser import (
     _parse_quota_models as _wire_parse_quota_models,
     _parse_raw_models as _wire_parse_raw_models,
@@ -40,14 +39,13 @@ __all__ = [
 
 
 class ModelDiscoveryService:
-    """动态获取 Google AI Studio 支持的模型列表（带缓存与保底）。"""
+    """动态获取 Google AI Studio 支持的模型列表（仅缓存成功结果）。"""
 
     def __init__(self, cache_ttl_seconds: int = 600) -> None:
         self._cache_ttl = cache_ttl_seconds
         self._cached_models: list[dict[str, object]] = []
         self._cached_by_id: dict[str, dict[str, object]] = {}
         self._last_fetched_at: float = 0.0
-        self._is_fallback: bool = False
         self._quota_family_map: dict[str, str] = {}
         self._quota_family_members: dict[str, tuple[str, ...]] = {}
         self._lock = asyncio.Lock()
@@ -85,7 +83,6 @@ class ModelDiscoveryService:
     def invalidate_cache(self) -> None:
         """Clear cached upstream model list so next discovery uses updated account/tier."""
         self._last_fetched_at = 0.0
-        self._is_fallback = False
 
     async def get_models(
         self,
@@ -99,7 +96,6 @@ class ModelDiscoveryService:
         now = time.time()
         if (
             not force_refresh
-            and not self._is_fallback
             and self._cached_models
             and (now - self._last_fetched_at < self._cache_ttl)
         ):
@@ -109,7 +105,6 @@ class ModelDiscoveryService:
             # 双重检查
             if (
                 not force_refresh
-                and not self._is_fallback
                 and self._cached_models
                 and (time.time() - self._last_fetched_at < self._cache_ttl)
             ):
@@ -203,7 +198,6 @@ class ModelDiscoveryService:
                     self._cached_models = models
                     self._rebuild_model_index()
                     self._last_fetched_at = time.time()
-                    self._is_fallback = False
                     logger.info("已更新上游模型列表: count=%d", len(models))
                     if first_quota_cred is not None:
                         try:
@@ -215,18 +209,12 @@ class ModelDiscoveryService:
                         except Exception as qe:
                             logger.debug("拉取配额分组列表失败: %s", qe)
                     return models
-            if not self._cached_models:
-                self._cached_models = [dict(m) for m in _FALLBACK_MODELS]
-                self._rebuild_model_index()
-                self._last_fetched_at = time.time()
-                self._is_fallback = True
-
             return self._cached_models
 
     async def get_model_by_id(
         self, model_id: str, session: GatewaySession | None = None
     ) -> Mapping[str, object] | None:
-        """根据 model_id 或模型别名获取单个模型元数据（含保底匹配）。"""
+        """根据 model_id 或模型别名获取单个模型元数据。"""
         discovered = await self.get_models(session=session)
         clean_target = model_id.removeprefix("models/")
         for model_info in discovered:
@@ -236,11 +224,6 @@ class ModelDiscoveryService:
                 return model_info
             raw_aliases = model_info.get("aliases")
             if isinstance(raw_aliases, list) and clean_target in raw_aliases:
-                return model_info
-        for model_info in _FALLBACK_MODELS:
-            model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
-            model_clean_id = model_raw_id.removeprefix("models/")
-            if model_clean_id == clean_target:
                 return model_info
         return None
 

@@ -314,15 +314,18 @@ class LocalSignerProcess:
         )
 
         try:
-            async with self._write_lock:
-                proc.stdin.write(encoded)
-                await proc.stdin.drain()
-            return await asyncio.wait_for(fut, timeout=timeout)
+            async with asyncio.timeout(timeout):
+                async with self._write_lock:
+                    proc.stdin.write(encoded)
+                    await proc.stdin.drain()
+                return await fut
         except asyncio.CancelledError:
             self._pending.pop(req_id, None)
+            await self._send_cancel(req_id)
             raise
         except TimeoutError as exc:
             self._pending.pop(req_id, None)
+            await self._send_cancel(req_id)
             raise TransportError(f"waa-signer IPC 请求超时 ({method})") from exc
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             self._pending.pop(req_id, None)
@@ -352,7 +355,7 @@ class LocalSignerProcess:
             "utf-8", errors="replace"
         )
         with contextlib.suppress(Exception):
-            async with self._write_lock:
+            async with asyncio.timeout(1.0), self._write_lock:
                 proc.stdin.write(encoded)
                 await proc.stdin.drain()
 

@@ -60,6 +60,7 @@ def test_to_gemini_usage_metadata_uses_visible_and_reasoning_tokens():
         "thoughtsTokenCount": 290,
         "totalTokenCount": 325,
         "cachedContentTokenCount": None,
+        "toolUsePromptTokenCount": None,
     }
     assert to_gemini_usage_metadata(
         {
@@ -492,3 +493,55 @@ async def test_streaming_thought_signature_carrier_affinity_preserved(
     }
     assert "thoughtSignature" not in parts[1]
     assert parts[1]["functionCall"]["name"] == "getWeather"
+
+
+@pytest.mark.asyncio
+async def test_native_grounding_metadata_round_trip(ready_stream_client):
+    import json
+
+    from aistudio_api.api.schemas import GeminiGenerateContentRequest
+    from aistudio_api.application import api_service_gemini as gemini
+    from aistudio_api.infrastructure.gateway.wire_parser import parse_text_output
+
+    metadata = [
+        ["<div>search</div>"],
+        [[["https://example.test", "Title"]]],
+        None,
+        None,
+        ["query"],
+    ]
+    candidate = [
+        [[[None, "unmodified"]], "model"],
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        metadata,
+    ]
+    output = parse_text_output(json.dumps([[[[candidate]]]]))
+    ready_stream_client.generate_content = AsyncMock(return_value=output)
+    req = GeminiGenerateContentRequest.model_validate(
+        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+    )
+    response = await gemini._do_generate_content("classic", req, ready_stream_client)
+    expected = response.candidates[0].groundingMetadata
+    assert expected["webSearchQueries"] == ["query"]
+    assert response.candidates[0].content.parts[0].text == "unmodified"
+
+    async def fake_stream(**kwargs):
+        yield "body", "unmodified"
+        yield "grounding_metadata", expected
+        yield "finish_reason", 1
+
+    ready_stream_client.stream_generate_content = fake_stream
+    stream = gemini._build_gemini_streaming_response(
+        client=ready_stream_client, req=req, model_path="classic"
+    )
+    candidates = [
+        json.loads(frame[6:])["candidates"][0] async for frame in stream.body_iterator
+    ]
+    assert candidates[0]["content"]["parts"] == [{"text": "unmodified"}]
+    assert candidates[1] == {"index": 0, "groundingMetadata": expected}
+    assert candidates[2]["finishReason"] == "STOP"

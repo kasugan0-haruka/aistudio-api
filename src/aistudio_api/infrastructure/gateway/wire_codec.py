@@ -16,6 +16,7 @@ from .builtin_tools import (
     build_tools_from_names,
     supports_long_output_capability,
 )
+from .continuation import CONTINUATION_ROUND_TOKENS, total_output_limit
 from .model_defaults import resolve_model_defaults
 from .wire_part_parser import (
     WIRE_PART_FILE_DATA_INDEX,
@@ -216,8 +217,9 @@ class AistudioWireCodec:
             setattr(gc, attr, value)
         if supports_long_output_capability(model):
             gc._set_slot(GenerationConfigIndex.LONG_OUTPUT_CAPABILITY_FLAG, 1)
-            if max_tokens is not None and max_tokens > 32768:
-                gc.max_tokens = 32768
+            gc.max_tokens = min(
+                CONTINUATION_ROUND_TOKENS, total_output_limit(model, max_tokens)
+            )
         else:
             gc._set_slot(GenerationConfigIndex.LONG_OUTPUT_CAPABILITY_FLAG, None)
         effective_tools: list[list] | None = tools if tools else None

@@ -21,6 +21,16 @@ if TYPE_CHECKING:
 SSE_KEEPALIVE_INTERVAL = 15.0
 
 
+def format_sse_json(payload: object) -> str:
+    """Keep JSON on one physical line, including for Unicode splitlines clients."""
+    return (
+        json.dumps(payload, ensure_ascii=False)
+        .replace("\u0085", "\\u0085")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 async def close_generation_task(
     task: asyncio.Task[GeminiGenerateContentResponse],
 ) -> None:
@@ -74,6 +84,13 @@ def format_sse_event(
         return None
 
     candidate_parts: list[CandidatePart] = []
+    if event_type == "grounding_metadata":
+        payload = {"candidates": [{"index": 0, "groundingMetadata": text}]}
+        if model_version:
+            payload["modelVersion"] = model_version
+        if response_id:
+            payload["responseId"] = response_id
+        return "data: " + format_sse_json(payload) + "\n\n"
     if event_type == "body":
         candidate_parts.append(
             CandidatePart(
@@ -154,7 +171,7 @@ def format_sse_event(
         payload["modelVersion"] = model_version
     if response_id:
         payload["responseId"] = response_id
-    return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+    return "data: " + format_sse_json(payload) + "\n\n"
 
 
 def format_sse_usage(
@@ -187,7 +204,7 @@ def format_sse_usage(
         payload["modelVersion"] = model_version
     if response_id:
         payload["responseId"] = response_id
-    return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+    return "data: " + format_sse_json(payload) + "\n\n"
 
 
 def format_sse_error(exc: Exception) -> str:
@@ -195,7 +212,7 @@ def format_sse_error(exc: Exception) -> str:
     code, msg, status_str = classify_gemini_error_payload(exc)
     return (
         "data: "
-        + json.dumps(
+        + format_sse_json(
             {
                 "error": {
                     "code": code,
@@ -203,7 +220,6 @@ def format_sse_error(exc: Exception) -> str:
                     "status": status_str,
                 }
             },
-            ensure_ascii=False,
         )
         + "\n\n"
     )

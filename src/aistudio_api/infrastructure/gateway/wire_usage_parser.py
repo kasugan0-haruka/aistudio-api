@@ -11,6 +11,7 @@ WIRE_USAGE_VISIBLE_COMPLETION = 1
 WIRE_USAGE_TOTAL_TOKENS = 2
 WIRE_USAGE_CACHED_TOKENS = 3
 WIRE_USAGE_PROMPT_DETAILS = 4
+WIRE_USAGE_TOOL_PROMPT_TOKENS = 7
 WIRE_USAGE_REASONING_TOKENS = 9
 
 
@@ -37,6 +38,11 @@ def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
         if len(raw_usage) > WIRE_USAGE_CACHED_TOKENS
         else None
     )
+    tool_tokens = coerce_int(
+        raw_usage[WIRE_USAGE_TOOL_PROMPT_TOKENS]
+        if len(raw_usage) > WIRE_USAGE_TOOL_PROMPT_TOKENS
+        else None
+    )
     reasoning_tokens = coerce_int(
         raw_usage[WIRE_USAGE_REASONING_TOKENS]
         if len(raw_usage) > WIRE_USAGE_REASONING_TOKENS
@@ -52,11 +58,12 @@ def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
         and isinstance(prompt_tokens, int)
         and isinstance(completion_tokens, int)
     ):
-        total_tokens = prompt_tokens + completion_tokens
+        total_tokens = prompt_tokens + completion_tokens + (tool_tokens or 0)
     if (
         prompt_tokens is None
         and visible_completion_tokens is None
         and total_tokens is None
+        and tool_tokens is None
         and cached_tokens is None
         and reasoning_tokens is None
     ):
@@ -66,6 +73,7 @@ def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
         "cached_tokens": cached_tokens,
+        "tool_use_prompt_tokens": tool_tokens,
         "prompt_tokens_details": (
             raw_usage[WIRE_USAGE_PROMPT_DETAILS]
             if len(raw_usage) > WIRE_USAGE_PROMPT_DETAILS
@@ -76,6 +84,29 @@ def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
             "visible_tokens": visible_completion_tokens or 0,
         },
     }
+
+
+def merge_round_usage(
+    previous: dict[str, object] | None, reported: dict[str, object]
+) -> dict[str, object]:
+    """Within a round the counts are cumulative, and frames can omit fields."""
+    if not previous:
+        return reported
+    merged = dict(previous)
+    for field, value in reported.items():
+        old = previous.get(field)
+        if isinstance(value, dict) and isinstance(old, dict):
+            merged[field] = merge_round_usage(old, value)
+        elif isinstance(value, int) and isinstance(old, int):
+            merged[field] = max(old, value)
+        elif value is not None:
+            merged[field] = value
+    details = merged.get("completion_tokens_details")
+    if isinstance(details, dict):
+        merged["completion_tokens"] = (
+            details["visible_tokens"] + details["reasoning_tokens"]
+        )
+    return merged
 
 
 def parse_chunk_usage(chunk: object) -> dict[str, object]:
@@ -94,6 +125,7 @@ __all__ = [
     "WIRE_USAGE_REASONING_TOKENS",
     "WIRE_USAGE_TOTAL_TOKENS",
     "WIRE_USAGE_VISIBLE_COMPLETION",
+    "merge_round_usage",
     "parse_chunk_usage",
     "parse_usage_metadata",
 ]

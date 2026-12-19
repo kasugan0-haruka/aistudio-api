@@ -163,7 +163,7 @@ async def _do_generate_content(
                 normalized.model
             ) and not is_terminal_wire_finish_reason(raw_fr):
                 raise TransportError(
-                    f"Gemini 4 non-streaming response ended without a terminal finish_reason (got {raw_fr!r})"
+                    f"Non-streaming response ended without a terminal finish_reason (got {raw_fr!r})"
                 )
             final_fr = to_gemini_finish_reason(raw_fr)
             record_request_rotator_event(
@@ -210,6 +210,7 @@ async def _do_generate_content(
                             ),
                         ),
                         finishReason=final_fr,
+                        groundingMetadata=cand.grounding_metadata if cand else None,
                         index=0,
                     )
                 ],

@@ -68,6 +68,8 @@ class Candidate:
     sources: list[dict[str, object]] = field(default_factory=list)
     code_output: str = ""
     finish_reason: int | None = None
+    raw_finish_reason: int | None = None
+    grounding_metadata: dict[str, object] | None = None
     finish_message: str = ""
     safety_ratings: list[dict[str, object]] = field(default_factory=list)
     continuation_token: str = ""

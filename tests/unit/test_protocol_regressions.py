@@ -198,6 +198,7 @@ def test_prompt_feedback_and_trailing_zero_or_22_finish_reason():
         ]
     )
     output = parse_text_output(bundle)
+    assert output.candidates[0].raw_finish_reason == 22
     assert output.candidates[0].finish_reason == 1
     assert gemini.to_gemini_finish_reason(output.candidates[0].finish_reason) == "STOP"
 

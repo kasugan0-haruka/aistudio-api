@@ -1,4 +1,4 @@
-"""Shared Gemini 4 output_continuation helpers for unary and streaming gateways."""
+"""Shared output_continuation helpers for unary and streaming gateways."""
 
 from __future__ import annotations
 
@@ -6,6 +6,10 @@ import json
 
 from aistudio_api.domain.errors import TransportError
 from aistudio_api.domain.models import ModelOutput
+from aistudio_api.infrastructure.gateway.builtin_tools import (
+    supports_long_output_capability,
+)
+from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from aistudio_api.infrastructure.gateway.wire_spec import (
     WIRE_FINISH_REASON_CONTINUING,
     GenerationConfigIndex,
@@ -13,31 +17,73 @@ from aistudio_api.infrastructure.gateway.wire_spec import (
 )
 
 CONTINUATION_ROUND_TOKENS = 32768
-MAX_CONTINUATION_ROUNDS = 16
+MAX_CONTINUATION_ROUNDS = 64
+
+
+def total_output_limit(model: str, requested: int | None) -> int:
+    info = model_discovery.get_cached_model_info(model) or {}
+    for key in ("continuedOutputTokenLimit", "outputTokenLimit"):
+        limit = info.get(key)
+        if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+            return min(limit, requested) if requested is not None else limit
+    return requested if requested is not None else 1_048_576
+
+
+class OutputContinuation:
+    """One request's checkpoints and cumulative Wire output ceiling."""
+
+    def __init__(self, model: str, requested: int | None, body: str) -> None:
+        self.supported = supports_long_output_capability(model)
+        self.limit = total_output_limit(model, requested)
+        self.original_body = body
+        self.round = 0
+        self._sent: set[tuple[str, int]] = set()
+
+    def advance(self, reason: int | None, token: str) -> str | None:
+        if reason == WIRE_FINISH_REASON_CONTINUING:
+            if not token:
+                raise TransportError("CONTINUING (22) without continuation token")
+            if not self.supported:
+                raise TransportError("CONTINUING (22) on unsupported model")
+        elif not (
+            self.supported
+            and reason == 2
+            and token
+            and (self.round + 1) * CONTINUATION_ROUND_TOKENS < self.limit
+        ):
+            return None
+        if self.round + 1 >= MAX_CONTINUATION_ROUNDS:
+            raise TransportError("Maximum continuation rounds exceeded")
+        next_limit = min(self.limit, (self.round + 2) * CONTINUATION_ROUND_TOKENS)
+        checkpoint = (token, next_limit)
+        if checkpoint in self._sent:
+            raise TransportError("Repeated continuation checkpoint")
+        self._sent.add(checkpoint)
+        self.round += 1
+        return build_continuation_body(self.original_body, token, next_limit)
 
 
 def build_continuation_body(
     original_body: str,
     continuation_token: str,
-    round_index: int,
-    total_limit: int,
+    next_limit: int,
 ) -> str:
     arr = json.loads(original_body)
     if not isinstance(arr, list):
-        return original_body
+        raise TransportError("Invalid continuation request body")
     while len(arr) <= TopLevelIndex.CONTINUATION_TOKEN:
         arr.append(None)
     arr[TopLevelIndex.CONTINUATION_TOKEN] = continuation_token
     if len(arr) > TopLevelIndex.REQUEST_FLAG:
         arr[TopLevelIndex.REQUEST_FLAG] = None
     gc = arr[TopLevelIndex.GENERATION_CONFIG]
-    if isinstance(gc, list):
-        while len(gc) <= GenerationConfigIndex.LONG_OUTPUT_CAPABILITY_FLAG:
-            gc.append(None)
-        gc[GenerationConfigIndex.LONG_OUTPUT_CAPABILITY_FLAG] = 1
-        gc[GenerationConfigIndex.MAX_TOKENS] = min(
-            total_limit, (round_index + 1) * CONTINUATION_ROUND_TOKENS
-        )
+    if not isinstance(gc, list):
+        gc = []
+        arr[TopLevelIndex.GENERATION_CONFIG] = gc
+    while len(gc) <= GenerationConfigIndex.LONG_OUTPUT_CAPABILITY_FLAG:
+        gc.append(None)
+    gc[GenerationConfigIndex.LONG_OUTPUT_CAPABILITY_FLAG] = 1
+    gc[GenerationConfigIndex.MAX_TOKENS] = next_limit
     return json.dumps(arr, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -48,39 +94,30 @@ def merge_continuation_usage(
         return current
     if current is None:
         return prev
-    merged = dict(current)
-    prev_details = prev.get("completion_tokens_details")
-    curr_details = current.get("completion_tokens_details")
-    prev_vis = (
-        int(str(prev_details.get("visible_tokens") or 0))
-        if isinstance(prev_details, dict)
-        else 0
-    )
-    prev_reas = (
-        int(str(prev_details.get("reasoning_tokens") or 0))
-        if isinstance(prev_details, dict)
-        else 0
-    )
-    curr_vis = (
-        int(str(curr_details.get("visible_tokens") or 0))
-        if isinstance(curr_details, dict)
-        else 0
-    )
-    curr_reas = (
-        int(str(curr_details.get("reasoning_tokens") or 0))
-        if isinstance(curr_details, dict)
-        else 0
-    )
-    total_vis = prev_vis + curr_vis
-    total_reas = prev_reas + curr_reas
-    merged["completion_tokens"] = total_vis + total_reas
+    merged = dict(prev)
+
+    def counts(usage: dict[str, object]) -> tuple[int, int]:
+        details = usage.get("completion_tokens_details")
+        if isinstance(details, dict):
+            return int(details.get("visible_tokens") or 0), int(
+                details.get("reasoning_tokens") or 0
+            )
+        return int(str(usage.get("completion_tokens") or 0)), 0
+
+    visible, reasoning = counts(prev)
+    add_visible, add_reasoning = counts(current)
+    visible += add_visible
+    reasoning += add_reasoning
+    tool = sum(int(str(u.get("tool_use_prompt_tokens") or 0)) for u in (prev, current))
+    merged["completion_tokens"] = visible + reasoning
     merged["completion_tokens_details"] = {
-        "visible_tokens": total_vis,
-        "reasoning_tokens": total_reas,
+        "visible_tokens": visible,
+        "reasoning_tokens": reasoning,
     }
-    raw_total = current.get("total_tokens")
-    if isinstance(raw_total, int) and not isinstance(raw_total, bool):
-        merged["total_tokens"] = raw_total + prev_vis + prev_reas
+    merged["tool_use_prompt_tokens"] = tool
+    merged["total_tokens"] = (
+        int(str(prev.get("prompt_tokens") or 0)) + visible + reasoning + tool
+    )
     return merged
 
 
@@ -99,42 +136,15 @@ def merge_candidate_output(
         mc.reasoning_images.extend(nc.reasoning_images)
         mc.function_calls.extend(nc.function_calls)
         mc.function_responses.extend(nc.function_responses)
-        if nc.finish_reason is not None:
-            mc.finish_reason = nc.finish_reason
-        if nc.finish_message:
-            mc.finish_message = nc.finish_message
-        if nc.continuation_token:
-            mc.continuation_token = nc.continuation_token
+        mc.raw_finish_reason = nc.raw_finish_reason
+        mc.finish_reason = nc.finish_reason
+        mc.finish_message = nc.finish_message
+        mc.grounding_metadata = nc.grounding_metadata
+        mc.continuation_token = nc.continuation_token
+        merged_output.continuation_token = output.continuation_token
         merged_usage = merge_continuation_usage(
             merged_output.usage or None, output.usage or None
         )
         if merged_usage:
             merged_output.usage = merged_usage
     return merged_output
-
-
-def should_continue_output(
-    *,
-    supports_continuation: bool,
-    continuation_round: int,
-    continuation_token: str,
-    raw_finish_reason: int | None,
-    final_finish_reason: int | None,
-    total_output_limit: int,
-    require_token_on_continuing: bool = False,
-) -> bool:
-    if not supports_continuation or continuation_round >= MAX_CONTINUATION_ROUNDS:
-        return False
-    if raw_finish_reason == WIRE_FINISH_REASON_CONTINUING:
-        if not continuation_token:
-            if require_token_on_continuing:
-                raise TransportError(
-                    "stream ended with CONTINUING (22) without continuation token"
-                )
-            return False
-        return True
-    return bool(
-        final_finish_reason == 2
-        and continuation_token
-        and (continuation_round + 1) * CONTINUATION_ROUND_TOKENS < total_output_limit
-    )

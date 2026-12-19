@@ -51,7 +51,6 @@ from aistudio_api.domain.errors import (
     TransportError,
 )
 from aistudio_api.domain.models import ThoughtSignatureEvent
-from aistudio_api.infrastructure.config import is_gemini4_model
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.session import SessionContext
 from aistudio_api.infrastructure.gateway.wire_parser import (
@@ -92,7 +91,7 @@ class _ThoughtSignatureBuffer:
         if not self.value:
             return None, None
         attach_sig = str(self.value)
-        if isinstance(self.value, ThoughtSignatureEvent) and self.value.standalone:
+        if isinstance(self.value, ThoughtSignatureEvent):
             is_thinking_target = event_type in ("thinking", "reasoning_images")
             incompatible_affinity = self.value.thought != is_thinking_target or (
                 self.value.empty_text_carrier
@@ -130,7 +129,7 @@ class _ThoughtSignatureBuffer:
 class _StreamAttemptState:
     has_yielded_data: bool = False
     final_usage: dict[str, object] | None = None
-    final_finish_reason: str = "STOP"
+    final_finish_reason: str = ""
     latest_response_id: str | None = None
     saw_terminal_finish_reason: bool = False
     ttft_ms: float | None = None
@@ -172,6 +171,17 @@ async def _iter_single_stream_attempt(
             if flushed:
                 state.has_yielded_data = True
                 yield flushed
+            continue
+        if event_type == "grounding_metadata":
+            metadata = format_sse_event(
+                event_type,
+                text,
+                model_version=normalized.model,
+                response_id=state.latest_response_id,
+            )
+            if metadata:
+                state.has_yielded_data = True
+                yield metadata
             continue
         if event_type == "done":
             continue
@@ -339,12 +349,9 @@ def build_gemini_streaming_response(
                             stream_start_time=stream_start_time,
                         ):
                             yield chunk
-                    if (
-                        is_gemini4_model(normalized.model)
-                        and not state.saw_terminal_finish_reason
-                    ):
+                    if not state.saw_terminal_finish_reason:
                         raise TransportError(
-                            "Gemini 4 stream ended without a terminal finish_reason (incomplete response)"
+                            "Stream ended without a terminal finish_reason (incomplete response)"
                         )
                     auth_manager.current_prepared = None
                     stream_completed = True

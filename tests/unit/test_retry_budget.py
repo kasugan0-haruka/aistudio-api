@@ -405,6 +405,7 @@ async def test_stream_preserves_independent_and_call_signatures(
     async def stream_content(**_kwargs):
         for event in events:
             yield event
+        yield "finish_reason", 1
         yield "done", None
 
     request_runtime.client.stream_generate_content = MagicMock(

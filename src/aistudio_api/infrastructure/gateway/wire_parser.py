@@ -12,6 +12,7 @@ from aistudio_api.domain.models import (
     ModelOutput,
 )
 from aistudio_api.infrastructure.gateway.auxiliary_parser import coerce_int
+from aistudio_api.infrastructure.gateway.grounding_parser import GroundingMetadata
 from aistudio_api.infrastructure.gateway.media_audio import (
     merge_audio_candidate_parts,
     merge_audio_images,
@@ -26,7 +27,10 @@ from aistudio_api.infrastructure.gateway.wire_part_parser import (
 from aistudio_api.infrastructure.gateway.wire_spec import (
     WIRE_FINISH_REASON_CONTINUING,
 )
-from aistudio_api.infrastructure.gateway.wire_usage_parser import parse_chunk_usage
+from aistudio_api.infrastructure.gateway.wire_usage_parser import (
+    merge_round_usage,
+    parse_chunk_usage,
+)
 from aistudio_api.infrastructure.utils.common import (
     decode_base64_images,
     extract_outer_json,
@@ -40,6 +44,8 @@ WIRE_CANDIDATE_CONTENT = 0
 WIRE_CANDIDATE_FINISH_REASON = 1
 WIRE_CANDIDATE_FINISH_MESSAGE = 3
 WIRE_CANDIDATE_SAFETY_RATINGS = 4
+WIRE_CANDIDATE_GROUNDING = 7
+WIRE_CANDIDATE_CHECKPOINT = 8
 
 _PROMPT_BLOCK_TO_FINISH_REASON: dict[int, int] = {
     0: 0,
@@ -128,6 +134,7 @@ def _looks_like_response_chunk(value: object) -> bool:
     return isinstance(value, list) and (
         (len(value) > 0 and isinstance(value[0], list))
         or (len(value) > 1 and isinstance(value[1], list))
+        or (len(value) > 2 and value[0] is None and isinstance(value[2], list))
     )
 
 
@@ -265,7 +272,9 @@ def _apply_prompt_feedback(chunk: list[object], candidate: Candidate) -> None:
         candidate.finish_message = fb[2]
 
 
-def parse_response_chunk(chunk: object) -> Candidate:
+def parse_response_chunk(
+    chunk: object, *, grounding: GroundingMetadata | None = None
+) -> Candidate:
     candidate = Candidate()
     if not isinstance(chunk, list) or not chunk:
         return candidate
@@ -460,18 +469,24 @@ def parse_response_chunk(chunk: object) -> Candidate:
             else None
         )
         candidate.safety_ratings = raw_ratings if isinstance(raw_ratings, list) else []
-        if (
-            len(raw_candidate) > 8
-            and isinstance(raw_candidate[8], str)
-            and raw_candidate[8]
-        ):
-            candidate.continuation_token = raw_candidate[8]
+        if len(raw_candidate) > WIRE_CANDIDATE_GROUNDING:
+            metadata = grounding or GroundingMetadata()
+            metadata.add(raw_candidate[WIRE_CANDIDATE_GROUNDING])
+            if grounding is None:
+                candidate.grounding_metadata = metadata.render()
+        if len(raw_candidate) > WIRE_CANDIDATE_CHECKPOINT:
+            token = raw_candidate[WIRE_CANDIDATE_CHECKPOINT]
+            if isinstance(token, str) and token.strip():
+                candidate.continuation_token = token
 
     _apply_prompt_feedback(chunk, candidate)
+    candidate.raw_finish_reason = candidate.finish_reason
     return candidate
 
 
-def parse_text_output(raw: str) -> ModelOutput:
+def parse_text_output(
+    raw: str, *, grounding: GroundingMetadata | None = None
+) -> ModelOutput:
     output = ModelOutput(raw_response=raw)
 
     parts = extract_outer_json(raw)
@@ -484,15 +499,16 @@ def parse_text_output(raw: str) -> ModelOutput:
         return output
 
     merged = Candidate()
+    metadata = grounding or GroundingMetadata()
     for chunk in chunks:
         usage = parse_chunk_usage(chunk)
         if usage:
-            output.usage = usage
+            output.usage = merge_round_usage(output.usage, usage)
         if len(chunk) > WIRE_RESPONSE_ID_INDEX:
             raw_rid = chunk[WIRE_RESPONSE_ID_INDEX]
             if isinstance(raw_rid, str) and raw_rid:
                 output.response_id = raw_rid
-        parsed = parse_response_chunk(chunk)
+        parsed = parse_response_chunk(chunk, grounding=metadata)
         if parsed.parts:
             for part in parsed.parts:
                 if (
@@ -533,17 +549,17 @@ def parse_text_output(raw: str) -> ModelOutput:
             merged.code_output = "\n".join(
                 filter(None, [merged.code_output, parsed.code_output])
             )
-        if parsed.finish_reason is not None and parsed.finish_reason not in (
-            0,
-            WIRE_FINISH_REASON_CONTINUING,
-        ):
-            merged.finish_reason = parsed.finish_reason
+        if parsed.raw_finish_reason:
+            merged.raw_finish_reason = parsed.raw_finish_reason
+            if parsed.raw_finish_reason != WIRE_FINISH_REASON_CONTINUING:
+                merged.finish_reason = parsed.raw_finish_reason
         if parsed.finish_message:
             merged.finish_message = parsed.finish_message
         if parsed.safety_ratings:
             merged.safety_ratings = parsed.safety_ratings
         if parsed.continuation_token:
             merged.continuation_token = parsed.continuation_token
+    merged.grounding_metadata = metadata.render()
     merged.parts = merge_audio_candidate_parts(merged.parts)
     merged.images = merge_audio_images(merged.images)
     merged.reasoning_images = merge_audio_images(merged.reasoning_images)

@@ -350,33 +350,36 @@ class HTTPStreamTransport:
                 stream=True,
             )
             try:
-                async for ev in ipc_proc.stream_request(
-                    "rpc.send", ipc_params, timeout=self.timeout + 5.0
-                ):
-                    ev_type = str(ev.get("event") or "")
-                    if ev_type == "response":
-                        raw_sc = ev.get("setCookie")
-                        if isinstance(raw_sc, list):
-                            _sync_raw_set_cookies(
-                                [str(x) for x in raw_sc if x],
-                                auth_file=auth_file,
-                                cookies=request_cookies,
-                                expected_cookie_id=cookie_id,
-                            )
-                        yield ("status", int(str(ev.get("status") or 200)))
-                    elif ev_type == "chunk":
-                        raw_chunk = ev.get("data")
-                        if isinstance(raw_chunk, str) and raw_chunk:
-                            if ev.get("encoding") == "utf8":
-                                yield ("chunk", raw_chunk.encode("utf-8"))
-                            else:
-                                yield ("chunk", base64.b64decode(raw_chunk))
-                    elif ev_type == "error" or not ev.get("ok", True):
-                        err_msg = str(ev.get("error") or "IPC stream failed")
-                        yield ("error", err_msg)
-                        return
-                    elif ev_type == "done":
-                        return
+                async with contextlib.aclosing(
+                    ipc_proc.stream_request(
+                        "rpc.send", ipc_params, timeout=self.timeout + 5.0
+                    )
+                ) as stream:
+                    async for ev in stream:
+                        ev_type = str(ev.get("event") or "")
+                        if ev_type == "response":
+                            raw_sc = ev.get("setCookie")
+                            if isinstance(raw_sc, list):
+                                _sync_raw_set_cookies(
+                                    [str(x) for x in raw_sc if x],
+                                    auth_file=auth_file,
+                                    cookies=request_cookies,
+                                    expected_cookie_id=cookie_id,
+                                )
+                            yield ("status", int(str(ev.get("status") or 200)))
+                        elif ev_type == "chunk":
+                            raw_chunk = ev.get("data")
+                            if isinstance(raw_chunk, str) and raw_chunk:
+                                if ev.get("encoding") == "utf8":
+                                    yield ("chunk", raw_chunk.encode("utf-8"))
+                                else:
+                                    yield ("chunk", base64.b64decode(raw_chunk))
+                        elif ev_type == "error" or not ev.get("ok", True):
+                            err_msg = str(ev.get("error") or "IPC stream failed")
+                            yield ("error", err_msg)
+                            return
+                        elif ev_type == "done":
+                            return
             except Exception as exc:
                 err_detail = (
                     f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__

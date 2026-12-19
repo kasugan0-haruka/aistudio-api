@@ -12,6 +12,7 @@ class GeminiUsageMetadata(BaseModel):
     candidatesTokenCount: int = 0
     thoughtsTokenCount: int = 0
     totalTokenCount: int = 0
+    toolUsePromptTokenCount: int | None = None
     cachedContentTokenCount: int | None = None
 
 
@@ -75,6 +76,7 @@ class GeminiContentResponse(BaseModel):
 
 class GeminiCandidateResponse(BaseModel):
     content: GeminiContentResponse
+    groundingMetadata: dict[str, object] | None = None
     finishReason: str | None = None
     index: int = 0
 

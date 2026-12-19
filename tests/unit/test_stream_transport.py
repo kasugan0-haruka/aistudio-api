@@ -95,7 +95,7 @@ async def test_streaming_gateway_split_utf8_chunks():
                 "嗨！我是你的酒馆工程搭档。平时在这套工作区里，一起搞的事情挺多的：🎉🚀"
             )
             chunk_data = [
-                [[[[[None, text_content]], "model"]]],
+                [[[[[None, text_content]], "model"], 1]],
                 None,
                 [5, None, 19],
                 None,
@@ -104,7 +104,9 @@ async def test_streaming_gateway_split_utf8_chunks():
                 None,
                 "resp_123",
             ]
-            full_raw = (")]}'\n[[ " + json.dumps(chunk_data) + " ]]").encode("utf-8")
+            full_raw = (
+                ")]}'\n[[ " + json.dumps(chunk_data, ensure_ascii=False) + " ]]"
+            ).encode("utf-8")
             # Intentionally split into 3-byte chunks to cut Chinese characters and 4-byte emojis mid-character
             for i in range(0, len(full_raw), 3):
                 yield ("chunk", full_raw[i : i + 3])

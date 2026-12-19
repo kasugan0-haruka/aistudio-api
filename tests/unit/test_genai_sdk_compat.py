@@ -99,6 +99,7 @@ async def test_genai_sdk_aio_streaming(mock_client: MagicMock) -> None:
         yield ("thinking", "Thinking about the greeting...")
         yield ("body", "Hello ")
         yield ("body", "World!")
+        yield ("finish_reason", 1)
         yield (
             "usage",
             {

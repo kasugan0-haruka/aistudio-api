@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from aistudio_api.api.schemas import GeminiGenerateContentRequest
+from aistudio_api.api.sse import format_sse_json
 from aistudio_api.application.api_service_gemini import handle_gemini_generate_content
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 
@@ -258,7 +259,7 @@ async def create_interaction(
     sse_resp = await handle_gemini_generate_content(model, gem_req, client, stream=True)
 
     async def _interaction_sse() -> AsyncGenerator[str, None]:
-        yield f"event: interaction.start\ndata: {json.dumps({'event_type': 'interaction.start', 'interaction': rec.to_dict()}, ensure_ascii=False)}\n\n"
+        yield f"event: interaction.start\ndata: {format_sse_json({'event_type': 'interaction.start', 'interaction': rec.to_dict()})}\n\n"
         collected_parts: list[dict[str, object]] = []
         async for raw_chunk in sse_resp.body_iterator:  # type: ignore[union-attr]
             text = (
@@ -277,7 +278,7 @@ async def create_interaction(
                     rec.status = "failed"
                     rec.error = str(payload["error"].get("message") or "upstream error")
                     rec.updated_at = time.time()
-                    yield f"event: error\ndata: {json.dumps({'event_type': 'error', 'error': payload['error']}, ensure_ascii=False)}\n\n"
+                    yield f"event: error\ndata: {format_sse_json({'event_type': 'error', 'error': payload['error']})}\n\n"
                     return
                 cands = payload.get("candidates") or []
                 if cands and isinstance(cands[0], dict):
@@ -290,7 +291,7 @@ async def create_interaction(
                                 "index": 0,
                                 "delta": delta,
                             }
-                            yield f"event: content.delta\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                            yield f"event: content.delta\ndata: {format_sse_json(ev)}\n\n"
                 if isinstance(payload.get("usageMetadata"), dict):
                     u = payload["usageMetadata"]
                     rec.usage = {
@@ -304,6 +305,6 @@ async def create_interaction(
             rec.history_contents.append({"role": "model", "parts": collected_parts})
         rec.status = "completed"
         rec.updated_at = time.time()
-        yield f"event: interaction.complete\ndata: {json.dumps({'event_type': 'interaction.complete', 'interaction': rec.to_dict()}, ensure_ascii=False)}\n\n"
+        yield f"event: interaction.complete\ndata: {format_sse_json({'event_type': 'interaction.complete', 'interaction': rec.to_dict()})}\n\n"
 
     return _interaction_sse()

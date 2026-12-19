@@ -26,7 +26,34 @@ def is_neon_model(model: str | None) -> bool:
 
 
 def is_gemini4_model(model: str | None) -> bool:
-    return bool(model and _GEMINI4_MODEL_RE.match(str(model).strip()))
+    """Recognize the mandatory-thinking profile, including renamed models."""
+    if not model:
+        return False
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    info = model_discovery.get_cached_model_info(model)
+    if info is not None:
+        codes = info.get("capabilityCodes")
+        return (
+            isinstance(codes, list)
+            and 25 in codes
+            and (52 in codes or 91 in codes or bool(info.get("thinkingLevels")))
+        )
+    return bool(_GEMINI4_MODEL_RE.match(model.strip()))
+
+
+def supports_thinking_level(model: str | None, level: str) -> bool:
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    info = model_discovery.get_cached_model_info(model) if model else None
+    if info is not None:
+        levels = info.get("thinkingLevels")
+        if isinstance(levels, list) and levels:
+            return level in levels
+        codes = info.get("capabilityCodes")
+        if isinstance(codes, list):
+            return 52 in codes and level in ("LOW", "MEDIUM", "HIGH")
+    return level != "MINIMAL" or not is_gemini4_model(model)
 
 
 def matches_model_rule(
