@@ -22,6 +22,7 @@ from aistudio_api.application.background_tasks import (
 )
 from aistudio_api.application.call_history import call_history_store
 from aistudio_api.application.error_classifier import classify_gemini_error_payload
+from aistudio_api.application.openai_compat import openai_error
 from aistudio_api.config import settings
 from aistudio_api.infrastructure.account import account_store as account_store_mod
 from aistudio_api.infrastructure.config import get_configured_logging_settings
@@ -43,6 +44,7 @@ from .routes_accounts import router as accounts_router
 from .routes_gemini import router as gemini_router
 from .routes_live import router as live_router
 from .routes_models import router as models_router
+from .routes_openai import is_openai_route, router as openai_router
 from .routes_system import (
     protected_router as system_protected_router,
     public_router as system_public_router,
@@ -139,6 +141,7 @@ app.include_router(
 )
 app.include_router(gemini_router, dependencies=[Depends(require_api_key)])
 app.include_router(models_router, dependencies=[Depends(require_api_key)])
+app.include_router(openai_router, dependencies=[Depends(require_api_key)])
 app.include_router(live_router)
 
 
@@ -168,7 +171,9 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
         )
     return JSONResponse(
         status_code=code,
-        content={
+        content=openai_error(code, msg)
+        if is_openai_route(_request)
+        else {
             "error": {
                 "code": code,
                 "message": msg,
@@ -187,7 +192,9 @@ async def validation_exception_handler(
     logger.warning("请求参数校验失败: path=%s, error=%s", _request.url.path, exc)
     return JSONResponse(
         status_code=code,
-        content={
+        content=openai_error(code, msg)
+        if is_openai_route(_request)
+        else {
             "error": {
                 "code": code,
                 "message": msg,

@@ -216,6 +216,7 @@ async def spa_navigation_middleware(
     is_api = request.url.path.startswith(
         (
             "/api",
+            "/models",
             "/v1beta",
             "/v1",
             "/ws",

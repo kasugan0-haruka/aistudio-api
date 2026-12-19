@@ -428,8 +428,13 @@ async def test_stream_preserves_independent_and_call_signatures(
     assert call_ids == [
         call["id"] for kind, calls in events if kind == "tool_calls" for call in calls
     ]
-    assert not any("error" in payload for payload in payloads)
-    assert "usageMetadata" in payloads[-1]
+    if all(kind == "thought_signature" for kind, _ in events):
+        assert payloads[-1]["error"]["code"] == 502
+        assert request_runtime.client.stream_generate_content.call_count == 1
+        request_runtime.switch.assert_not_awaited()
+    else:
+        assert not any("error" in payload for payload in payloads)
+        assert "usageMetadata" in payloads[-1]
 
 
 @pytest.mark.asyncio

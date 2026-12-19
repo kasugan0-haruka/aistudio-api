@@ -316,9 +316,9 @@ async def test_streaming_metadata_event_does_not_block_failover(ready_stream_cli
         nonlocal attempt_count
         attempt_count += 1
         if attempt_count == 1:
-            # 首次尝试：仅产生内部元数据事件，尚未发出实际正文 chunk，随即遇到 204/抖动异常
+            # 首次尝试：仅产生内部元数据事件，尚未发出实际正文 chunk，随即遇到 404 路由抖动异常
             yield ("thought_signature", "sig_early")
-            raise RequestError(204, "No content")
+            raise RequestError(404, "Ambiguous request for service GenerateContent")
         # 第二次尝试：正常流式输出
         yield ("body", "Hello world after retry")
         yield ("finish_reason", "STOP")
@@ -527,6 +527,7 @@ async def test_native_grounding_metadata_round_trip(ready_stream_client):
     )
     response = await gemini._do_generate_content("classic", req, ready_stream_client)
     expected = response.candidates[0].groundingMetadata
+    assert expected is not None
     assert expected["webSearchQueries"] == ["query"]
     assert response.candidates[0].content.parts[0].text == "unmodified"
 
@@ -540,7 +541,8 @@ async def test_native_grounding_metadata_round_trip(ready_stream_client):
         client=ready_stream_client, req=req, model_path="classic"
     )
     candidates = [
-        json.loads(frame[6:])["candidates"][0] async for frame in stream.body_iterator
+        json.loads(str(frame)[6:])["candidates"][0]
+        async for frame in stream.body_iterator
     ]
     assert candidates[0]["content"]["parts"] == [{"text": "unmodified"}]
     assert candidates[1] == {"index": 0, "groundingMetadata": expected}

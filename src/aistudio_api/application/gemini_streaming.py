@@ -31,7 +31,10 @@ from aistudio_api.application.chat_service import (
     NormalizedGeminiRequest,
     normalize_gemini_request,
 )
-from aistudio_api.application.error_classifier import to_gemini_finish_reason
+from aistudio_api.application.error_classifier import (
+    BLOCKED_REASONS,
+    to_gemini_finish_reason,
+)
 from aistudio_api.application.retry_context import (
     RecordEventFn,
     SwitchAccountFn,
@@ -47,10 +50,16 @@ from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AccountVerificationRequiredError,
     AuthError,
+    EmptyOutputError,
     SessionExpiredError,
     TransportError,
 )
-from aistudio_api.domain.models import ThoughtSignatureEvent
+from aistudio_api.domain.models import (
+    CandidatePart,
+    GeneratedImage,
+    ThoughtSignatureEvent,
+    valid_function_call,
+)
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.session import SessionContext
 from aistudio_api.infrastructure.gateway.wire_parser import (
@@ -128,6 +137,8 @@ class _ThoughtSignatureBuffer:
 @dataclass
 class _StreamAttemptState:
     has_yielded_data: bool = False
+    has_visible_output: bool = False
+    prompt_feedback: dict[str, object] | None = None
     final_usage: dict[str, object] | None = None
     final_finish_reason: str = ""
     latest_response_id: str | None = None
@@ -147,17 +158,25 @@ async def _iter_single_stream_attempt(
         if event_type == "_keepalive":
             yield ": keepalive\n\n"
             continue
+        if event_type == "prompt_feedback" and isinstance(text, dict):
+            state.prompt_feedback = text
+            continue
+        if not normalized.include_thoughts and (
+            event_type in ("thinking", "reasoning_images")
+            or (isinstance(text, ThoughtSignatureEvent) and text.thought)
+            or (isinstance(text, CandidatePart) and text.is_thought)
+        ):
+            continue
         if event_type == "usage":
             state.final_usage = text if isinstance(text, dict) else None
             continue
         if event_type == "finish_reason":
-            if is_terminal_wire_finish_reason(text):
+            if (
+                state.final_finish_reason not in BLOCKED_REASONS
+                and is_terminal_wire_finish_reason(text)
+            ):
                 state.saw_terminal_finish_reason = True
-                state.final_finish_reason = (
-                    to_gemini_finish_reason(text)
-                    if isinstance(text, int)
-                    else str(text)
-                )
+                state.final_finish_reason = to_gemini_finish_reason(str(text))
             continue
         if event_type == "response_id":
             state.latest_response_id = str(text)
@@ -204,6 +223,27 @@ async def _iter_single_stream_attempt(
         )
         if chunk:
             state.sig_buffer.consume()
+            if (
+                (event_type == "body" and text)
+                or (
+                    event_type == "tool_calls"
+                    and isinstance(text, list)
+                    and any(valid_function_call(call) for call in text)
+                )
+                or (
+                    event_type == "images"
+                    and isinstance(text, list)
+                    and any(
+                        isinstance(img, GeneratedImage) and img.data for img in text
+                    )
+                )
+                or (
+                    event_type == "candidate_part"
+                    and isinstance(text, CandidatePart)
+                    and text.visible
+                )
+            ):
+                state.has_visible_output = True
             if not state.has_yielded_data:
                 state.ttft_ms = (time.perf_counter() - stream_start_time) * 1000
                 logger.info(
@@ -349,6 +389,14 @@ def build_gemini_streaming_response(
                             stream_start_time=stream_start_time,
                         ):
                             yield chunk
+                    if (
+                        not state.has_visible_output
+                        and not state.prompt_feedback
+                        and state.final_finish_reason not in BLOCKED_REASONS
+                    ):
+                        raise EmptyOutputError(
+                            f"Upstream returned no visible output (finish_reason={state.final_finish_reason})"
+                        )
                     if not state.saw_terminal_finish_reason:
                         raise TransportError(
                             "Stream ended without a terminal finish_reason (incomplete response)"
@@ -357,6 +405,11 @@ def build_gemini_streaming_response(
                     stream_completed = True
                     break
                 except Exception as exc:
+                    if (
+                        state.prompt_feedback
+                        or state.final_finish_reason in BLOCKED_REASONS
+                    ):
+                        raise
                     last_stream_error = exc
                     if (
                         isinstance(exc, AuthError)
@@ -381,16 +434,19 @@ def build_gemini_streaming_response(
                         ):
                             continue
                         raise
-                    if await handle_exc_fn(  # type: ignore[misc]
-                        exc,
-                        attempt=ordinary_attempt,
-                        model_path=model_path,
-                        normalized_model=normalized.model,
-                        request_ctx=request_ctx,
-                        has_yielded_data=state.has_yielded_data,
-                        endpoint="streamGenerateContent",
-                        stream=True,
-                        duration_ms=(time.perf_counter() - attempt_start) * 1000,
+                    if (
+                        await handle_exc_fn(  # type: ignore[misc]
+                            exc,
+                            attempt=ordinary_attempt,
+                            model_path=model_path,
+                            normalized_model=normalized.model,
+                            request_ctx=request_ctx,
+                            has_yielded_data=state.has_yielded_data,
+                            endpoint="streamGenerateContent",
+                            stream=True,
+                            duration_ms=(time.perf_counter() - attempt_start) * 1000,
+                        )
+                        and not state.has_yielded_data
                     ):
                         ordinary_attempt += 1
                         auth_manager.current_prepared = None
@@ -414,6 +470,7 @@ def build_gemini_streaming_response(
             yield format_sse_usage(
                 state.final_usage,
                 finish_reason=state.final_finish_reason,
+                prompt_feedback=state.prompt_feedback,
                 model_version=target_model,
                 response_id=state.latest_response_id,
             )

@@ -255,7 +255,7 @@ def encode_count_tokens_body(
     if has_system or has_tools or has_media or has_media_res:
         generate_sub: list[object] = [
             norm_model,
-            [content.to_wire() for content in contents],
+            [content.to_wire(norm_model) for content in contents],
             None,
             generation_config.values if generation_config else None,
             None,
@@ -272,7 +272,7 @@ def encode_count_tokens_body(
         ), has_system
     payload_simple: list[object] = [
         norm_model,
-        [content.to_wire() for content in contents],
+        [content.to_wire(norm_model) for content in contents],
     ]
     return json.dumps(payload_simple, separators=(",", ":"), ensure_ascii=False), False
 

@@ -426,7 +426,7 @@ def test_normalize_gemini_request_enforces_gemini4_thinking_and_cached_content_a
 
     from aistudio_api.infrastructure.config import invalidate_config_cache
 
-    for bad_tc in (
+    for low_tc in (
         {"thinkingLevel": "MINIMAL"},
         {"thinkingLevel": 4},
         {"thinkingLevel": "NONE"},
@@ -437,11 +437,17 @@ def test_normalize_gemini_request_enforces_gemini4_thinking_and_cached_content_a
         req = GeminiGenerateContentRequest.model_validate(
             {
                 "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
-                "generationConfig": {"thinkingConfig": bad_tc},
+                "generationConfig": {"thinkingConfig": low_tc},
             }
         )
-        with pytest.raises(ValueError, match="gemini-4"):
-            normalize_gemini_request(req, "gemini-4-hydrogen")
+        normalized = normalize_gemini_request(req, "gemini-4-hydrogen")
+        assert normalized.include_thoughts == (
+            low_tc.get("thinkingLevel") in ("MINIMAL", 4)
+        )
+        if "includeThoughts" not in low_tc:
+            assert (normalized.generation_config_overrides or {})[
+                "thinking_config"
+            ] == [1, None, None, 1]
 
     # Dynamic thinkingBudget (-1) and XHIGH (wire 6) are allowed on Gemini 4 models
     req_dyn_g4 = GeminiGenerateContentRequest.model_validate(

@@ -235,7 +235,11 @@ def _normalize_generation_config(
             )
             if normalized_thinking is not None:
                 overrides["thinking_config"] = normalized_thinking
-            elif "thinking_config" in overrides:
+            elif "thinking_config" in overrides and not (
+                isinstance(generation_config.thinkingConfig, dict)
+                and generation_config.thinkingConfig.keys()
+                <= {"includeThoughts", "include_thoughts"}
+            ):
                 overrides["thinking_config"] = None
         if generation_config.responseModalities is not None:
             norm_modalities = normalize_gemini_modalities(
@@ -282,7 +286,13 @@ def _normalize_generation_config(
         generation_config.reasoningEffort if generation_config else None
     ) or req_reasoning_effort
     if effective_effort is not None and (
-        generation_config is None or generation_config.thinkingConfig is None
+        generation_config is None
+        or generation_config.thinkingConfig is None
+        or (
+            isinstance(generation_config.thinkingConfig, dict)
+            and generation_config.thinkingConfig.keys()
+            <= {"includeThoughts", "include_thoughts"}
+        )
     ):
         level = parse_thinking_level(effective_effort, model=model)
         if level is not None:
@@ -299,6 +309,12 @@ def _normalize_generation_config(
         overrides["thinking_config"] = None
         overrides["max_tokens"] = None
 
+    if overrides and (
+        model_defaults.drop_unsupported_params
+        or model.removeprefix("models/").lower().startswith("gemini-")
+    ):
+        overrides.pop("presence_penalty", None)
+        overrides.pop("frequency_penalty", None)
     return overrides or None
 
 

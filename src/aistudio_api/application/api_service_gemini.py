@@ -39,6 +39,7 @@ from aistudio_api.application.auth_retry import (
 )
 from aistudio_api.application.chat_service import normalize_gemini_request
 from aistudio_api.application.error_classifier import (
+    BLOCKED_REASONS,
     classify_gemini_error_payload,
     clean_upstream_error_message,
     to_gemini_finish_reason,
@@ -65,6 +66,7 @@ from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AccountVerificationRequiredError,
     AuthError,
+    EmptyOutputError,
     SessionExpiredError,
     TransportError,
 )
@@ -158,14 +160,23 @@ async def _do_generate_content(
             )
             auth_manager.current_prepared = None
 
-            raw_fr = output.candidates[0].finish_reason if output.candidates else None
+            cand = output.candidates[0] if output.candidates else None
+            raw_fr = cand.finish_reason if cand else None
+            final_fr = to_gemini_finish_reason(raw_fr)
+            if not cand or (
+                not cand.prompt_feedback
+                and final_fr not in BLOCKED_REASONS
+                and not any(part.visible for part in cand.parts)
+            ):
+                raise EmptyOutputError(
+                    f"Upstream returned no visible output (finish_reason={raw_fr!r})"
+                )
             if is_gemini4_model(
                 normalized.model
             ) and not is_terminal_wire_finish_reason(raw_fr):
                 raise TransportError(
                     f"Non-streaming response ended without a terminal finish_reason (got {raw_fr!r})"
                 )
-            final_fr = to_gemini_finish_reason(raw_fr)
             record_request_rotator_event(
                 "success",
                 model=normalized.model,
@@ -199,18 +210,24 @@ async def _do_generate_content(
                 pt,
                 ct,
             )
-            cand = output.candidates[0] if output.candidates else None
             return GeminiGenerateContentResponse(
+                promptFeedback=cand.prompt_feedback,
                 candidates=[
                     GeminiCandidateResponse(
                         content=GeminiContentResponse(
                             parts=to_gemini_parts(
-                                cand.parts if cand else [],
+                                [
+                                    part
+                                    for part in cand.parts
+                                    if normalized.include_thoughts
+                                    or not part.is_thought
+                                ],
+                                allow_empty_fallback=False,
                                 function_name_map=normalized.function_name_map,
                             ),
                         ),
                         finishReason=final_fr,
-                        groundingMetadata=cand.grounding_metadata if cand else None,
+                        groundingMetadata=cand.grounding_metadata,
                         index=0,
                     )
                 ],

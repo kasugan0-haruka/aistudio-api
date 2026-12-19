@@ -3,7 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -15,6 +15,7 @@ from aistudio_api.api.sse import (
 )
 from aistudio_api.application.request_normalizers import parse_thinking_level
 from aistudio_api.domain.errors import TransportError
+from aistudio_api.domain.models import ThoughtSignatureEvent
 from aistudio_api.infrastructure.config import is_gemini4_model
 from aistudio_api.infrastructure.gateway import continuation, stream_parser
 from aistudio_api.infrastructure.gateway.builtin_tools import (
@@ -76,9 +77,7 @@ async def stream(*rounds, model="classic", limit=None, sent=None):
         for i in range(0, len(data), 7):
             yield "chunk", data[i : i + 7]
 
-    gateway = StreamingGateway(
-        SimpleNamespace(send_streaming_request=send_streaming_request)
-    )
+    gateway = StreamingGateway(MagicMock(send_streaming_request=send_streaming_request))
     return [ev async for ev in gateway.stream_chat(request=request(limit), model=model)]
 
 
@@ -118,6 +117,8 @@ async def test_prompt_block_and_split_inline_signature():
         ("thought_signature", "answer"),
         ("body", "正文"),
     ]
+    assert isinstance(events[0][1], ThoughtSignatureEvent)
+    assert isinstance(events[2][1], ThoughtSignatureEvent)
     assert events[0][1].thought is True
     assert events[2][1].thought is False
     events = await stream(
@@ -226,8 +227,10 @@ def test_checkpoint_includes_limit_and_round_cap(cached, monkeypatch):
     cached["outputTokenLimit"] = 90000
     monkeypatch.setattr(continuation, "MAX_CONTINUATION_ROUNDS", 3)
     state = continuation.OutputContinuation("next", None, request().body)
-    assert json.loads(state.advance(2, "same"))[3][3] == 65536
-    assert json.loads(state.advance(22, "same"))[3][3] == 90000
+    first = state.advance(2, "same")
+    assert first and json.loads(first)[3][3] == 65536
+    second = state.advance(22, "same")
+    assert second and json.loads(second)[3][3] == 90000
     with pytest.raises(TransportError, match="rounds"):
         state.advance(22, "different")
 
@@ -252,10 +255,13 @@ async def test_grounding_remaps_local_sparse_duplicate_and_forward_references():
     events = await stream(data)
     assert (
         output.text
-        == "".join(value for kind, value in events if kind == "body")
+        == "".join(
+            value for kind, value in events if kind == "body" and isinstance(value, str)
+        )
         == "甲乙"
     )
     meta = output.candidates[0].grounding_metadata
+    assert meta is not None
     assert meta == dict(events)["grounding_metadata"]
     assert meta["searchEntryPoint"] == {"renderedContent": "html", "sdkBlob": "blob"}
     assert meta["webSearchQueries"] == ["q", "q2"]
@@ -264,6 +270,7 @@ async def test_grounding_remaps_local_sparse_duplicate_and_forward_references():
         {"web": {"uri": "b", "title": "B"}},
     ]
     supports = meta["groundingSupports"]
+    assert isinstance(supports, list)
     assert [item["groundingChunkIndices"] for item in supports] == [[0], [1], [1, 0]]
     assert [item["confidenceScores"] for item in supports] == [[0.8], [0.9], [0.7, 0.6]]
     assert supports[1]["segment"] == {
@@ -278,6 +285,7 @@ def test_unicode_sse_round_trip():
     text = "汉字\u0085\u2028\u2029\\u2028🙂"
     assert json.loads(format_sse_json(text)) == text
     body = format_sse_event("body", text)
+    assert body is not None
     usage = format_sse_usage({}, response_id=text)
     error = format_sse_error(TransportError(text))
     for frame in (body, usage, error):
@@ -300,7 +308,7 @@ async def test_unary_rpc_cancel_on_cancellation_and_blocked_write(timeout):
         if timeout and len(written) == 1:
             await asyncio.Future()
 
-    signer._proc = SimpleNamespace(
+    signer._proc = MagicMock(
         returncode=None, stdin=SimpleNamespace(write=written.append, drain=drain)
     )
     task = asyncio.create_task(
@@ -332,7 +340,7 @@ async def test_first_byte_deadline_includes_headers_and_closes_stream(monkeypatc
     monkeypatch.delenv("AISTUDIO_FIRST_BYTE_TIMEOUT", raising=False)
     assert _first_byte_timeout("classic") == 90
     monkeypatch.setenv("AISTUDIO_FIRST_BYTE_TIMEOUT", "0.02")
-    gateway = StreamingGateway(SimpleNamespace(send_streaming_request=stall))
+    gateway = StreamingGateway(MagicMock(send_streaming_request=stall))
     with pytest.raises(TransportError, match="first byte"):
         await anext(gateway.stream_chat(request=request(), model="classic"))
     assert closed.is_set()
@@ -344,7 +352,7 @@ async def test_first_byte_deadline_includes_headers_and_closes_stream(monkeypatc
 
 @pytest.mark.parametrize("paid", [True, 1])
 async def test_catalog_and_cached_capabilities(monkeypatch, paid):
-    row = [None] * 96
+    row: list[object] = [None] * 96
     row[0], row[6], row[7] = "models/novel", 32768, ["newMethod"]
     row[64], row[71] = [91, 25, 52], [None] * 6 + [[1, 2, 3, 4, 5, 99]]
     row[78], row[85], row[95] = [None, None, None, 1], 52000, paid
@@ -370,8 +378,7 @@ async def test_catalog_and_cached_capabilities(monkeypatch, paid):
     assert supports_long_output_capability("novel") and is_gemini4_model("novel")
     assert parse_thinking_level("XHIGH", model="novel") == ThinkingLevel.XHIGH
     assert parse_thinking_level("MINIMAL", model="novel") == ThinkingLevel.MINIMAL
-    with pytest.raises(ValueError, match="cannot be disabled"):
-        parse_thinking_level("off", model="novel")
+    assert parse_thinking_level("off", model="novel") is ThinkingLevel.MINIMAL
     item["capabilityCodes"] = [25]
     item["thinkingLevels"] = []
     assert not supports_long_output_capability("gemini-4-neon")
@@ -401,7 +408,7 @@ async def test_first_byte_timeout_cancels_ipc_after_status(monkeypatch):
         if msg["method"] == "rpc.send":
             signer._streams[msg["id"]].put_nowait({"event": "response", "status": 200})
 
-    signer._proc = SimpleNamespace(
+    signer._proc = MagicMock(
         returncode=None, stdin=SimpleNamespace(write=write, drain=AsyncMock())
     )
     transport = HTTPStreamTransport(ipc_process=signer)
@@ -411,9 +418,7 @@ async def test_first_byte_timeout_cancels_ipc_after_status(monkeypatch):
         return transport.send_streaming_request(**kwargs, cookies={}, tier="Free")
 
     monkeypatch.setenv("AISTUDIO_FIRST_BYTE_TIMEOUT", "0.05")
-    gateway = StreamingGateway(
-        SimpleNamespace(send_streaming_request=send_streaming_request)
-    )
+    gateway = StreamingGateway(MagicMock(send_streaming_request=send_streaming_request))
     with pytest.raises(TransportError, match="first byte"):
         await anext(gateway.stream_chat(request=request(), model="classic"))
     assert [msg["method"] for msg in messages] == ["rpc.send", "rpc.cancel"]

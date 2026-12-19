@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 
 from .wire_spec import GenerationConfigIndex, JspbArray, PartIndex
@@ -44,8 +44,13 @@ def encode_wire_base64_str(value: object) -> str:
     return base64.b64encode(decode_wire_base64_bytes(value)).decode("ascii")
 
 
+MISSING_SIGNATURE = "skip_thought_signature_validator"
+
+
 def normalize_thought_signature(value: str) -> str:
     """Normalize valid Base64 thoughtSignature (any length) to canonical padded standard Base64."""
+    if value == MISSING_SIGNATURE:
+        return value
     try:
         return encode_wire_base64_str(value)
     except ValueError:
@@ -447,8 +452,18 @@ class AistudioContent:
     role: str
     parts: list[AistudioPart]
 
-    def to_wire(self):
-        return [[part.to_wire() for part in self.parts], self.role]
+    def to_wire(self, model: str = "") -> list:
+        first_call = self.role == "model" and not model.removeprefix(
+            "models/"
+        ).lower().startswith(("gemini-1", "gemini-2", "gemma-"))
+        encoded = []
+        for part in self.parts:
+            if first_call and not part.thought and part.function_call:
+                first_call = False
+                if not part.thought_signature:
+                    part = replace(part, thought_signature=MISSING_SIGNATURE)
+            encoded.append(part.to_wire())
+        return [encoded, self.role]
 
     @classmethod
     def from_user_prompt(

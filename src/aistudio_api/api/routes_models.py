@@ -29,7 +29,13 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
     display_name = str(model_data.get("displayName") or clean_id)
     description = str(model_data.get("description") or f"Google {display_name} model")
     input_tokens = int(str(model_data.get("inputTokenLimit") or 1048576))
-    output_tokens = int(str(model_data.get("outputTokenLimit") or 8192))
+    output_tokens = int(
+        str(
+            model_data.get("continuedOutputTokenLimit")
+            or model_data.get("outputTokenLimit")
+            or 8192
+        )
+    )
     raw_methods = model_data.get("supportedGenerationMethods")
     methods = (
         [str(x) for x in raw_methods]
@@ -73,7 +79,6 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
 
 
 @router.get("/v1beta/models", response_model=GeminiModelListResponse)
-@router.get("/v1/models", response_model=GeminiModelListResponse)
 async def list_models(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> GeminiModelListResponse:
@@ -87,7 +92,6 @@ async def list_models(
 
 
 @router.get("/v1beta/models/{model_id:path}", response_model=GeminiModelResponse)
-@router.get("/v1/models/{model_id:path}", response_model=GeminiModelResponse)
 async def get_model(
     model_id: str,
     runtime_state: RuntimeState = Depends(get_runtime_state),

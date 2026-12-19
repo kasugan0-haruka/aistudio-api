@@ -82,6 +82,7 @@ class GeminiCandidateResponse(BaseModel):
 
 
 class GeminiGenerateContentResponse(BaseModel):
+    promptFeedback: dict[str, object] | None = None
     candidates: list[GeminiCandidateResponse]
     usageMetadata: GeminiUsageMetadata | None = None
     modelVersion: str | None = None

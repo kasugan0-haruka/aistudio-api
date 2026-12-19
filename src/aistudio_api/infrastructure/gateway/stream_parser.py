@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from io import StringIO
 
 from aistudio_api.domain.errors import TransportError
+from aistudio_api.domain.models import CandidatePart
 
 XSSI_PREFIX = ")]}'"
 MAX_CHUNK_BYTES = 16 * 1024 * 1024
@@ -139,3 +140,86 @@ class IncrementalJSONStreamParser:
     def finish(self) -> Iterator[list[object]]:
         self._finished = True
         return iter(())
+
+
+class InlineThought:
+    """Split an initial inline thought, keeping each signature with its carrier."""
+
+    _pairs = (
+        ("[:thought", ":]"),
+        ("[_thought", "]_"),
+        ("⌊thought", "⌋"),
+        ("<thought>", "</thought>"),
+        ("【_thought", "_】"),
+        ("【thought", "】"),
+    )
+
+    def __init__(self) -> None:
+        self.started = False
+        self.pending: list[CandidatePart] = []
+        self.size = 0
+        self.closing = ""
+        self.tail = ""
+
+    def feed(self, part: CandidatePart) -> list[CandidatePart]:
+        if self.started or part.kind != "text":
+            return [*self.flush(), part] if self.pending else [part]
+        self.pending.append(part)
+        self.size += len(part.text.encode("utf-8"))
+        if self.size > MAX_CHUNK_BYTES:
+            raise TransportError("Inline thought exceeds 16 MiB buffer limit")
+        if not self.closing:
+            prefix = "".join(p.text for p in self.pending).lstrip().lower()
+            for opening, closing in self._pairs:
+                if opening.startswith(prefix):
+                    return []
+                if prefix.startswith(opening):
+                    if opening != "<thought>" and prefix[len(opening)].isalnum():
+                        break
+                    self.closing = closing
+                    break
+            if not self.closing:
+                return self.flush()
+        window = self.tail + part.text
+        if self.closing in window:
+            return self.flush()
+        self.tail = window[-len(self.closing) :]
+        return []
+
+    def flush(self) -> list[CandidatePart]:
+        self.started = True
+        parts, self.pending = self.pending, []
+        if not self.closing or not parts:
+            return parts
+        text = "".join(p.text for p in parts).lstrip()
+        opening = next(o for o, c in self._pairs if c == self.closing)
+        thought, _, body = text[len(opening) :].partition(self.closing)
+        thought = thought.strip()
+        body = body.lstrip("\r\n ")
+        # Only the frame containing the body can sign it.
+        carriers = parts[:-1] if body else parts
+        signatures = [p.thought_signature for p in carriers if p.thought_signature]
+        result = [
+            CandidatePart(
+                kind="standalone_signature", thought=True, thought_signature=sig
+            )
+            for sig in (signatures[:-1] if thought else signatures)
+        ]
+        if thought:
+            result.append(
+                CandidatePart(
+                    kind="thinking",
+                    thought=True,
+                    text=thought,
+                    thought_signature=signatures[-1] if signatures else "",
+                )
+            )
+        if body:
+            result.append(
+                CandidatePart(
+                    kind="text",
+                    text=body,
+                    thought_signature=parts[-1].thought_signature,
+                )
+            )
+        return result

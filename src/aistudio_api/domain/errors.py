@@ -64,6 +64,10 @@ class TransportError(RuntimeError):
     """Upstream HTTP or WAA proof transport failure before completion."""
 
 
+class EmptyOutputError(TransportError):
+    """A completed request with no usable output must never be resubmitted."""
+
+
 GRPC_CODE_TO_HTTP: dict[int, int] = {
     1: 499,  # CANCELLED
     2: 500,  # UNKNOWN
@@ -189,6 +193,11 @@ def classify_error(
         return SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
     grpc_code, msg = parse_upstream_grpc_error(body)
     clean_msg = msg or body[:200]
+    if (
+        "prompt blocked" in clean_msg.lower()
+        or "blocked by google policy" in clean_msg.lower()
+    ):
+        return RequestError(400, clean_msg)
     if is_region_restricted_payload(clean_msg) or is_region_restricted_payload(body):
         return RegionNotSupportedError(
             f"当前出口节点地区受限 (HTTP {status}): {clean_msg}"

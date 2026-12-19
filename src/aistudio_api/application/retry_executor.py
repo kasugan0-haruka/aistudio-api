@@ -28,6 +28,7 @@ from aistudio_api.domain.errors import (
     AccountVerificationRequiredError,
     AistudioError,
     AuthError,
+    EmptyOutputError,
     RegionNotSupportedError,
     RequestError,
     SessionExpiredError,
@@ -638,16 +639,19 @@ async def handle_attempt_exception(
             record_event=record_event,
         )
 
-    if (
-        isinstance(exc, RequestError)
-        and exc.status == 204
-        and not has_yielded_data
-        and attempt < max_retries - 1
+    if isinstance(exc, EmptyOutputError) or (
+        isinstance(exc, RequestError) and exc.status == 204
     ):
-        logger.warning(
-            "收到上游 204 空响应，立即重试 (%d/%d)", attempt + 1, max_retries
+        _record_and_raise(
+            exc,
+            model=target_model,
+            http_status=502,
+            error_type="upstream_error",
+            request_ctx=request_ctx,
+            endpoint=endpoint,
+            stream=stream,
+            duration_ms=duration_ms,
         )
-        return True
 
     if (
         is_transient_rpc_error(exc)

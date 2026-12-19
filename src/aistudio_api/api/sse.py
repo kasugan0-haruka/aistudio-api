@@ -178,6 +178,7 @@ def format_sse_usage(
     final_usage: dict[str, object] | None,
     *,
     finish_reason: str = "STOP",
+    prompt_feedback: dict[str, object] | None = None,
     model_version: str | None = None,
     response_id: str | None = None,
 ) -> str:
@@ -200,6 +201,8 @@ def format_sse_usage(
         ],
         "usageMetadata": usage_dict,
     }
+    if prompt_feedback:
+        payload["promptFeedback"] = prompt_feedback
     if model_version:
         payload["modelVersion"] = model_version
     if response_id:

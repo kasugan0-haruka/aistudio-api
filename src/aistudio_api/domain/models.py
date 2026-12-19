@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+BLOCKED_FINISH_CODES = frozenset({3,4,7,8,9,11,14,17})
+
 
 @dataclass
 class GeneratedImage:
@@ -24,6 +26,32 @@ class CandidatePart:
     payload: dict[str, object] | None = None
     chunk_start: bool = False
     end_of_chunk: bool = True
+
+    @property
+    def is_thought(self) -> bool:
+        return self.thought or self.kind in ("thinking", "reasoning_image")
+
+    @property
+    def visible(self) -> bool:
+        if self.is_thought:
+            return False
+        payload = self.payload or {}
+        return bool(
+            (self.kind == "text" and self.text)
+            or (self.kind == "function_call" and valid_function_call(payload))
+            or (self.kind == "image" and self.image and self.image.data)
+            or (
+                self.kind == "file_data"
+                and (payload.get("fileUri") or payload.get("file_uri"))
+            )
+        )
+
+
+def valid_function_call(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    name = payload.get("name")
+    return isinstance(name, str) and bool(name.strip())
 
 
 class ThoughtSignatureEvent(str):
@@ -70,6 +98,7 @@ class Candidate:
     finish_reason: int | None = None
     raw_finish_reason: int | None = None
     grounding_metadata: dict[str, object] | None = None
+    prompt_feedback: dict[str, object] | None = None
     finish_message: str = ""
     safety_ratings: list[dict[str, object]] = field(default_factory=list)
     continuation_token: str = ""

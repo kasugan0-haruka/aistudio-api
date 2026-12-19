@@ -16,7 +16,7 @@ from aistudio_api.api.response_models import (
     GeminiUsageMetadata,
     GeminiVideoMetadataResponse,
 )
-from aistudio_api.domain.models import CandidatePart
+from aistudio_api.domain.models import CandidatePart, valid_function_call
 
 
 def _coerce_usage_int(value: object) -> int:
@@ -117,6 +117,7 @@ def to_gemini_parts(
                 parts.append(
                     GeminiPartResponse(
                         text=part.text,
+                        thought=True if part.thought else None,
                         thoughtSignature=sig,
                     )
                 )
@@ -125,7 +126,7 @@ def to_gemini_parts(
                 continue
             parts.append(
                 GeminiPartResponse(
-                    thought=True if part.kind == "reasoning_image" else None,
+                    thought=True if part.is_thought else None,
                     thoughtSignature=sig or part.image.thought_signature or None,
                     inlineData=GeminiInlineDataResponse(
                         mimeType=part.image.mime,
@@ -136,7 +137,9 @@ def to_gemini_parts(
             )
         elif part.kind == "function_call":
             fc = part.payload or {}
-            raw_fc_name = str(fc.get("name") or "unknown")
+            if not valid_function_call(fc):
+                continue
+            raw_fc_name = str(fc["name"])
             fc_name = (
                 function_name_map.get(raw_fc_name, raw_fc_name)
                 if function_name_map
@@ -156,7 +159,11 @@ def to_gemini_parts(
             fc_id = fc.get("call_id") or fc.get("id")
             if fc_id:
                 payload.id = str(fc_id)
-            effective_sig = sig or str(fc.get("thought_signature") or "") or None
+            effective_sig = (
+                sig
+                or str(fc.get("thought_signature") or fc.get("thoughtSignature") or "")
+                or None
+            )
             parts.append(
                 GeminiPartResponse(functionCall=payload, thoughtSignature=effective_sig)
             )

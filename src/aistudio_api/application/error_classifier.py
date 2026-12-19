@@ -19,6 +19,7 @@ from aistudio_api.domain.errors import (
     UsageLimitExceeded,
     parse_upstream_grpc_error,
 )
+from aistudio_api.domain.models import BLOCKED_FINISH_CODES
 
 SHORT_RATE_LIMIT_COOLDOWN_SECONDS = 600
 
@@ -43,6 +44,11 @@ WIRE_TO_GEMINI_FINISH_REASON: dict[int, str] = {
     17: "IMAGE_RECITATION",
     18: "MISSING_THOUGHT_SIGNATURE",
 }
+
+BLOCKED_REASONS = frozenset(
+    WIRE_TO_GEMINI_FINISH_REASON[code] for code in BLOCKED_FINISH_CODES
+)
+
 
 _HTTP_STATUS_MAP = {
     400: "INVALID_ARGUMENT",

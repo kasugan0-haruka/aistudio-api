@@ -17,6 +17,7 @@ from aistudio_api.application.chat_content_normalizer import (
     _parse_video_mode,
 )
 from aistudio_api.application.request_normalizers import (
+    include_thoughts,
     normalize_gemini_safety_settings,
 )
 from aistudio_api.infrastructure.config import is_hydrogen_model, is_neon_model
@@ -42,6 +43,7 @@ class NormalizedGeminiRequest:
     top_k: int | None = None
     max_tokens: int | None = None
     generation_config_overrides: dict[str, object] | None = None
+    include_thoughts: bool = True
     function_name_map: dict[str, str] = field(default_factory=dict)
 
 
@@ -95,6 +97,12 @@ def normalize_gemini_request(
     return NormalizedGeminiRequest(
         model=model,
         contents=contents,
+        include_thoughts=include_thoughts(
+            generation_config.thinkingConfig if generation_config else None,
+            (generation_config.reasoningEffort if generation_config else None)
+            or req.reasoningEffort,
+            model,
+        ),
         system_instruction=system_instruction,
         tools=tools,
         tool_config=tool_config,

@@ -18,6 +18,7 @@ from .builtin_tools import (
 )
 from .continuation import CONTINUATION_ROUND_TOKENS, total_output_limit
 from .model_defaults import resolve_model_defaults
+from .schema_encoder import encode_playground_function_name
 from .wire_part_parser import (
     WIRE_PART_FILE_DATA_INDEX,
     parse_response_part,
@@ -96,7 +97,9 @@ class AistudioWireCodec:
         if not model.startswith("models/"):
             model = f"models/{model}"
         body[self.MODEL_INDEX] = model
-        body[self.CONTENTS_INDEX] = [content.to_wire() for content in request.contents]
+        body[self.CONTENTS_INDEX] = [
+            content.to_wire(model) for content in request.contents
+        ]
         body[self.SAFETY_INDEX] = request.safety_settings
         body[self.GENERATION_CONFIG_INDEX] = request.generation_config.values
         if not supports_long_output_capability(model) and isinstance(
@@ -262,7 +265,9 @@ class AistudioWireCodec:
                 effective_tools = None
             elif allowed_names is not None and effective_tools:
                 filtered_tools: list[list[object]] = []
-                allowed_set = set(allowed_names)
+                allowed_set = {
+                    encode_playground_function_name(name) for name in allowed_names
+                }
                 for t in effective_tools:
                     if isinstance(t, list) and len(t) > 1 and isinstance(t[1], list):
                         filtered_decls = [

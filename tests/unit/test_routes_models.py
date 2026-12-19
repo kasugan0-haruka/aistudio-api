@@ -62,14 +62,15 @@ async def test_get_single_model_returns_model_object(monkeypatch, discovered_mod
 
 
 @pytest.mark.asyncio
-async def test_v1_models_endpoint_alias_works(monkeypatch):
+async def test_v1_models_returns_openai_catalog(monkeypatch, discovered_model):
     monkeypatch.setattr(settings, "api_keys", frozenset())
     async with _build_client() as client:
         response = await client.get("/v1/models")
         assert response.status_code == 200
         data = response.json()
-        assert "models" in data
-        assert isinstance(data["models"], list)
+        assert "models" not in data
+        assert data["object"] == "list"
+        assert data["data"][0]["id"] == "gemini-3.7-flash"
 
 
 @pytest.mark.asyncio

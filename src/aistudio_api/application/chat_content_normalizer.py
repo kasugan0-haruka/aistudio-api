@@ -113,6 +113,7 @@ def _normalize_contents(
                 )
                 parts.append(
                     AistudioPart(
+                        thought=bool(part.thought),
                         function_call=(fc_name, args_payload, fc.id)
                         if fc.id
                         else (fc_name, args_payload),
@@ -206,24 +207,7 @@ def _normalize_system_instruction(
 ) -> AistudioContent | None:
     if sys_inst is None:
         return None
-    sys_parts = [
-        AistudioPart(
-            text=part.text,
-            thought_signature=part.thoughtSignature,
-        )
-        if part.text is not None
-        else AistudioPart(
-            inline_data=(
-                part.inlineData.mimeType,
-                encode_wire_base64_str(part.inlineData.data),
-            )
-            if part.inlineData
-            else ("", ""),
-            thought_signature=part.thoughtSignature,
-        )
-        for part in sys_inst.parts
-        if part.text is not None or part.inlineData is not None
-    ]
+    sys_parts = _normalize_contents([sys_inst], {})[0].parts
     if not sys_parts:
         return None
     return AistudioContent(role=sys_inst.role or "user", parts=sys_parts)

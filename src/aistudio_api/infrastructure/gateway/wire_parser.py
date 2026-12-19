@@ -6,6 +6,7 @@ import base64
 import re
 
 from aistudio_api.domain.models import (
+    BLOCKED_FINISH_CODES,
     Candidate,
     CandidatePart,
     GeneratedImage,
@@ -18,6 +19,7 @@ from aistudio_api.infrastructure.gateway.media_audio import (
     merge_audio_images,
     pcm_to_wav,
 )
+from aistudio_api.infrastructure.gateway.stream_parser import InlineThought
 from aistudio_api.infrastructure.gateway.wire_part_parser import (
     ResponsePart,
     _coerce_code_execution_result_payload,
@@ -257,10 +259,20 @@ def _apply_prompt_feedback(chunk: list[object], candidate: Candidate) -> None:
     if not isinstance(fb, list):
         return
     block_code = coerce_int(fb[0]) if len(fb) > 0 else None
-    if block_code is not None and candidate.finish_reason in (None, 0):
-        candidate.finish_reason = _PROMPT_BLOCK_TO_FINISH_REASON.get(
-            block_code, block_code
-        )
+    if block_code:
+        candidate.prompt_feedback = {
+            "blockReason": {
+                1: "SAFETY",
+                2: "OTHER",
+                3: "BLOCKLIST",
+                4: "PROHIBITED_CONTENT",
+                5: "IMAGE_SAFETY",
+            }.get(block_code, "OTHER")
+        }
+        if len(fb) > 2 and isinstance(fb[2], str) and fb[2]:
+            candidate.prompt_feedback["blockReasonMessage"] = fb[2]
+    if block_code and candidate.finish_reason in (None, 0):
+        candidate.finish_reason = _PROMPT_BLOCK_TO_FINISH_REASON.get(block_code, 5)
     if len(fb) > 1 and isinstance(fb[1], list) and not candidate.safety_ratings:
         candidate.safety_ratings = fb[1]
     if (
@@ -523,10 +535,6 @@ def parse_text_output(
                     merged.parts[-1].end_of_chunk = part.end_of_chunk
                 else:
                     merged.parts.append(part)
-        if parsed.text:
-            merged.text += parsed.text
-        if parsed.thinking:
-            merged.thinking += parsed.thinking
         if parsed.images:
             merged.images.extend(parsed.images)
         if parsed.reasoning_images:
@@ -549,16 +557,27 @@ def parse_text_output(
             merged.code_output = "\n".join(
                 filter(None, [merged.code_output, parsed.code_output])
             )
-        if parsed.raw_finish_reason:
+        if (
+            parsed.raw_finish_reason
+            and merged.finish_reason not in BLOCKED_FINISH_CODES
+            and not merged.prompt_feedback
+        ):
             merged.raw_finish_reason = parsed.raw_finish_reason
             if parsed.raw_finish_reason != WIRE_FINISH_REASON_CONTINUING:
                 merged.finish_reason = parsed.raw_finish_reason
+        if parsed.prompt_feedback:
+            merged.prompt_feedback = parsed.prompt_feedback
         if parsed.finish_message:
             merged.finish_message = parsed.finish_message
         if parsed.safety_ratings:
             merged.safety_ratings = parsed.safety_ratings
         if parsed.continuation_token:
             merged.continuation_token = parsed.continuation_token
+    inline = InlineThought()
+    merged.parts = [part for raw_part in merged.parts for part in inline.feed(raw_part)]
+    merged.parts.extend(inline.flush())
+    merged.text = "".join(p.text for p in merged.parts if p.kind == "text")
+    merged.thinking = "".join(p.text for p in merged.parts if p.kind == "thinking")
     merged.grounding_metadata = metadata.render()
     merged.parts = merge_audio_candidate_parts(merged.parts)
     merged.images = merge_audio_images(merged.images)

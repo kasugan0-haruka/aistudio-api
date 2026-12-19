@@ -68,8 +68,6 @@ def test_normalize_gemini_request_exposes_generation_config_overrides():
             None,
             ["test_response"],
         ],
-        "presence_penalty": 0.1,
-        "frequency_penalty": 0.2,
         "response_logprobs": True,
         "logprobs": 5,
         "media_resolution": 2,

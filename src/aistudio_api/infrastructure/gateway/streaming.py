@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
 from aistudio_api.domain.errors import (
+    EmptyOutputError,
     RequestError,
     SessionExpiredError,
     TransportError,
@@ -17,7 +18,7 @@ from aistudio_api.domain.errors import (
     is_html_payload,
     is_login_redirect_payload,
 )
-from aistudio_api.domain.models import CandidatePart, ThoughtSignatureEvent
+from aistudio_api.domain.models import BLOCKED_FINISH_CODES, ThoughtSignatureEvent
 from aistudio_api.infrastructure.gateway.client import PreparedRequest
 from aistudio_api.infrastructure.gateway.continuation import (
     OutputContinuation,
@@ -30,6 +31,7 @@ from aistudio_api.infrastructure.gateway.session import GatewaySession
 from aistudio_api.infrastructure.gateway.stream_parser import (
     MAX_CHUNK_BYTES,
     IncrementalJSONStreamParser,
+    InlineThought,
 )
 from aistudio_api.infrastructure.gateway.wire_parser import (
     WIRE_RESPONSE_ID_INDEX,
@@ -73,89 +75,6 @@ def _first_byte_timeout(model: str) -> float | None:
     return seconds or None
 
 
-class _InlineThought:
-    """Split an initial inline thought, keeping each signature with its carrier."""
-
-    _pairs = (
-        ("[:thought", ":]"),
-        ("[_thought", "]_"),
-        ("⌊thought", "⌋"),
-        ("<thought>", "</thought>"),
-        ("【_thought", "_】"),
-        ("【thought", "】"),
-    )
-
-    def __init__(self) -> None:
-        self.started = False
-        self.pending: list[CandidatePart] = []
-        self.size = 0
-        self.closing = ""
-        self.tail = ""
-
-    def feed(self, part: CandidatePart) -> list[CandidatePart]:
-        if self.started or part.kind != "text":
-            return [*self.flush(), part] if self.pending else [part]
-        self.pending.append(part)
-        self.size += len(part.text.encode("utf-8"))
-        if self.size > MAX_CHUNK_BYTES:
-            raise TransportError("Inline thought exceeds 16 MiB buffer limit")
-        if not self.closing:
-            prefix = "".join(p.text for p in self.pending).lstrip().lower()
-            for opening, closing in self._pairs:
-                if opening.startswith(prefix):
-                    return []
-                if prefix.startswith(opening):
-                    if opening != "<thought>" and prefix[len(opening)].isalnum():
-                        break
-                    self.closing = closing
-                    break
-            if not self.closing:
-                return self.flush()
-        window = self.tail + part.text
-        if self.closing in window:
-            return self.flush()
-        self.tail = window[-len(self.closing) :]
-        return []
-
-    def flush(self) -> list[CandidatePart]:
-        self.started = True
-        parts, self.pending = self.pending, []
-        if not self.closing or not parts:
-            return parts
-        text = "".join(p.text for p in parts).lstrip()
-        opening = next(o for o, c in self._pairs if c == self.closing)
-        thought, _, body = text[len(opening) :].partition(self.closing)
-        thought = thought.strip()
-        body = body.lstrip("\r\n ")
-        # Only the frame containing the body can sign it.
-        carriers = parts[:-1] if body else parts
-        signatures = [p.thought_signature for p in carriers if p.thought_signature]
-        result = [
-            CandidatePart(
-                kind="standalone_signature", thought=True, thought_signature=sig
-            )
-            for sig in (signatures[:-1] if thought else signatures)
-        ]
-        if thought:
-            result.append(
-                CandidatePart(
-                    kind="thinking",
-                    thought=True,
-                    text=thought,
-                    thought_signature=signatures[-1] if signatures else "",
-                )
-            )
-        if body:
-            result.append(
-                CandidatePart(
-                    kind="text",
-                    text=body,
-                    thought_signature=parts[-1].thought_signature,
-                )
-            )
-        return result
-
-
 class StreamingGateway:
     def __init__(self, session: GatewaySession | None = None):
         self._session = session
@@ -176,7 +95,7 @@ class StreamingGateway:
         cumulative_usage: dict[str, object] | None = None
         current_body = request_body
         grounding = GroundingMetadata()
-        inline = _InlineThought()
+        inline = InlineThought()
         timeout = _first_byte_timeout(model)
         while True:
             parser = IncrementalJSONStreamParser()
@@ -221,9 +140,14 @@ class StreamingGateway:
                     latest_response_id = str(parsed_chunk[WIRE_RESPONSE_ID_INDEX])
                     events.append(("response_id", latest_response_id))
                 candidate = parse_response_chunk(parsed_chunk, grounding=grounding)
+                if candidate.prompt_feedback:
+                    events.append(("prompt_feedback", candidate.prompt_feedback))
                 if candidate.continuation_token:
                     latest_continuation_token = candidate.continuation_token
-                if candidate.raw_finish_reason:
+                if (
+                    candidate.raw_finish_reason
+                    and latest_finish_reason not in BLOCKED_FINISH_CODES
+                ):
                     latest_finish_reason = candidate.raw_finish_reason
 
                 def _flush_batch(kind: str, items: list[object]) -> None:
@@ -404,7 +328,7 @@ class StreamingGateway:
             if status_code != 200:
                 raise classify_error(status_code, raw_response)
             if not has_received_chunks:
-                raise TransportError(
+                raise EmptyOutputError(
                     "stream ended before any data arrived (connection truncated)"
                 )
             if not emitted_any_chunk and head_sample:
@@ -423,7 +347,7 @@ class StreamingGateway:
             )
             if next_body is None:
                 if not is_terminal_wire_finish_reason(latest_finish_reason):
-                    raise TransportError(
+                    raise EmptyOutputError(
                         "stream ended without a terminal finish_reason (incomplete response)"
                     )
                 break

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from aistudio_api.config import DEFAULT_TEXT_MODEL
 from aistudio_api.domain.errors import (
+    EmptyOutputError,
     RequestError,
     SessionExpiredError,
     TransportError,
@@ -264,7 +265,7 @@ class AIStudioClient:
             if status != 200:
                 raise classify_error(status, raw_text)
             if not raw_text.strip():
-                raise TransportError("empty 200 body (connection truncated)")
+                raise EmptyOutputError("Upstream returned an empty HTTP 200 response")
             if is_login_redirect_payload(raw_text):
                 raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
             if is_html_payload(raw_text):
