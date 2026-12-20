@@ -159,6 +159,50 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
     if "cookie_keepalive" in parsed and parsed["cookie_keepalive"] is not None:
         normalize_cookie_keepalive(parsed["cookie_keepalive"])
 
+    if "api_keys" in parsed and parsed["api_keys"] is not None:
+        raw_ak = parsed["api_keys"]
+        if not isinstance(raw_ak, (list, str)):
+            raise ValueError("api_keys 必须是列表或字符串")
+        if isinstance(raw_ak, list):
+            for idx, entry in enumerate(raw_ak):
+                if isinstance(entry, str):
+                    continue
+                if not isinstance(entry, dict):
+                    raise ValueError(f"api_keys[{idx}] 必须是字符串或字典对象")
+                if "allowed_models" in entry and entry["allowed_models"] is not None:
+                    am = entry["allowed_models"]
+                    if not isinstance(am, list) or not all(
+                        isinstance(m, str) for m in am
+                    ):
+                        raise ValueError(
+                            f"api_keys[{idx}].allowed_models 必须是字符串列表"
+                        )
+                if (
+                    "enabled" in entry
+                    and entry["enabled"] is not None
+                    and not isinstance(entry["enabled"], bool)
+                ):
+                    raise ValueError(f"api_keys[{idx}].enabled 必须是布尔值")
+                for int_field in ("rpm_limit", "max_concurrency", "quota_requests"):
+                    if int_field in entry and entry[int_field] is not None:
+                        val = entry[int_field]
+                        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                            raise ValueError(
+                                f"api_keys[{idx}].{int_field} 必须是非负整数"
+                            )
+                if "model_quotas" in entry and entry["model_quotas"] is not None:
+                    mq = entry["model_quotas"]
+                    if not isinstance(mq, dict) or not all(
+                        isinstance(k, str)
+                        and isinstance(v, int)
+                        and not isinstance(v, bool)
+                        and v >= 0
+                        for k, v in mq.items()
+                    ):
+                        raise ValueError(
+                            f"api_keys[{idx}].model_quotas 必须是非负整数字典"
+                        )
+
     def _is_pos_int(v: object) -> bool:
         return isinstance(v, int) and not isinstance(v, bool) and v > 0
 

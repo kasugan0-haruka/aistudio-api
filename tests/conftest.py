@@ -272,7 +272,15 @@ def isolate_test_config(monkeypatch, _shared_test_env):
     monkeypatch.setenv("AISTUDIO_STATS_FILE", str(stats_file))
     monkeypatch.setenv("AISTUDIO_ROTATOR_STATE_FILE", str(rotator_file))
     monkeypatch.setenv("AISTUDIO_CALL_HISTORY_FILE", str(history_file))
+    monkeypatch.setenv("AISTUDIO_GE_BASE_URL", "off")
+    monkeypatch.setenv("AISTUDIO_GE_CONFIG_PATH", "off")
+    from aistudio_api.api.routes_claim import reset_claim_rate_limits
     from aistudio_api.application.call_history import call_history_store
+    from aistudio_api.config import _UNSET, settings
+    from aistudio_api.distribution import diagnostics, enforcer, ge_channel
+    from aistudio_api.distribution.store import reset_distribution_cache
+
+    monkeypatch.setattr(settings, "_data_dir", _UNSET)
     from aistudio_api.infrastructure.account.credential_cache import (
         invalidate_auth_cookie_cache,
         invalidate_meta_cache,
@@ -280,13 +288,40 @@ def isolate_test_config(monkeypatch, _shared_test_env):
     from aistudio_api.infrastructure.config import invalidate_config_cache
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
+    def _cleanup_distribution_files() -> None:
+        reset_distribution_cache()
+        enforcer.reset_enforcer_state()
+        ge_channel.reset_ge_cache()
+        diagnostics.reset_diagnostics_state()
+        reset_claim_rate_limits()
+        for fname in (
+            "distribution.db",
+            "distribution.db-wal",
+            "distribution.db-shm",
+            "daily_claim.db",
+            "daily_claim.db-wal",
+            "daily_claim.db-shm",
+            "usage.jsonl",
+            "errors.jsonl",
+        ):
+            fp = data_dir / fname
+            if fp.exists():
+                fp.unlink()
+        slots_dir = data_dir / "failure_slots"
+        if slots_dir.is_dir():
+            for sp in slots_dir.glob("*"):
+                if sp.is_file():
+                    sp.unlink()
+
     call_history_store.clear(persist=False)
+    _cleanup_distribution_files()
     invalidate_meta_cache()
     invalidate_auth_cookie_cache()
     invalidate_config_cache()
     model_discovery.invalidate_cache()
     yield
     call_history_store.clear(persist=False)
+    _cleanup_distribution_files()
     invalidate_meta_cache()
     invalidate_auth_cookie_cache()
     invalidate_config_cache()

@@ -10,6 +10,10 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from aistudio_api.distribution.enforcer import TokenLease
 
 from aistudio_api.api.state import runtime_state
 from aistudio_api.application.account_orchestrator import ensure_active_account
@@ -276,6 +280,7 @@ async def handle_gemini_predict_long_running(
     client: AIStudioClient,
     *,
     base_url: str = "",
+    lease: TokenLease | None = None,
 ) -> dict[str, object]:
     """Handle POST /v1beta/{model}:predictLongRunning (Omni video generation)."""
     norm_model = (
@@ -375,6 +380,11 @@ async def handle_gemini_predict_long_running(
             op.error_message = str(exc)
         finally:
             op.done = True
+            if lease is not None:
+                lease.settle(success=bool(op.media_bytes and not op.error_message))
 
-    operation_store.track_task(asyncio.create_task(_run_video_task()))
+    task = asyncio.create_task(_run_video_task())
+    if lease is not None:
+        task.add_done_callback(lambda _t: lease.settle(False))
+    operation_store.track_task(task)
     return op.to_dict(base_url=base_url)

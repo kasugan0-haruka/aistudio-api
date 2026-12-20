@@ -33,6 +33,7 @@ async function handleRefresh() {
       systemStore.fetchRotation(),
       systemStore.checkHealth(),
     ])
+    window.dispatchEvent(new CustomEvent('asp:global-refresh'))
     toast.success('数据已刷新')
   } finally {
     refreshing.value = false

@@ -1,0 +1,969 @@
+"""Custom multi-pool scheduled & instant lottery engine (ZERO automatic default or 16:00 pools!)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import secrets
+import sqlite3
+import time
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+
+from aistudio_api.infrastructure.utils.logger import get_logger
+
+from .enforcer import allows_any_ge_model
+from .store import (
+    _json_int_dict,
+    _json_list,
+    distribution_store,
+    generate_kasu_token,
+    normalize_quota_map,
+    normalize_str_list,
+)
+
+logger = get_logger("distribution.lottery")
+
+BJT = ZoneInfo("Asia/Shanghai")
+DEFAULT_VERIFY_TTL_DAYS = 14
+
+
+def parse_timestamp(raw: object, *, field_name: str = "timestamp") -> float:
+    """Parse Unix seconds (or ms) or ISO-8601 / Beijing time string into Unix seconds."""
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"{field_name} 不能为空")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"{field_name} 必须是有效正数时间戳")
+        # Auto-convert millisecond timestamps (> year 5138 in seconds)
+        return val / 1000.0 if val > 1e11 else val
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError(f"{field_name} 不能为空")
+        try:
+            num = float(text)
+            if math.isfinite(num) and num > 0:
+                return num / 1000.0 if num > 1e11 else num
+        except ValueError:
+            pass
+        iso = text.replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError as exc:
+            raise ValueError(
+                f"{field_name} 格式无效（支持 Unix 秒或 ISO 时间字符串）: {text}"
+            ) from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=BJT)
+        return dt.timestamp()
+    raise ValueError(f"{field_name} 类型无效")
+
+
+def parse_optional_timestamp(
+    raw: object, *, field_name: str = "timestamp"
+) -> float | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    return parse_timestamp(raw, field_name=field_name)
+
+
+def _row_to_pool(
+    row: sqlite3.Row,
+    *,
+    signup_count: int = 0,
+    won_count: int = 0,
+) -> dict[str, Any]:
+    winner_count = int(row["winner_count"])
+    mode = str(row["mode"] or "scheduled")
+    status = str(row["status"] or "open")
+    remaining_slots = (
+        max(0, winner_count - won_count) if status in ("open", "upcoming") else 0
+    )
+    return {
+        "id": str(row["id"]),
+        "title": str(row["title"]),
+        "description": str(row["description"] or ""),
+        "mode": mode,
+        "status": status,
+        "signup_start_at": float(row["signup_start_at"])
+        if row["signup_start_at"] is not None
+        else None,
+        "draw_at": float(row["draw_at"]),
+        "winner_count": winner_count,
+        "win_probability": float(row["win_probability"])
+        if row["win_probability"] is not None
+        else None,
+        "allowed_role_ids": _json_list(row["allowed_role_ids_json"]),
+        "allowed_models": _json_list(row["allowed_models_json"], ["*"]),
+        "reward_total_requests": int(row["reward_total_requests"] or 0),
+        "reward_model_quotas": _json_int_dict(row["reward_model_quotas_json"]),
+        "reward_key_ttl_hours": float(row["reward_key_ttl_hours"] or 24.0),
+        "reward_rpm": int(row["reward_rpm"] or 0),
+        "reward_max_concurrency": int(row["reward_max_concurrency"] or 0),
+        "created_at": float(row["created_at"]),
+        "updated_at": float(row["updated_at"]),
+        "drawn_at": float(row["drawn_at"]) if row["drawn_at"] is not None else None,
+        "signup_count": signup_count,
+        "won_count": won_count,
+        "remaining_slots": remaining_slots,
+    }
+
+
+def _row_to_entry(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "pool_id": str(row["pool_id"]),
+        "discord_id": str(row["discord_id"]),
+        "username": str(row["username"]),
+        "display_name": str(row["display_name"]),
+        "joined_at": float(row["joined_at"]),
+        "status": str(row["status"]),
+        "issued_key": str(row["issued_key"]) if row["issued_key"] else None,
+    }
+
+
+def _pool_entry_counts(
+    conn: sqlite3.Connection, pool_ids: list[str]
+) -> dict[str, tuple[int, int]]:
+    if not pool_ids:
+        return {}
+    placeholders = ",".join("?" for _ in pool_ids)
+    rows = conn.execute(
+        f"""
+        SELECT pool_id,
+               COUNT(*) AS total_cnt,
+               SUM(CASE WHEN status='won' THEN 1 ELSE 0 END) AS won_cnt
+        FROM lottery_entries
+        WHERE pool_id IN ({placeholders})
+        GROUP BY pool_id
+        """,
+        pool_ids,
+    ).fetchall()
+    return {
+        str(r["pool_id"]): (int(r["total_cnt"] or 0), int(r["won_cnt"] or 0))
+        for r in rows
+    }
+
+
+def _mint_winner_token_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    pool: dict[str, Any],
+    discord_id: str,
+    username: str,
+    now: float,
+) -> str:
+    token_key = generate_kasu_token()
+    while (
+        conn.execute(
+            "SELECT 1 FROM managed_tokens WHERE key=?", (token_key,)
+        ).fetchone()
+        is not None
+    ):
+        token_key = generate_kasu_token()
+
+    short_title = pool["title"][:16]
+    clean_user = (username or discord_id)[-24:]
+    token_name = f"lottery:{short_title}:{clean_user}"
+    expires_at = now + float(pool["reward_key_ttl_hours"]) * 3600.0
+    conn.execute(
+        """
+        INSERT INTO managed_tokens (
+            key, name, source, pool_id, discord_id, group_id,
+            allowed_models_json, quota_requests, used_requests,
+            model_quotas_json, used_model_quotas_json,
+            rpm_limit, max_concurrency, enabled, created_at, expires_at
+        ) VALUES (?, ?, 'lottery', ?, ?, 'default', ?, ?, 0, ?, '{}', ?, ?, 1, ?, ?)
+        """,
+        (
+            token_key,
+            token_name,
+            pool["id"],
+            discord_id,
+            json.dumps(pool["allowed_models"], ensure_ascii=False),
+            int(pool["reward_total_requests"]),
+            json.dumps(pool["reward_model_quotas"], ensure_ascii=False),
+            int(pool["reward_rpm"]),
+            int(pool["reward_max_concurrency"]),
+            now,
+            expires_at,
+        ),
+    )
+    return token_key
+
+
+def create_pool(
+    payload: dict[str, Any], *, now_ts: float | None = None
+) -> dict[str, Any]:
+    """Explicitly create a custom lottery pool (never called automatically!)."""
+    now = time.time() if now_ts is None else now_ts
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        raise ValueError("奖池标题不能为空")
+
+    description = str(payload.get("description") or "").strip()
+    mode = str(payload.get("mode") or "scheduled").strip().lower()
+    if mode not in ("scheduled", "instant"):
+        raise ValueError("奖池模式必须是 'scheduled' 或 'instant'")
+
+    draw_at = parse_timestamp(payload.get("draw_at"), field_name="draw_at")
+    signup_start_at = parse_optional_timestamp(
+        payload.get("signup_start_at"), field_name="signup_start_at"
+    )
+    if signup_start_at is not None and signup_start_at >= draw_at:
+        raise ValueError("signup_start_at 必须早于开奖时间 draw_at")
+
+    try:
+        winner_count = int(payload.get("winner_count", 1))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("winner_count 必须是正整数") from exc
+    if winner_count < 1:
+        raise ValueError("winner_count 必须大于等于 1")
+
+    raw_prob = payload.get("win_probability")
+    win_probability: float | None = None
+    if raw_prob is not None and str(raw_prob).strip() != "":
+        try:
+            win_probability = float(raw_prob)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("win_probability 必须是 0 到 1 之间的数字") from exc
+        if not (0.0 < win_probability <= 1.0):
+            raise ValueError("win_probability 必须满足 0 < p <= 1")
+
+    try:
+        ttl_hours = float(payload.get("reward_key_ttl_hours", 24.0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("reward_key_ttl_hours 必须是正数") from exc
+    if not math.isfinite(ttl_hours) or ttl_hours <= 0:
+        raise ValueError("reward_key_ttl_hours 必须大于 0")
+
+    allowed_role_ids = normalize_str_list(payload.get("allowed_role_ids"))
+    allowed_models = normalize_str_list(payload.get("allowed_models"), default=["*"])
+    reward_total_requests = max(0, int(payload.get("reward_total_requests") or 0))
+    reward_model_quotas = normalize_quota_map(payload.get("reward_model_quotas"))
+    reward_rpm = max(0, int(payload.get("reward_rpm", 2)))
+    reward_max_concurrency = max(0, int(payload.get("reward_max_concurrency", 2)))
+
+    initial_status = (
+        "upcoming" if signup_start_at is not None and signup_start_at > now else "open"
+    )
+    pool_id = f"pool_{secrets.token_hex(6)}"
+
+    with distribution_store.connect(create=True) as conn:
+        assert conn is not None
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO lottery_pools (
+                    id, title, description, mode, status, signup_start_at, draw_at,
+                    winner_count, win_probability, allowed_role_ids_json, allowed_models_json,
+                    reward_total_requests, reward_model_quotas_json, reward_key_ttl_hours,
+                    reward_rpm, reward_max_concurrency, created_at, updated_at, drawn_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    pool_id,
+                    title,
+                    description,
+                    mode,
+                    initial_status,
+                    signup_start_at,
+                    draw_at,
+                    winner_count,
+                    win_probability,
+                    json.dumps(allowed_role_ids, ensure_ascii=False),
+                    json.dumps(allowed_models, ensure_ascii=False),
+                    reward_total_requests,
+                    json.dumps(reward_model_quotas, ensure_ascii=False),
+                    ttl_hours,
+                    reward_rpm,
+                    reward_max_concurrency,
+                    now,
+                    now,
+                ),
+            )
+        row = conn.execute(
+            "SELECT * FROM lottery_pools WHERE id=?", (pool_id,)
+        ).fetchone()
+        assert row is not None
+        return _row_to_pool(row)
+
+
+def update_pool(
+    pool_id: str, payload: dict[str, Any], *, now_ts: float | None = None
+) -> dict[str, Any] | None:
+    now = time.time() if now_ts is None else now_ts
+    pid = (pool_id or "").strip()
+    if not pid:
+        return None
+    with distribution_store.connect(create=True) as conn:
+        assert conn is not None
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT * FROM lottery_pools WHERE id=?", (pid,)
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            counts = _pool_entry_counts(conn, [pid]).get(pid, (0, 0))
+            current = _row_to_pool(row, signup_count=counts[0], won_count=counts[1])
+            if current["status"] in ("drawn", "cancelled"):
+                raise ValueError("已开奖或已取消的奖池不可编辑")
+
+            title = (
+                str(payload["title"]).strip()
+                if "title" in payload and payload["title"] is not None
+                else current["title"]
+            )
+            if not title:
+                raise ValueError("奖池标题不能为空")
+
+            description = (
+                str(payload["description"] or "").strip()
+                if "description" in payload
+                else current["description"]
+            )
+            mode = (
+                str(payload["mode"]).strip().lower()
+                if "mode" in payload and payload["mode"] is not None
+                else current["mode"]
+            )
+            if mode not in ("scheduled", "instant"):
+                raise ValueError("奖池模式必须是 'scheduled' 或 'instant'")
+            if counts[0] > 0 and mode != current["mode"]:
+                raise ValueError("已有用户参与的奖池不能切换开奖模式，请新建奖池")
+
+            draw_at = (
+                parse_timestamp(payload["draw_at"], field_name="draw_at")
+                if "draw_at" in payload and payload["draw_at"] is not None
+                else current["draw_at"]
+            )
+            signup_start_at = (
+                parse_optional_timestamp(
+                    payload["signup_start_at"], field_name="signup_start_at"
+                )
+                if "signup_start_at" in payload
+                else current["signup_start_at"]
+            )
+            if signup_start_at is not None and signup_start_at >= draw_at:
+                raise ValueError("signup_start_at 必须早于开奖时间 draw_at")
+
+            winner_count = (
+                int(payload["winner_count"])
+                if "winner_count" in payload and payload["winner_count"] is not None
+                else current["winner_count"]
+            )
+            if winner_count < 1:
+                raise ValueError("winner_count 必须大于等于 1")
+
+            if "win_probability" in payload:
+                raw_prob = payload["win_probability"]
+                if raw_prob is None or str(raw_prob).strip() == "":
+                    win_probability = None
+                else:
+                    win_probability = float(raw_prob)
+                    if not (0.0 < win_probability <= 1.0):
+                        raise ValueError("win_probability 必须满足 0 < p <= 1")
+            else:
+                win_probability = current["win_probability"]
+
+            ttl_hours = (
+                float(payload["reward_key_ttl_hours"])
+                if "reward_key_ttl_hours" in payload
+                and payload["reward_key_ttl_hours"] is not None
+                else current["reward_key_ttl_hours"]
+            )
+            if not math.isfinite(ttl_hours) or ttl_hours <= 0:
+                raise ValueError("reward_key_ttl_hours 必须大于 0")
+
+            allowed_role_ids = (
+                normalize_str_list(payload["allowed_role_ids"])
+                if "allowed_role_ids" in payload
+                else current["allowed_role_ids"]
+            )
+            allowed_models = (
+                normalize_str_list(payload["allowed_models"], default=["*"])
+                if "allowed_models" in payload
+                else current["allowed_models"]
+            )
+            reward_total_requests = (
+                max(0, int(payload["reward_total_requests"]))
+                if "reward_total_requests" in payload
+                and payload["reward_total_requests"] is not None
+                else current["reward_total_requests"]
+            )
+            reward_model_quotas = (
+                normalize_quota_map(payload["reward_model_quotas"])
+                if "reward_model_quotas" in payload
+                and payload["reward_model_quotas"] is not None
+                else current["reward_model_quotas"]
+            )
+            reward_rpm = (
+                max(0, int(payload["reward_rpm"]))
+                if "reward_rpm" in payload and payload["reward_rpm"] is not None
+                else current["reward_rpm"]
+            )
+            reward_max_concurrency = (
+                max(0, int(payload["reward_max_concurrency"]))
+                if "reward_max_concurrency" in payload
+                and payload["reward_max_concurrency"] is not None
+                else current["reward_max_concurrency"]
+            )
+
+            new_status = (
+                "upcoming"
+                if signup_start_at is not None and signup_start_at > now
+                else "open"
+            )
+            conn.execute(
+                """
+                UPDATE lottery_pools SET
+                    title=?, description=?, mode=?, status=?, signup_start_at=?, draw_at=?,
+                    winner_count=?, win_probability=?, allowed_role_ids_json=?, allowed_models_json=?,
+                    reward_total_requests=?, reward_model_quotas_json=?, reward_key_ttl_hours=?,
+                    reward_rpm=?, reward_max_concurrency=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    title,
+                    description,
+                    mode,
+                    new_status,
+                    signup_start_at,
+                    draw_at,
+                    winner_count,
+                    win_probability,
+                    json.dumps(allowed_role_ids, ensure_ascii=False),
+                    json.dumps(allowed_models, ensure_ascii=False),
+                    reward_total_requests,
+                    json.dumps(reward_model_quotas, ensure_ascii=False),
+                    ttl_hours,
+                    reward_rpm,
+                    reward_max_concurrency,
+                    now,
+                    pid,
+                ),
+            )
+            refreshed = conn.execute(
+                "SELECT * FROM lottery_pools WHERE id=?", (pid,)
+            ).fetchone()
+            assert refreshed is not None
+            conn.commit()
+            return _row_to_pool(refreshed, signup_count=counts[0], won_count=counts[1])
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def cancel_pool(pool_id: str, *, now_ts: float | None = None) -> dict[str, Any] | None:
+    now = time.time() if now_ts is None else now_ts
+    pid = (pool_id or "").strip()
+    if not pid:
+        return None
+    with distribution_store.connect(create=True) as conn:
+        assert conn is not None
+        row = conn.execute("SELECT * FROM lottery_pools WHERE id=?", (pid,)).fetchone()
+        if row is None:
+            return None
+        if str(row["status"]) == "drawn":
+            raise ValueError("已开奖的奖池不可取消")
+        with conn:
+            conn.execute(
+                "UPDATE lottery_pools SET status='cancelled', updated_at=? WHERE id=?",
+                (now, pid),
+            )
+        refreshed = conn.execute(
+            "SELECT * FROM lottery_pools WHERE id=?", (pid,)
+        ).fetchone()
+        assert refreshed is not None
+        counts = _pool_entry_counts(conn, [pid]).get(pid, (0, 0))
+        return _row_to_pool(refreshed, signup_count=counts[0], won_count=counts[1])
+
+
+def delete_pool(pool_id: str) -> bool:
+    pid = (pool_id or "").strip()
+    if not pid:
+        return False
+    with distribution_store.connect(create=False) as conn:
+        if conn is None:
+            return False
+        with conn:
+            conn.execute("DELETE FROM lottery_entries WHERE pool_id=?", (pid,))
+            cur = conn.execute("DELETE FROM lottery_pools WHERE id=?", (pid,))
+            return cur.rowcount > 0
+
+
+def list_pools(*, include_entries_summary: bool = True) -> list[dict[str, Any]]:
+    """List all admin pools (returns `[]` initially; ZERO auto-created pools!)."""
+    tick_lottery_scheduler()
+    with distribution_store.connect(create=False) as conn:
+        if conn is None:
+            return []
+        rows = conn.execute(
+            "SELECT * FROM lottery_pools ORDER BY created_at DESC"
+        ).fetchall()
+        if not rows:
+            return []
+        pids = [str(r["id"]) for r in rows]
+        counts_map = _pool_entry_counts(conn, pids)
+        winners_by_pool: dict[str, list[dict[str, Any]]] = {}
+        if include_entries_summary:
+            placeholders = ",".join("?" for _ in pids)
+            w_rows = conn.execute(
+                f"""
+                SELECT * FROM lottery_entries
+                WHERE pool_id IN ({placeholders}) AND status='won'
+                ORDER BY joined_at ASC
+                """,
+                pids,
+            ).fetchall()
+            for wr in w_rows:
+                winners_by_pool.setdefault(str(wr["pool_id"]), []).append(
+                    _row_to_entry(wr)
+                )
+
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            pid = str(r["id"])
+            sc, wc = counts_map.get(pid, (0, 0))
+            item = _row_to_pool(r, signup_count=sc, won_count=wc)
+            if include_entries_summary:
+                item["winners"] = winners_by_pool.get(pid, [])
+            result.append(item)
+        return result
+
+
+def get_pool_detail(pool_id: str) -> dict[str, Any] | None:
+    tick_lottery_scheduler()
+    pid = (pool_id or "").strip()
+    if not pid:
+        return None
+    with distribution_store.connect(create=False) as conn:
+        if conn is None:
+            return None
+        row = conn.execute("SELECT * FROM lottery_pools WHERE id=?", (pid,)).fetchone()
+        if row is None:
+            return None
+        e_rows = conn.execute(
+            "SELECT * FROM lottery_entries WHERE pool_id=? ORDER BY joined_at ASC",
+            (pid,),
+        ).fetchall()
+        entries = [_row_to_entry(er) for er in e_rows]
+        winners = [e for e in entries if e["status"] == "won"]
+        pool_dict = _row_to_pool(row, signup_count=len(entries), won_count=len(winners))
+        pool_dict["entries"] = entries
+        pool_dict["winners"] = winners
+        return pool_dict
+
+
+def list_public_pools(
+    *,
+    discord_id: str | None = None,
+    user_verified: bool = False,
+    user_roles: list[str] | None = None,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """Return non-cancelled pools (`open`, `upcoming`, or `drawn` within 48h) for `/claim/status`."""
+    now = time.time() if now_ts is None else now_ts
+    tick_lottery_scheduler(now_ts=now)
+    with distribution_store.connect(create=False) as conn:
+        if conn is None:
+            return []
+        cutoff_48h = now - 48.0 * 3600.0
+        rows = conn.execute(
+            """
+            SELECT * FROM lottery_pools
+            WHERE status IN ('open', 'upcoming')
+               OR (status = 'drawn' AND drawn_at IS NOT NULL AND drawn_at >= ?)
+            ORDER BY
+                CASE status WHEN 'open' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END,
+                draw_at ASC
+            """,
+            (cutoff_48h,),
+        ).fetchall()
+        if not rows:
+            return []
+        pids = [str(r["id"]) for r in rows]
+        counts_map = _pool_entry_counts(conn, pids)
+        my_entries: dict[str, dict[str, Any]] = {}
+        if discord_id:
+            placeholders = ",".join("?" for _ in pids)
+            m_rows = conn.execute(
+                f"SELECT * FROM lottery_entries WHERE discord_id=? AND pool_id IN ({placeholders})",
+                (discord_id, *pids),
+            ).fetchall()
+            issued_keys = [
+                str(mr["issued_key"])
+                for mr in m_rows
+                if mr["issued_key"] and str(mr["issued_key"]).strip()
+            ]
+            active_issued_keys: set[str] = set()
+            if issued_keys:
+                key_placeholders = ",".join("?" for _ in issued_keys)
+                active_rows = conn.execute(
+                    f"""
+                    SELECT key FROM managed_tokens
+                    WHERE key IN ({key_placeholders})
+                      AND enabled = 1
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    """,
+                    (*issued_keys, now),
+                ).fetchall()
+                active_issued_keys = {str(kr["key"]) for kr in active_rows}
+            for mr in m_rows:
+                ikey = str(mr["issued_key"]) if mr["issued_key"] else None
+                my_entries[str(mr["pool_id"])] = {
+                    "status": str(mr["status"]),
+                    "issued_key": ikey,
+                    "issued_key_active": bool(ikey and ikey in active_issued_keys),
+                    "joined_at": float(mr["joined_at"]),
+                }
+
+        role_set = set(user_roles or [])
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            pid = str(r["id"])
+            sc, wc = counts_map.get(pid, (0, 0))
+            pool_dict = _row_to_pool(r, signup_count=sc, won_count=wc)
+            req_roles = pool_dict["allowed_role_ids"]
+            role_ok = (not req_roles) or bool(role_set.intersection(req_roles))
+            pool_dict["eligible"] = bool(user_verified and role_ok)
+            pool_dict["my_entry"] = my_entries.get(pid)
+            out.append(pool_dict)
+        return out
+
+
+def execute_scheduled_draw(
+    pool_id: str,
+    now_ts: float | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, Any] | None:
+    """Atomically draw winners for a scheduled pool (or close an instant pool) and mint keys."""
+    now = time.time() if now_ts is None else now_ts
+    pid = (pool_id or "").strip()
+    if not pid:
+        return None
+
+    need_ge_sync = False
+    with distribution_store.connect(create=True) as conn:
+        assert conn is not None
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT * FROM lottery_pools WHERE id=?", (pid,)
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            pool = _row_to_pool(row)
+            if pool["status"] == "cancelled":
+                conn.commit()
+                if force:
+                    raise ValueError("已取消的奖池无法开奖")
+                return pool
+            if pool["status"] == "drawn":
+                conn.commit()
+                return get_pool_detail(pid)
+            if not force and float(pool["draw_at"]) > now:
+                conn.commit()
+                return get_pool_detail(pid)
+
+            if pool["mode"] == "instant":
+                conn.execute(
+                    "UPDATE lottery_pools SET status='drawn', drawn_at=?, updated_at=? WHERE id=?",
+                    (now, now, pid),
+                )
+                conn.commit()
+                return get_pool_detail(pid)
+
+            already_won_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM lottery_entries WHERE pool_id=? AND status='won'",
+                    (pid,),
+                ).fetchone()[0]
+            )
+            reg_rows = conn.execute(
+                "SELECT * FROM lottery_entries WHERE pool_id=? AND status='registered' ORDER BY joined_at ASC",
+                (pid,),
+            ).fetchall()
+            entries = [_row_to_entry(er) for er in reg_rows]
+            remaining_winners = max(0, int(pool["winner_count"]) - already_won_count)
+            k = min(remaining_winners, len(entries))
+            winners = secrets.SystemRandom().sample(entries, k) if k > 0 else []
+            winner_ids = {w["discord_id"] for w in winners}
+
+            for winner in winners:
+                minted_key = _mint_winner_token_in_tx(
+                    conn,
+                    pool=pool,
+                    discord_id=winner["discord_id"],
+                    username=winner["username"],
+                    now=now,
+                )
+                conn.execute(
+                    "UPDATE lottery_entries SET status='won', issued_key=? WHERE pool_id=? AND discord_id=?",
+                    (minted_key, pid, winner["discord_id"]),
+                )
+
+            for entry in entries:
+                if entry["discord_id"] not in winner_ids:
+                    conn.execute(
+                        "UPDATE lottery_entries SET status='lost' WHERE pool_id=? AND discord_id=?",
+                        (pid, entry["discord_id"]),
+                    )
+
+            conn.execute(
+                "UPDATE lottery_pools SET status='drawn', drawn_at=?, updated_at=? WHERE id=?",
+                (now, now, pid),
+            )
+            conn.commit()
+            need_ge_sync = bool(winners) and allows_any_ge_model(pool["allowed_models"])
+            logger.info(
+                "定时奖池开奖完成: pool_id=%s, title=%s, 报名=%d, 中签=%d",
+                pid,
+                pool["title"],
+                len(entries),
+                len(winners),
+            )
+        except Exception:
+            conn.rollback()
+            raise
+
+    if need_ge_sync:
+        from . import ge_channel
+
+        ge_channel.sync_keys_to_ge()
+    return get_pool_detail(pid)
+
+
+def draw_pool_now(
+    pool_id: str, *, now_ts: float | None = None
+) -> dict[str, Any] | None:
+    """Admin manual immediate draw action."""
+    return execute_scheduled_draw(pool_id, now_ts=now_ts, force=True)
+
+
+def join_pool(
+    pool_id: str,
+    discord_id: str,
+    *,
+    verify_ttl_days: int = DEFAULT_VERIFY_TTL_DAYS,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Player signup for a `scheduled` pool or single-shot draw for an `instant` pool."""
+    now = time.time() if now_ts is None else now_ts
+    pid = (pool_id or "").strip()
+    uid = (discord_id or "").strip()
+    if not uid:
+        raise HTTPException(status_code=401, detail="请先通过 Discord 验证")
+
+    user = distribution_store.get_verified_user(
+        uid, verify_ttl_days=verify_ttl_days, now_ts=now
+    )
+    if user is None:
+        raise HTTPException(
+            status_code=401, detail="Discord 验证已过期或未认证，请重新登录验证"
+        )
+
+    tick_lottery_scheduler(now_ts=now)
+
+    need_ge_sync = False
+    result_entry: dict[str, Any]
+
+    with distribution_store.connect(create=True) as conn:
+        assert conn is not None
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            p_row = conn.execute(
+                "SELECT * FROM lottery_pools WHERE id=?", (pid,)
+            ).fetchone()
+            if p_row is None:
+                conn.commit()
+                raise HTTPException(status_code=404, detail="奖池不存在")
+
+            pool = _row_to_pool(p_row)
+            req_roles = pool["allowed_role_ids"]
+            if req_roles and not set(user["roles"]).intersection(req_roles):
+                conn.commit()
+                raise HTTPException(
+                    status_code=403,
+                    detail="当前账号未拥有参与该奖池所需的 Discord 身份组",
+                )
+
+            if (
+                pool["status"] != "open"
+                or now >= float(pool["draw_at"])
+                or (
+                    pool["signup_start_at"] is not None
+                    and now < float(pool["signup_start_at"])
+                )
+            ):
+                conn.commit()
+                raise HTTPException(
+                    status_code=409,
+                    detail="该奖池当前未处于开放报名时段",
+                )
+
+            existing = conn.execute(
+                "SELECT * FROM lottery_entries WHERE pool_id=? AND discord_id=?",
+                (pid, uid),
+            ).fetchone()
+
+            if pool["mode"] == "scheduled":
+                if existing is not None:
+                    conn.commit()
+                    return _row_to_entry(existing)
+                conn.execute(
+                    """
+                    INSERT INTO lottery_entries (
+                        pool_id, discord_id, username, display_name, joined_at, status, issued_key
+                    ) VALUES (?, ?, ?, ?, ?, 'registered', NULL)
+                    """,
+                    (pid, uid, user["username"], user["display_name"], now),
+                )
+                created_row = conn.execute(
+                    "SELECT * FROM lottery_entries WHERE pool_id=? AND discord_id=?",
+                    (pid, uid),
+                ).fetchone()
+                assert created_row is not None
+                result_entry = _row_to_entry(created_row)
+                conn.commit()
+                return result_entry
+
+            # Instant draw mode: single attempt per (pool_id, discord_id)
+            if existing is not None:
+                conn.commit()
+                return _row_to_entry(existing)
+
+            won_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM lottery_entries WHERE pool_id=? AND status='won'",
+                    (pid,),
+                ).fetchone()[0]
+            )
+            if won_cnt >= int(pool["winner_count"]):
+                conn.execute(
+                    "UPDATE lottery_pools SET status='drawn', drawn_at=?, updated_at=? WHERE id=?",
+                    (now, now, pid),
+                )
+                conn.commit()
+                raise HTTPException(status_code=409, detail="该奖池名额已全部抽完")
+
+            prob = (
+                float(pool["win_probability"])
+                if pool["win_probability"] is not None
+                else 1.0
+            )
+            won = secrets.SystemRandom().random() < prob
+            issued_key: str | None = None
+            if won:
+                issued_key = _mint_winner_token_in_tx(
+                    conn,
+                    pool=pool,
+                    discord_id=uid,
+                    username=user["username"],
+                    now=now,
+                )
+                if won_cnt + 1 >= int(pool["winner_count"]):
+                    conn.execute(
+                        "UPDATE lottery_pools SET status='drawn', drawn_at=?, updated_at=? WHERE id=?",
+                        (now, now, pid),
+                    )
+                need_ge_sync = allows_any_ge_model(pool["allowed_models"])
+
+            conn.execute(
+                """
+                INSERT INTO lottery_entries (
+                    pool_id, discord_id, username, display_name, joined_at, status, issued_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pid,
+                    uid,
+                    user["username"],
+                    user["display_name"],
+                    now,
+                    "won" if won else "lost",
+                    issued_key,
+                ),
+            )
+            created_row = conn.execute(
+                "SELECT * FROM lottery_entries WHERE pool_id=? AND discord_id=?",
+                (pid, uid),
+            ).fetchone()
+            assert created_row is not None
+            result_entry = _row_to_entry(created_row)
+            conn.commit()
+        except HTTPException:
+            raise
+        except Exception:
+            conn.rollback()
+            raise
+
+    if need_ge_sync:
+        from . import ge_channel
+
+        ge_channel.sync_keys_to_ge()
+    return result_entry
+
+
+def tick_lottery_scheduler(now_ts: float | None = None) -> list[str]:
+    """Check due transitions & draws without ever creating any automatic pool."""
+    if not distribution_store.exists_on_disk():
+        return []
+    now = time.time() if now_ts is None else now_ts
+    due_pool_ids: list[str] = []
+
+    with distribution_store.connect(create=False) as conn:
+        if conn is None:
+            return []
+        with conn:
+            conn.execute(
+                """
+                UPDATE lottery_pools
+                SET status='open', updated_at=?
+                WHERE status='upcoming'
+                  AND signup_start_at IS NOT NULL
+                  AND signup_start_at <= ?
+                  AND draw_at > ?
+                """,
+                (now, now, now),
+            )
+        due_rows = conn.execute(
+            """
+            SELECT id FROM lottery_pools
+            WHERE status IN ('open', 'upcoming') AND draw_at <= ?
+            ORDER BY draw_at ASC
+            """,
+            (now,),
+        ).fetchall()
+        due_pool_ids = [str(r["id"]) for r in due_rows]
+
+    drawn: list[str] = []
+    for pid in due_pool_ids:
+        try:
+            execute_scheduled_draw(pid, now_ts=now)
+            drawn.append(pid)
+        except Exception as exc:
+            logger.error("自动开奖执行失败: pool_id=%s, err=%s", pid, exc)
+    return drawn
+
+
+async def lottery_scheduler_loop(interval: float = 1.0) -> None:
+    """Background 1.0s loop executing admin-scheduled pool draws (0 auto-created pools!)."""
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            if distribution_store.exists_on_disk():
+                await asyncio.to_thread(tick_lottery_scheduler)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("定时抽奖轮询异常: %s", exc)

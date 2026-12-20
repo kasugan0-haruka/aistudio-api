@@ -606,8 +606,10 @@ def build_gemini_streaming_response(
                     if inflight_acc_id and runtime_state.rotator is not None:
                         runtime_state.rotator.release_inflight(inflight_acc_id)
 
-            if not stream_completed and last_stream_error is not None:
-                raise last_stream_error
+            if not stream_completed:
+                raise last_stream_error or TransportError(
+                    "Request retry budget exhausted."
+                )
             target_model = _record_stream_success(
                 normalized=normalized,
                 model_path=model_path,

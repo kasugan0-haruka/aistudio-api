@@ -9,6 +9,11 @@ from fastapi import Depends, HTTPException, Request
 from starlette.requests import HTTPConnection
 
 from aistudio_api.config import settings
+from aistudio_api.distribution.enforcer import (
+    authenticate_connection,
+    extract_token,
+    set_current_request_caller,
+)
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -19,32 +24,7 @@ logger = get_logger("auth")
 
 
 def _extract_request_token(request: HTTPConnection) -> str | None:
-    # 1. Google Gemini standard query param: ?key=...
-    query_key = request.query_params.get("key")
-    if query_key and query_key.strip():
-        return query_key.strip()
-
-    # 2. Google Gemini standard header: x-goog-api-key
-    goog_key = (request.headers.get("x-goog-api-key") or "").strip()
-    if goog_key:
-        return goog_key
-
-    # 3. Standard x-api-key header
-    api_key = (request.headers.get("x-api-key") or "").strip()
-    if api_key:
-        return api_key
-
-    # 4. Bearer token in Authorization header
-    authorization = (request.headers.get("authorization") or "").strip()
-    if not authorization:
-        return None
-
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer":
-        return None
-
-    token = token.strip()
-    return token or None
+    return extract_token(request)
 
 
 def require_web_auth(request: Request) -> None:
@@ -70,56 +50,29 @@ def require_web_auth(request: Request) -> None:
 
 
 def is_api_key_authorized(conn: HTTPConnection) -> bool:
-    """校验 HTTP 或 WebSocket 连接是否携带有效 API Key（未配置任何 Key 时免密放行）。"""
-    from aistudio_api.infrastructure.config import get_configured_api_keys
-
-    configured_keys = get_configured_api_keys()
-    all_valid_keys = configured_keys | settings.api_keys
-    if not all_valid_keys:
+    """校验 HTTP 或 WebSocket 连接是否携带有效 API Key（未配置任何 Key 且无托管令牌时免密放行）。"""
+    try:
+        authenticate_connection(conn)
         return True
-
-    token = _extract_request_token(conn)
-    if not token:
+    except HTTPException:
         return False
-
-    if any(
-        secrets.compare_digest(token, valid_k) for valid_k in all_valid_keys if valid_k
-    ):
-        return True
-    # 匹配管理密码（管理员具备超级 API 访问权限）
-    return bool(
-        settings.web_password
-        and settings.web_password.strip()
-        and secrets.compare_digest(token, settings.web_password)
-    )
 
 
 def require_api_key(request: Request) -> None:
-    """保护对外 Gemini API 路由 (通过 config.yaml 中的 api_keys 配置)。"""
-    if is_api_key_authorized(request):
-        return
+    """保护对外 Gemini / OpenAI API 路由，解析并绑定令牌策略与调用方身份。"""
+    try:
+        policy = authenticate_connection(request)
+    except HTTPException as exc:
+        client_ip = request.client.host if request.client else "unknown"
+        logger.warning("API 鉴权失败: 客户端=%s, status=%d", client_ip, exc.status_code)
+        raise
 
-    token = _extract_request_token(request)
-    client_ip = request.client.host if request.client else "unknown"
-    if not token:
-        logger.warning("API 鉴权失败: 客户端=%s, 缺少 API Key", client_ip)
-        raise HTTPException(
-            status_code=401,
-            detail={
-                "message": "Invalid or missing API key. Pass via 'x-goog-api-key' header, 'key' query parameter, or 'Authorization: Bearer <key>'",
-                "type": "authentication_error",
-            },
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    logger.warning("API 鉴权失败: 客户端=%s, API Key 无效", client_ip)
-    raise HTTPException(
-        status_code=401,
-        detail={
-            "message": "Invalid API key provided",
-            "type": "authentication_error",
-        },
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+    state = getattr(request, "state", None)
+    caller = None if policy.is_anonymous else policy.caller
+    if state is not None:
+        state.token_policy = policy
+        state.caller = caller
+    set_current_request_caller(caller)
 
 
 def get_client() -> AIStudioClient:

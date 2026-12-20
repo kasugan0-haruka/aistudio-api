@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { LayoutDashboard, Users, ScrollText, Sliders, Key, LogOut } from 'lucide-vue-next'
+import {
+  LayoutDashboard,
+  Users,
+  Gift,
+  KeyRound,
+  ScrollText,
+  Sliders,
+  Key,
+  LogOut,
+} from 'lucide-vue-next'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useRouter, useRoute } from 'vue-router'
 import { useSystemHealth } from '@/composables/useSystemHealth.ts'
@@ -28,6 +37,16 @@ const navItems = [
     name: '账号管理',
     path: '/accounts',
     icon: Users,
+  },
+  {
+    name: '定时抽奖池',
+    path: '/lottery',
+    icon: Gift,
+  },
+  {
+    name: '分发与权限',
+    path: '/distribution',
+    icon: KeyRound,
   },
   {
     name: '调用记录',

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from aistudio_api.api.dependencies import get_runtime_state
 from aistudio_api.api.response_models import (
@@ -13,6 +13,7 @@ from aistudio_api.api.response_models import (
     GeminiModelResponse,
 )
 from aistudio_api.application.model_catalog import ModelCatalog
+from aistudio_api.distribution import enforcer
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("routes.models")
@@ -85,13 +86,16 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
 
 @router.get("/v1beta/models", response_model=GeminiModelListResponse)
 async def list_models(
+    request: Request,
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> GeminiModelListResponse:
     session = runtime_state.client.session if runtime_state.client else None
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     discovered = await model_discovery.get_models(session=session)
-    models = [_to_gemini_model(item) for item in ModelCatalog(discovered)]
+    catalog_rows = [dict(item) for item in ModelCatalog(discovered)]
+    filtered = enforcer.filter_model_items(request, catalog_rows)
+    models = [_to_gemini_model(item) for item in filtered]
     logger.debug("返回模型列表: count=%d", len(models))
     return GeminiModelListResponse(models=models)
 
@@ -99,6 +103,7 @@ async def list_models(
 @router.get("/v1beta/models/{model_id:path}", response_model=GeminiModelResponse)
 async def get_model(
     model_id: str,
+    request: Request,
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> GeminiModelResponse:
     session = runtime_state.client.session if runtime_state.client else None
@@ -108,6 +113,7 @@ async def get_model(
         model_id
     )
     if model_info is not None:
+        enforcer.check_model_allowed(request, model_id)
         logger.debug("返回模型详情: model=%s", model_id)
         return _to_gemini_model(model_info)
     logger.warning("模型不存在: model=%s", model_id)

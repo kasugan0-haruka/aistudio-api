@@ -3,6 +3,8 @@ import { useAuthStore } from '@/stores/auth.ts'
 const LoginView = () => import('@/views/LoginView.vue')
 const DashboardView = () => import('@/views/DashboardView.vue')
 const AccountsView = () => import('@/views/AccountsView.vue')
+const LotteryPoolsView = () => import('@/views/LotteryPoolsView.vue')
+const DistributionView = () => import('@/views/DistributionView.vue')
 const CallLogsView = () => import('@/views/CallLogsView.vue')
 const SettingsView = () => import('@/views/SettingsView.vue')
 
@@ -24,6 +26,18 @@ const routes: RouteRecordRaw[] = [
     name: 'accounts',
     component: AccountsView,
     meta: { title: '账号管理' },
+  },
+  {
+    path: '/lottery',
+    name: 'lottery',
+    component: LotteryPoolsView,
+    meta: { title: '定时抽奖池' },
+  },
+  {
+    path: '/distribution',
+    name: 'distribution',
+    component: DistributionView,
+    meta: { title: '分发与权限' },
   },
   {
     path: '/logs',

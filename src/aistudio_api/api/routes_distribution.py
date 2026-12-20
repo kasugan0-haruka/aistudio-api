@@ -1,0 +1,314 @@
+"""Admin `/api/distribution/*` routes for identity groups, tokens, GE sync, lottery pools, and analytics."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from fastapi import APIRouter, Body, Depends, HTTPException
+from pydantic import BaseModel
+
+from aistudio_api.api.dependencies import get_runtime_state
+from aistudio_api.application.model_catalog import ModelCatalog
+from aistudio_api.distribution import diagnostics, ge_channel, lottery
+from aistudio_api.distribution.store import distribution_store
+from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+if TYPE_CHECKING:
+    from aistudio_api.api.state import RuntimeState
+
+router = APIRouter(prefix="/api/distribution", tags=["distribution"])
+
+
+class GroupCreateRequest(BaseModel):
+    id: str | None = None
+    name: str
+    description: str = ""
+    discord_role_ids: list[str] | None = None
+    allowed_models: list[str] | None = None
+    rpm_limit: int = 0
+    max_concurrency: int = 0
+    daily_request_limit: int = 0
+    enabled: bool = True
+
+
+class TokenCreateRequest(BaseModel):
+    name: str = "API Key"
+    key: str | None = None
+    group_id: str = "default"
+    allowed_models: list[str] | None = None
+    quota_requests: int = 0
+    model_quotas: dict[str, int] | None = None
+    rpm_limit: int = 0
+    max_concurrency: int = 0
+    enabled: bool = True
+    expires_at: float | int | str | None = None
+    ttl_hours: float | None = None
+    persist_to_config: bool = False
+
+
+class GeSyncResponse(BaseModel):
+    ok: bool
+    skipped: bool
+    synced: int
+    reason: str | None = None
+
+
+# ─── Identity Groups CRUD ───
+
+
+@router.get("/groups")
+async def list_identity_groups() -> dict[str, Any]:
+    return {"items": distribution_store.list_groups()}
+
+
+@router.post("/groups")
+async def create_identity_group(req: GroupCreateRequest) -> dict[str, Any]:
+    try:
+        created = distribution_store.create_group(
+            group_id=req.id,
+            name=req.name,
+            description=req.description,
+            discord_role_ids=req.discord_role_ids,
+            allowed_models=req.allowed_models,
+            rpm_limit=req.rpm_limit,
+            max_concurrency=req.max_concurrency,
+            daily_request_limit=req.daily_request_limit,
+            enabled=req.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ge_channel.sync_keys_to_ge()
+    return created
+
+
+@router.put("/groups/{group_id}")
+async def update_identity_group(
+    group_id: str,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    try:
+        updated = distribution_store.update_group(group_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"未找到分组 '{group_id}'")
+    ge_channel.sync_keys_to_ge()
+    return updated
+
+
+@router.delete("/groups/{group_id}")
+async def delete_identity_group(group_id: str) -> dict[str, bool]:
+    try:
+        deleted = distribution_store.delete_group(group_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"未找到分组 '{group_id}'")
+    ge_channel.sync_keys_to_ge()
+    return {"ok": True}
+
+
+# ─── Unified Tokens CRUD & GE Sync & Available Models ───
+
+
+@router.get("/tokens")
+async def list_distribution_tokens() -> dict[str, Any]:
+    return {"items": distribution_store.list_unified_tokens()}
+
+
+@router.post("/tokens")
+async def create_distribution_token(req: TokenCreateRequest) -> dict[str, Any]:
+    import time
+
+    expires_ts: float | None = None
+    if req.expires_at is not None:
+        try:
+            expires_ts = lottery.parse_timestamp(
+                req.expires_at, field_name="expires_at"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    elif req.ttl_hours is not None:
+        if req.ttl_hours <= 0:
+            raise HTTPException(status_code=400, detail="ttl_hours 必须大于 0")
+        expires_ts = time.time() + float(req.ttl_hours) * 3600.0
+
+    try:
+        created = distribution_store.create_managed_token(
+            name=req.name,
+            key=req.key,
+            source="admin",
+            group_id=req.group_id,
+            allowed_models=req.allowed_models,
+            quota_requests=req.quota_requests,
+            model_quotas=req.model_quotas,
+            rpm_limit=req.rpm_limit,
+            max_concurrency=req.max_concurrency,
+            enabled=req.enabled,
+            expires_at=expires_ts,
+            persist_to_config=req.persist_to_config,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    ge_channel.sync_keys_to_ge()
+    return created
+
+
+@router.put("/tokens/{token_key:path}")
+async def update_distribution_token(
+    token_key: str,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    updates = dict(payload)
+    if "expires_at" in updates and updates["expires_at"] is not None:
+        try:
+            updates["expires_at"] = lottery.parse_timestamp(
+                updates["expires_at"], field_name="expires_at"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        updated = distribution_store.update_unified_token(token_key, updates)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="未找到该 API Key")
+    ge_channel.sync_keys_to_ge()
+    return updated
+
+
+@router.delete("/tokens/{token_key:path}")
+async def delete_distribution_token(token_key: str) -> dict[str, bool]:
+    if not distribution_store.delete_unified_token(token_key):
+        raise HTTPException(status_code=404, detail="未找到该 API Key")
+    ge_channel.sync_keys_to_ge()
+    return {"ok": True}
+
+
+@router.post("/ge/sync", response_model=GeSyncResponse)
+async def trigger_ge_key_sync() -> GeSyncResponse:
+    res = ge_channel.sync_keys_to_ge()
+    return GeSyncResponse(
+        ok=bool(res.get("ok")),
+        skipped=bool(res.get("skipped")),
+        synced=int(res.get("synced") or 0),
+        reason=str(res["reason"]) if res.get("reason") is not None else None,
+    )
+
+
+@router.get("/available-models")
+async def get_available_models_catalog(
+    state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, Any]:
+    session = state.client.session if state.client else None
+    discovered = await model_discovery.get_models(session=session)
+    pg_rows = list(ModelCatalog(discovered))
+    pg_models: list[dict[str, str]] = []
+    seen_pg: set[str] = set()
+    for row in pg_rows:
+        mid = str(row.get("id") or row.get("name") or "").removeprefix("models/")
+        if mid and mid not in seen_pg:
+            seen_pg.add(mid)
+            pg_models.append(
+                {
+                    "id": mid,
+                    "channel": "pg",
+                    "display_name": str(row.get("displayName") or mid),
+                }
+            )
+
+    ge_raw = await ge_channel.list_models()
+    ge_models = [
+        {
+            "id": str(item["id"]),
+            "bare_id": f"ge/{ge_channel.strip_ge_model(str(item['id']))}",
+            "channel": "ge",
+            "display_name": str(item["id"]),
+        }
+        for item in ge_raw
+        if item.get("id")
+    ]
+
+    return {
+        "patterns": ["*", "gemini-*", "ge/*", "*carbon*", "*neon*", "*flash*"],
+        "pg_models": pg_models,
+        "ge_models": ge_models,
+        "items": [*pg_models, *ge_models],
+    }
+
+
+# ─── Custom Scheduled & Instant Lottery Pools CRUD (Starts 100% Empty!) ───
+
+
+@router.get("/pools")
+async def list_lottery_pools() -> dict[str, Any]:
+    return {"items": lottery.list_pools(include_entries_summary=True)}
+
+
+@router.get("/pools/{pool_id}")
+async def get_lottery_pool(pool_id: str) -> dict[str, Any]:
+    detail = lottery.get_pool_detail(pool_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="未找到该奖池")
+    return detail
+
+
+@router.post("/pools")
+async def create_lottery_pool(
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    try:
+        return lottery.create_pool(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/pools/{pool_id}")
+async def update_lottery_pool(
+    pool_id: str,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    try:
+        updated = lottery.update_pool(pool_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="未找到该奖池")
+    return updated
+
+
+@router.post("/pools/{pool_id}/draw-now")
+async def draw_lottery_pool_now(pool_id: str) -> dict[str, Any]:
+    try:
+        drawn = lottery.draw_pool_now(pool_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if drawn is None:
+        raise HTTPException(status_code=404, detail="未找到该奖池")
+    return drawn
+
+
+@router.post("/pools/{pool_id}/cancel")
+async def cancel_lottery_pool(pool_id: str) -> dict[str, Any]:
+    try:
+        cancelled = lottery.cancel_pool(pool_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if cancelled is None:
+        raise HTTPException(status_code=404, detail="未找到该奖池")
+    return cancelled
+
+
+@router.delete("/pools/{pool_id}")
+async def delete_lottery_pool(pool_id: str) -> dict[str, bool]:
+    if not lottery.delete_pool(pool_id):
+        raise HTTPException(status_code=404, detail="未找到该奖池")
+    return {"ok": True}
+
+
+# ─── Usage Analytics Summary ───
+
+
+@router.get("/analytics")
+async def get_distribution_analytics(days: int = 7) -> dict[str, Any]:
+    return diagnostics.get_usage_analytics(days=days)

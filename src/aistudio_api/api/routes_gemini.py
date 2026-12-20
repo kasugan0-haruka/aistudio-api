@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
+import json
+import time
 from collections.abc import AsyncGenerator
+from typing import cast
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
@@ -12,12 +17,17 @@ from aistudio_api.api.response_models import (
     GeminiCreateDecisionResponse,
     GeminiGenerateContentResponse,
 )
+from aistudio_api.api.sse import RequestStreamingResponse
 from aistudio_api.application.api_service_gemini import (
     handle_gemini_count_tokens,
     handle_gemini_decisions,
     handle_gemini_generate_content,
 )
 from aistudio_api.application.cached_contents import cached_content_store
+from aistudio_api.application.error_classifier import (
+    classify_gemini_error_payload,
+    is_empty_output_error,
+)
 from aistudio_api.application.interactions_service import (
     create_interaction as run_create_interaction,
     interaction_store,
@@ -29,6 +39,7 @@ from aistudio_api.application.media_operations import (
 )
 from aistudio_api.application.model_catalog import resolve_generation_target
 from aistudio_api.application.structured_antitrunc import validate_request
+from aistudio_api.distribution import diagnostics, enforcer, ge_channel
 from aistudio_api.domain.errors import RequestError
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -44,11 +55,34 @@ logger = get_logger("routes.gemini")
 router = APIRouter()
 
 
+async def _resolve_client_with_overrides(
+    request: Request, *, generation: bool = True
+) -> AIStudioClient:
+    overrides = getattr(request.app, "dependency_overrides", {})
+    if generation and get_generation_client in overrides:
+        res = overrides[get_generation_client]()
+        return await res if inspect.isawaitable(res) else res
+    if get_client in overrides:
+        raw_cli = overrides[get_client]()
+        cli = await raw_cli if inspect.isawaitable(raw_cli) else raw_cli
+        return await get_generation_client(cli) if generation else cli
+    cli = get_client()
+    return await get_generation_client(cli) if generation else cli
+
+
 async def _generation_client(
     request: Request,
     model_path: str,
-    client: AIStudioClient = Depends(get_generation_client),
 ) -> AIStudioClient:
+    enforcer.check_model_allowed(request, model_path)
+    if ge_channel.is_ge_model(model_path):
+        raise HTTPException(
+            400,
+            detail={
+                "message": "ge/* 模型仅支持 OpenAI /v1/chat/completions 接口",
+                "type": "invalid_request_error",
+            },
+        )
     # Check compatibility fields before the native schema discards unknown keys.
     if resolve_generation_target(model_path).channel_mode == "anti_truncation":
         try:
@@ -56,7 +90,7 @@ async def _generation_client(
                 validate_request(body)
         except ValueError as exc:
             raise HTTPException(400, detail={"message": str(exc)}) from exc
-    return client
+    return await _resolve_client_with_overrides(request, generation=True)
 
 
 def _expand_cached_request(
@@ -68,6 +102,46 @@ def _expand_cached_request(
         raise HTTPException(
             404, detail={"message": str(exc), "type": "not_found"}
         ) from exc
+
+
+def _interaction_delta_has_visible_output(delta: object) -> bool:
+    if not isinstance(delta, dict) or delta.get("type") == "thought":
+        return False
+    text = delta.get("text")
+    if isinstance(text, str) and text != "":
+        return True
+    if delta.get("type") == "function_call":
+        return bool(delta.get("name"))
+    return bool(delta.get("data"))
+
+
+def _interaction_result_has_visible_output(res: object) -> bool:
+    if not isinstance(res, dict):
+        return False
+    if res.get("status") != "completed" or res.get("error"):
+        return False
+    outputs = res.get("outputs")
+    if not isinstance(outputs, list):
+        return False
+    return any(_interaction_delta_has_visible_output(item) for item in outputs)
+
+
+def _has_valid_image_predictions(res: object) -> bool:
+    if not isinstance(res, dict) or res.get("error"):
+        return False
+    preds = res.get("predictions")
+    if not isinstance(preds, list) or not preds:
+        return False
+    return any(
+        isinstance(item, dict)
+        and bool(
+            item.get("bytesBase64Encoded")
+            or item.get("gcsUri")
+            or item.get("image")
+            or item.get("data")
+        )
+        for item in preds
+    )
 
 
 @router.post(
@@ -87,32 +161,113 @@ async def generate_content(
     client: AIStudioClient = Depends(_generation_client),
 ):
     logger.debug("收到 generateContent 请求: model=%s", model_path)
-    expanded_req, cached_tokens = _expand_cached_request(req)
-    res = await handle_gemini_generate_content(
-        model_path, expanded_req, client, stream=False, request=request
-    )
-    if (
-        cached_tokens is not None
-        and isinstance(res, GeminiGenerateContentResponse)
-        and res.usageMetadata is not None
-        and res.usageMetadata.cachedContentTokenCount is None
-    ):
-        res.usageMetadata.cachedContentTokenCount = cached_tokens
-    return res
+    lease = enforcer.acquire_token_lease(request, model_path)
+    started_mono = time.monotonic()
+    try:
+        expanded_req, cached_tokens = _expand_cached_request(req)
+        res = await handle_gemini_generate_content(
+            model_path, expanded_req, client, stream=False, request=request
+        )
+        if isinstance(res, RequestStreamingResponse):
+            orig_iter = cast(AsyncGenerator[str | bytes, None], res.body_iterator)
+            return RequestStreamingResponse(
+                enforcer.wrap_gemini_keepalive_json_with_lease(orig_iter, lease),
+                media_type=res.media_type or "application/json",
+                generation_task=res._generation_task,
+                lease=lease,
+            )
+        if isinstance(res, StreamingResponse):
+            orig_iter = cast(AsyncGenerator[str | bytes, None], res.body_iterator)
+            return RequestStreamingResponse(
+                enforcer.wrap_gemini_keepalive_json_with_lease(orig_iter, lease),
+                media_type=res.media_type or "application/json",
+                status_code=res.status_code,
+                headers=dict(res.headers),
+                lease=lease,
+            )
+        if isinstance(res, Response) and res.status_code >= 400:
+            lease.settle(False)
+            return res
+        if (
+            cached_tokens is not None
+            and isinstance(res, GeminiGenerateContentResponse)
+            and res.usageMetadata is not None
+            and res.usageMetadata.cachedContentTokenCount is None
+        ):
+            res.usageMetadata.cachedContentTokenCount = cached_tokens
+        if isinstance(res, GeminiGenerateContentResponse):
+            has_visible = enforcer.gemini_event_has_visible_output(
+                res.model_dump(mode="json", exclude_none=True)
+            )
+            lease.settle(success=has_visible)
+        else:
+            lease.settle(True)
+        return res
+    except Exception as exc:
+        lease.settle(False)
+        if not lease.policy.is_anonymous:
+            code, msg, _ = classify_gemini_error_payload(exc)
+            empty = is_empty_output_error(exc)
+            diagnostics.record_failure_slot(
+                failure_kind="empty_or_blocked" if empty else "http_error",
+                caller=lease.policy.caller,
+                protocol="gemini",
+                path=request.url.path,
+                requested_model=model_path,
+                resolved_model=model_path,
+                stream=False,
+                duration_ms=(time.monotonic() - started_mono) * 1000.0,
+                http_status=502 if empty else code,
+                error_code=str(code),
+                error_message=msg,
+                request_payload=req.model_dump(mode="json", exclude_none=True),
+            )
+        raise
+    except BaseException:
+        lease.settle(False)
+        raise
 
 
 @router.post("/v1beta/{model_path:path}:streamGenerateContent")
 @router.post("/v1/{model_path:path}:streamGenerateContent")
 async def stream_generate_content(
+    request: Request,
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient = Depends(_generation_client),
 ):
     logger.debug("收到 streamGenerateContent 请求: model=%s", model_path)
-    expanded_req, _ = _expand_cached_request(req)
-    return await handle_gemini_generate_content(
-        model_path, expanded_req, client, stream=True
-    )
+    lease = enforcer.acquire_token_lease(request, model_path)
+    try:
+        expanded_req, _ = _expand_cached_request(req)
+        res = await handle_gemini_generate_content(
+            model_path, expanded_req, client, stream=True
+        )
+        if isinstance(res, RequestStreamingResponse):
+            orig_iter = cast(AsyncGenerator[str | bytes, None], res.body_iterator)
+            return RequestStreamingResponse(
+                enforcer.wrap_gemini_sse_with_lease(orig_iter, lease),
+                media_type=res.media_type or "text/event-stream",
+                generation_task=res._generation_task,
+                lease=lease,
+            )
+        if isinstance(res, StreamingResponse):
+            orig_iter = cast(AsyncGenerator[str | bytes, None], res.body_iterator)
+            return RequestStreamingResponse(
+                enforcer.wrap_gemini_sse_with_lease(orig_iter, lease),
+                media_type=res.media_type or "text/event-stream",
+                status_code=res.status_code,
+                headers=dict(res.headers),
+                lease=lease,
+            )
+        if isinstance(res, Response) and res.status_code >= 400:
+            lease.settle(False)
+            return res
+        lease.settle(True)
+        return res
+    except BaseException:
+        lease.settle(False)
+        raise
 
 
 @router.post(
@@ -126,10 +281,12 @@ async def stream_generate_content(
     response_model=GeminiCountTokensResponse,
 )
 async def count_tokens(
+    request: Request,
     model_path: str,
     req: GeminiCountTokensRequest,
-    client: AIStudioClient = Depends(get_client),
 ):
+    enforcer.check_model_allowed(request, model_path)
+    client = await _resolve_client_with_overrides(request, generation=False)
     logger.debug("收到 countTokens 请求: model=%s", model_path)
     cached_tokens: int | None = None
     if req.cachedContent:
@@ -164,11 +321,19 @@ async def count_tokens(
     response_model=GeminiCreateDecisionResponse,
 )
 async def create_decision(
+    request: Request,
     req: GeminiCreateDecisionRequest,
-    client: AIStudioClient = Depends(get_client),
 ):
-    logger.debug("收到 decisions 请求: model=%s", req.model)
-    return await handle_gemini_decisions(req, client)
+    lease = enforcer.acquire_token_lease(request, req.model)
+    try:
+        client = await _resolve_client_with_overrides(request, generation=False)
+        logger.debug("收到 decisions 请求: model=%s", req.model)
+        res = await handle_gemini_decisions(req, client)
+        lease.settle(True)
+        return res
+    except BaseException:
+        lease.settle(False)
+        raise
 
 
 # ─── Interactions API (/v1beta/interactions & /v1/interactions) ───
@@ -177,25 +342,81 @@ async def create_decision(
 @router.post("/v1beta/interactions")
 @router.post("/v1/interactions")
 async def create_interaction(
+    request: Request,
     body: dict[str, object],
-    client: AIStudioClient = Depends(get_client),
 ):
+    raw_model = str(body.get("model") or body.get("agent") or "gemini-3.7-flash").strip()
+    lease = enforcer.acquire_token_lease(request, raw_model)
     try:
+        client = await _resolve_client_with_overrides(request, generation=False)
         result = await run_create_interaction(body, client)
     except ValueError as exc:
+        lease.settle(False)
         raise HTTPException(
             400, detail={"message": str(exc), "type": "bad_request"}
         ) from exc
     except LookupError as exc:
+        lease.settle(False)
         raise HTTPException(
             404, detail={"message": str(exc), "type": "not_found"}
         ) from exc
+    except BaseException:
+        lease.settle(False)
+        raise
+
     if isinstance(result, AsyncGenerator):
-        return StreamingResponse(
-            result,
+        async def _iter_interaction() -> AsyncGenerator[str | bytes, None]:
+            guard = enforcer.LeaseGuard(lease)
+            saw_output = False
+            saw_error = False
+            completed_cleanly = False
+            try:
+                async for item in result:
+                    text = (
+                        item.decode("utf-8", errors="replace")
+                        if isinstance(item, bytes)
+                        else item
+                    )
+                    for line in text.splitlines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw_json = line[5:].strip()
+                        if not raw_json:
+                            continue
+                        try:
+                            parsed = json.loads(raw_json)
+                        except ValueError:
+                            saw_error = True
+                            continue
+                        if not isinstance(parsed, dict):
+                            continue
+                        ev_type = str(parsed.get("event_type") or "")
+                        if ev_type == "error" or "error" in parsed:
+                            saw_error = True
+                        elif ev_type in (
+                            "content.delta",
+                            "output.delta",
+                            "tool.delta",
+                        ) and _interaction_delta_has_visible_output(
+                            parsed.get("delta")
+                        ):
+                            saw_output = True
+                    yield item
+                completed_cleanly = not saw_error
+            finally:
+                del guard
+                try:
+                    with CancelScope(shield=True):
+                        await result.aclose()
+                finally:
+                    lease.settle(success=bool(saw_output and completed_cleanly))
+
+        return RequestStreamingResponse(
+            _iter_interaction(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            lease=lease,
         )
+    lease.settle(success=_interaction_result_has_visible_output(result))
     return result
 
 
@@ -239,14 +460,16 @@ async def delete_interaction(interaction_id: str):
 @router.post("/v1beta/cachedContents")
 @router.post("/v1/cachedContents")
 async def create_cached_content(
+    request: Request,
     body: dict[str, object],
-    client: AIStudioClient = Depends(get_client),
 ):
     model = str(body.get("model") or "").strip()
     if not model:
         raise HTTPException(
             400, detail={"message": "model is required", "type": "bad_request"}
         )
+    enforcer.check_model_allowed(request, model)
+    client = await _resolve_client_with_overrides(request, generation=False)
     raw_contents = body.get("contents")
     contents_list: list[dict[str, object]] = (
         [c for c in raw_contents if isinstance(c, dict)]
@@ -360,18 +583,27 @@ async def delete_cached_content(cache_id: str):
 @router.post("/v1beta/{model_path:path}:predict")
 @router.post("/v1/{model_path:path}:predict")
 async def predict_imagen(
+    request: Request,
     model_path: str,
     body: dict[str, object],
-    client: AIStudioClient = Depends(get_client),
 ):
+    lease = enforcer.acquire_token_lease(request, model_path)
     try:
-        return await handle_gemini_predict(model_path, body, client)
+        client = await _resolve_client_with_overrides(request, generation=False)
+        res = await handle_gemini_predict(model_path, body, client)
+        lease.settle(success=_has_valid_image_predictions(res))
+        return res
     except ValueError as exc:
+        lease.settle(False)
         raise HTTPException(
             400, detail={"message": str(exc), "type": "bad_request"}
         ) from exc
     except RequestError as exc:
+        lease.settle(False)
         raise HTTPException(exc.status or 502, detail={"message": str(exc)}) from exc
+    except BaseException:
+        lease.settle(False)
+        raise
 
 
 @router.post("/v1beta/{model_path:path}:predictLongRunning")
@@ -380,16 +612,25 @@ async def predict_long_running(
     model_path: str,
     body: dict[str, object],
     request: Request,
-    client: AIStudioClient = Depends(get_client),
 ):
+    lease = enforcer.acquire_token_lease(request, model_path)
     try:
+        client = await _resolve_client_with_overrides(request, generation=False)
         return await handle_gemini_predict_long_running(
-            model_path, body, client, base_url=str(request.base_url)
+            model_path,
+            body,
+            client,
+            base_url=str(request.base_url),
+            lease=lease,
         )
     except ValueError as exc:
+        lease.settle(False)
         raise HTTPException(
             400, detail={"message": str(exc), "type": "bad_request"}
         ) from exc
+    except BaseException:
+        lease.settle(False)
+        raise
 
 
 @router.get("/v1beta/operations/{operation_id}/content")

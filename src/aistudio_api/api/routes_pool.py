@@ -487,9 +487,7 @@ async def pool_extension_sync(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, Any]:
     """接收浏览器扩展推送的 Google PG Cookie，严格仅更新号池已有账号。"""
-    payload: object = (
-        req.cookies if req.cookies is not None else (req.content or "")
-    )
+    payload: object = req.cookies if req.cookies is not None else (req.content or "")
     return await extension_bridge.sync_pool_cookies_only(
         payload,
         proxy_url=req.proxy_url,
@@ -580,6 +578,46 @@ async def pool_extension_trigger(
         reason=req.reason,
         timeout=clamped_timeout,
     )
+
+
+@router.get("/pool/activity")
+@router.get("/api/pool/activity")
+async def pool_activity(limit: int = 100) -> dict[str, Any]:
+    """查询实时并发调用与最近脱敏调用活动快照（兼容 Diag-Gateway.cmd）。"""
+    from aistudio_api.distribution import diagnostics
+
+    return diagnostics.get_pool_activity_snapshot(limit=limit)
+
+
+@router.get("/pool/failure-slots")
+@router.get("/api/pool/failure-slots")
+async def pool_failure_slots() -> dict[str, Any]:
+    """按调用方分组列出最近失败槽摘要（每调用方最多保留 5 条，不含请求体）。"""
+    from aistudio_api.distribution import diagnostics
+
+    return diagnostics.get_failure_slot_store().summaries()
+
+
+@router.get("/pool/failure-slots/{slot_id}")
+@router.get("/api/pool/failure-slots/{slot_id}")
+async def pool_failure_slot_detail(slot_id: str) -> dict[str, Any]:
+    """查询单个失败槽完整脱敏详情。"""
+    from aistudio_api.distribution import diagnostics
+
+    detail = diagnostics.get_failure_slot_store().detail(slot_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"未找到失败槽 '{slot_id}'")
+    return detail
+
+
+@router.delete("/pool/failure-slots")
+@router.delete("/api/pool/failure-slots")
+async def pool_clear_failure_slots(caller: str | None = None) -> dict[str, Any]:
+    """清空指定调用方或全部失败槽记录。"""
+    from aistudio_api.distribution import diagnostics
+
+    cleared = diagnostics.get_failure_slot_store().clear(caller=caller)
+    return {"ok": True, "cleared": cleared}
 
 
 __all__ = [

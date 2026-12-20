@@ -206,9 +206,7 @@ class AccountRotator:
         group_ids = self.get_session_group_ids(account_id)
         inflight = sum(self._inflight_counts.get(aid, 0) for aid in group_ids)
         idle_times = [
-            ts
-            for aid in group_ids
-            if (ts := self._last_idle_mono.get(aid)) is not None
+            ts for aid in group_ids if (ts := self._last_idle_mono.get(aid)) is not None
         ]
         return inflight, (max(idle_times) if idle_times else None)
 
@@ -318,12 +316,14 @@ class AccountRotator:
                     if stats.last_rate_limited
                     else None
                 ),
-                "is_available": account.enabled
-                and stats.is_available(tier=tier_str),
+                "is_available": account.enabled and stats.is_available(tier=tier_str),
                 "session_expired": stats.session_expired,
                 "auth_errors": stats.auth_errors,
                 "network_faults": stats.network_faults,
                 "network_avoid_until": stats.network_avoid_until,
+                "network_avoid_remaining": round(
+                    max(0.0, stats.network_avoid_until - now), 1
+                ),
                 "cooldown_remaining": (
                     max(model_cooldowns_dict.values(), default=0)
                     if not stats.session_expired

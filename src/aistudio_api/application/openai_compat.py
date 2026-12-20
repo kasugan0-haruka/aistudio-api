@@ -7,6 +7,7 @@ import contextlib
 import json
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
@@ -367,7 +368,79 @@ def openai_request_to_gemini(
     )
 
 
-def openai_error(status: int, message: str, *, empty_output: bool = False) -> Obj:
+def extract_custom_error_meta(
+    exc: Exception,
+) -> tuple[str | None, str | int | None]:
+    detail = getattr(exc, "detail", None)
+    if not isinstance(detail, dict):
+        return None, None
+    raw_type = detail.get("type")
+    raw_code = detail.get("code")
+    err_type = str(raw_type) if isinstance(raw_type, str) and raw_type else None
+    err_code: str | int | None = (
+        raw_code
+        if isinstance(raw_code, (str, int)) and not isinstance(raw_code, bool)
+        else None
+    )
+    return err_type, err_code
+
+
+_ERROR_STATUS_BY_LABEL: dict[str, int] = {
+    "invalid_argument": 400,
+    "invalid_request": 400,
+    "invalid_request_error": 400,
+    "bad_request": 400,
+    "unauthenticated": 401,
+    "invalid_api_key": 401,
+    "authentication_error": 401,
+    "permission_denied": 403,
+    "permission_error": 403,
+    "model_not_allowed": 403,
+    "not_found": 404,
+    "model_not_found": 404,
+    "resource_exhausted": 429,
+    "rate_limit_exceeded": 429,
+    "rate_limit_error": 429,
+    "token_quota_exhausted": 429,
+    "token_rate_limited": 429,
+    "internal": 500,
+    "server_error": 500,
+    "upstream_error": 500,
+    "unavailable": 502,
+    EMPTY_OUTPUT_TYPE: 502,
+    "deadline_exceeded": 504,
+}
+
+
+def parse_error_http_status(error: Mapping[str, Any], *, default: int = 500) -> int:
+    """Safely extract an HTTP status code from an OpenAI or Gemini error payload without raising ValueError."""
+    for field_name in ("code", "http_status", "status"):
+        raw = error.get(field_name)
+        if isinstance(raw, int) and not isinstance(raw, bool) and 100 <= raw <= 599:
+            return raw
+        if isinstance(raw, str):
+            clean = raw.strip()
+            if clean.isdigit():
+                parsed = int(clean)
+                if 100 <= parsed <= 599:
+                    return parsed
+    for field_name in ("status", "code", "type"):
+        raw = error.get(field_name)
+        if isinstance(raw, str):
+            mapped = _ERROR_STATUS_BY_LABEL.get(raw.strip().lower())
+            if mapped is not None:
+                return mapped
+    return default
+
+
+def openai_error(
+    status: int,
+    message: str,
+    *,
+    empty_output: bool = False,
+    error_type: str | None = None,
+    error_code: str | int | None = None,
+) -> Obj:
     if empty_output:
         return {"error": {"message": message, "type": EMPTY_OUTPUT_TYPE, "code": 502}}
     kind, code = {
@@ -381,7 +454,14 @@ def openai_error(status: int, message: str, *, empty_output: bool = False) -> Ob
         if status >= 500
         else ("invalid_request_error", "invalid_request"),
     )
-    return {"error": {"message": message, "type": kind, "param": None, "code": code}}
+    return {
+        "error": {
+            "message": message,
+            "type": error_type or kind,
+            "param": None,
+            "code": error_code if error_code is not None else code,
+        }
+    }
 
 
 def openai_annotations(metadata: Obj, parts: list[Obj]) -> list[Obj]:
@@ -586,11 +666,32 @@ class ChatCompletion:
 
     def convert(self, event: Obj) -> list[Obj]:
         if error := event.get("error"):
+            err_obj = _object(error)
+            empty = err_obj.get("type") == EMPTY_OUTPUT_TYPE
+            status_int = parse_error_http_status(
+                err_obj, default=502 if empty else 500
+            )
+            raw_code = err_obj.get("code")
+            custom_code: str | None = (
+                raw_code.strip()
+                if isinstance(raw_code, str)
+                and raw_code.strip()
+                and not raw_code.strip().isdigit()
+                else None
+            )
+            raw_type = err_obj.get("type")
+            custom_type = (
+                raw_type.strip()
+                if isinstance(raw_type, str) and raw_type.strip()
+                else None
+            )
             return [
                 openai_error(
-                    error["code"],
-                    error["message"],
-                    empty_output=error.get("type") == EMPTY_OUTPUT_TYPE,
+                    status_int,
+                    str(err_obj.get("message") or "stream error"),
+                    empty_output=empty,
+                    error_type=custom_type,
+                    error_code=custom_code,
                 )
             ]
         candidate = event["candidates"][0]

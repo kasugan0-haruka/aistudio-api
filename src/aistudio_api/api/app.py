@@ -24,8 +24,13 @@ from aistudio_api.application.error_classifier import (
     classify_gemini_error_payload,
     is_empty_output_error,
 )
-from aistudio_api.application.openai_compat import openai_error
+from aistudio_api.application.openai_compat import (
+    extract_custom_error_meta,
+    openai_error,
+)
 from aistudio_api.config import settings
+from aistudio_api.distribution import ge_channel
+from aistudio_api.distribution.lottery import lottery_scheduler_loop
 from aistudio_api.infrastructure.account import account_store as account_store_mod
 from aistudio_api.infrastructure.config import get_configured_logging_settings
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
@@ -44,6 +49,8 @@ from .middlewares import (
     spa_navigation_middleware as _spa_navigation_middleware,
 )
 from .routes_accounts import router as accounts_router
+from .routes_claim import router as claim_router
+from .routes_distribution import router as distribution_router
 from .routes_gemini import router as gemini_router
 from .routes_live import router as live_router
 from .routes_models import router as models_router
@@ -93,11 +100,13 @@ async def lifespan(_app: FastAPI):
     rotate_task = asyncio.create_task(
         keepalive_loop(account_store=account_store, sleep_fn=asyncio.sleep)
     )
+    lottery_task = asyncio.create_task(lottery_scheduler_loop())
+    ge_channel.sync_keys_to_ge()
 
     yield
     logger.info("正在关闭服务")
     bg_tasks: list[asyncio.Task[object]] = [
-        t for t in (tier_task, rotate_task) if t and not t.done()
+        t for t in (tier_task, rotate_task, lottery_task) if t and not t.done()
     ]
     for bg_task in bg_tasks:
         bg_task.cancel()
@@ -132,7 +141,9 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="AI Studio API", lifespan=lifespan)
 app.include_router(system_public_router)
+app.include_router(claim_router)
 app.include_router(system_protected_router, dependencies=[Depends(require_web_auth)])
+app.include_router(distribution_router, dependencies=[Depends(require_web_auth)])
 app.include_router(
     accounts_router, prefix="/api", dependencies=[Depends(require_web_auth)]
 )
@@ -170,9 +181,16 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
             msg,
         )
     empty = is_empty_output_error(exc)
+    custom_type, custom_code = extract_custom_error_meta(exc)
     return JSONResponse(
         status_code=code,
-        content=openai_error(code, msg, empty_output=empty)
+        content=openai_error(
+            code,
+            msg,
+            empty_output=empty,
+            error_type=custom_type,
+            error_code=custom_code,
+        )
         if is_openai_route(_request)
         else {
             "error": {
@@ -180,6 +198,11 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
                 "message": msg,
                 "status": status_str,
                 **({"type": EMPTY_OUTPUT_TYPE} if empty else {}),
+                **(
+                    {"reason": custom_code}
+                    if isinstance(custom_code, str) and custom_code
+                    else {}
+                ),
             }
         },
         headers=getattr(exc, "headers", None),

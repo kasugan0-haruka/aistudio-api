@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 from anyio import CancelScope
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 from starlette.types import Receive, Scope, Send
 
 from aistudio_api.api.responses import to_gemini_parts, to_gemini_usage_metadata
@@ -21,6 +22,7 @@ from aistudio_api.domain.models import CandidatePart, GeneratedImage
 
 if TYPE_CHECKING:
     from aistudio_api.api.response_models import GeminiGenerateContentResponse
+    from aistudio_api.distribution.enforcer import TokenLease
 
 SSE_KEEPALIVE_INTERVAL = 15.0
 
@@ -46,22 +48,35 @@ async def close_generation_task(
 
 
 class RequestStreamingResponse(StreamingResponse):
-    """在真实 ASGI 生命周期结束时关闭迭代器和非流式生成任务。"""
+    """在真实 ASGI 生命周期结束时关闭迭代器、释放并发租约并清理非流式生成任务。"""
 
     def __init__(
         self,
         content: AsyncGenerator[str | bytes, None],
         *,
         media_type: str,
+        status_code: int = 200,
+        headers: Mapping[str, str] | None = None,
         generation_task: asyncio.Task[GeminiGenerateContentResponse] | None = None,
+        lease: TokenLease | None = None,
+        background: BackgroundTask | None = None,
     ) -> None:
+        merged_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        if headers:
+            merged_headers.update(headers)
+        effective_bg = background
+        if effective_bg is None and lease is not None:
+            effective_bg = BackgroundTask(lease.release)
         super().__init__(
             content,
+            status_code=status_code,
             media_type=media_type,
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers=merged_headers,
+            background=effective_bg,
         )
         self._iterator = content
         self._generation_task = generation_task
+        self._lease = lease
 
     async def stream_response(self, send: Send) -> None:
         # Starlette normally sends 200 before it even requests the first event.
@@ -99,8 +114,12 @@ class RequestStreamingResponse(StreamingResponse):
                 try:
                     await self._iterator.aclose()
                 finally:
-                    if self._generation_task is not None:
-                        await close_generation_task(self._generation_task)
+                    try:
+                        if self._generation_task is not None:
+                            await close_generation_task(self._generation_task)
+                    finally:
+                        if self._lease is not None:
+                            self._lease.release()
 
 
 def format_sse_event(

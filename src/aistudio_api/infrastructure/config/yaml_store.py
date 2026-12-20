@@ -6,6 +6,7 @@ import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -17,6 +18,7 @@ from .api_key_store import (
     delete_configured_api_key,
     get_configured_api_key_items,
     get_configured_api_keys,
+    update_configured_api_key,
     update_configured_api_key_name,
 )
 from .config_validator import (
@@ -55,6 +57,7 @@ __all__ = [
     "resolve_tier_quota",
     "resolve_tier_quota_limits",
     "save_raw_yaml_text",
+    "update_configured_api_key",
     "update_configured_api_key_name",
     "update_configured_cookie_keepalive",
     "update_configured_logging_settings",
@@ -63,7 +66,7 @@ __all__ = [
 
 _CONFIG_LOCK = threading.RLock()
 _CONFIG_CACHE: dict[str, tuple[int, dict[str, object]]] = {}
-_API_KEYS_CACHE: dict[str, tuple[int, frozenset[str], list[dict[str, str]]]] = {}
+_API_KEYS_CACHE: dict[str, tuple[int, frozenset[str], list[dict[str, Any]]]] = {}
 _INVALIDATION_HOOKS: list[Callable[[], None]] = []
 
 

@@ -6,12 +6,14 @@ import json
 import secrets
 import time
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from aistudio_api.api.schemas import GeminiGenerateContentRequest
 from aistudio_api.api.sse import format_sse_json
 from aistudio_api.application.api_service_gemini import handle_gemini_generate_content
+from aistudio_api.application.error_classifier import classify_gemini_error_payload
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 
 
@@ -261,45 +263,70 @@ async def create_interaction(
     async def _interaction_sse() -> AsyncGenerator[str, None]:
         yield f"event: interaction.start\ndata: {format_sse_json({'event_type': 'interaction.start', 'interaction': rec.to_dict()})}\n\n"
         collected_parts: list[dict[str, object]] = []
-        async for raw_chunk in sse_resp.body_iterator:  # type: ignore[union-attr]
-            text = (
-                raw_chunk
-                if isinstance(raw_chunk, str)
-                else bytes(raw_chunk).decode("utf-8", errors="replace")
-            )
-            for line in text.splitlines():
-                if not line.startswith("data: "):
-                    continue
-                try:
-                    payload = json.loads(line[6:])
-                except Exception:
-                    continue
-                if "error" in payload:
-                    rec.status = "failed"
-                    rec.error = str(payload["error"].get("message") or "upstream error")
-                    rec.updated_at = time.time()
-                    yield f"event: error\ndata: {format_sse_json({'event_type': 'error', 'error': payload['error']})}\n\n"
-                    return
-                cands = payload.get("candidates") or []
-                if cands and isinstance(cands[0], dict):
-                    parts = cands[0].get("content", {}).get("parts", [])
-                    for p in parts:
-                        collected_parts.append(p)
-                        for delta in _gemini_parts_to_interaction_outputs([p]):
-                            ev = {
-                                "event_type": "content.delta",
-                                "index": 0,
-                                "delta": delta,
+        saw_terminal = False
+        try:
+            async with aclosing(sse_resp.body_iterator) as upstream_chunks:  # type: ignore[union-attr]
+                async for raw_chunk in upstream_chunks:
+                    text = (
+                        raw_chunk
+                        if isinstance(raw_chunk, str)
+                        else bytes(raw_chunk).decode("utf-8", errors="replace")
+                    )
+                    for line in text.splitlines():
+                        if not line.startswith("data: "):
+                            continue
+                        try:
+                            payload = json.loads(line[6:])
+                        except Exception:
+                            continue
+                        if "error" in payload:
+                            rec.status = "failed"
+                            rec.error = str(
+                                payload["error"].get("message") or "upstream error"
+                            )
+                            rec.updated_at = time.time()
+                            yield f"event: error\ndata: {format_sse_json({'event_type': 'error', 'error': payload['error']})}\n\n"
+                            return
+                        cands = payload.get("candidates") or []
+                        if cands and isinstance(cands[0], dict):
+                            fr = cands[0].get("finishReason")
+                            if isinstance(fr, str) and fr.strip():
+                                saw_terminal = True
+                            parts = cands[0].get("content", {}).get("parts", [])
+                            for p in parts:
+                                collected_parts.append(p)
+                                for delta in _gemini_parts_to_interaction_outputs([p]):
+                                    ev = {
+                                        "event_type": "content.delta",
+                                        "index": 0,
+                                        "delta": delta,
+                                    }
+                                    yield f"event: content.delta\ndata: {format_sse_json(ev)}\n\n"
+                        if isinstance(payload.get("usageMetadata"), dict):
+                            u = payload["usageMetadata"]
+                            rec.usage = {
+                                "total_input_tokens": u.get("promptTokenCount", 0),
+                                "total_output_tokens": u.get("candidatesTokenCount", 0),
+                                "total_thought_tokens": u.get("thoughtsTokenCount", 0),
+                                "total_tokens": u.get("totalTokenCount", 0),
                             }
-                            yield f"event: content.delta\ndata: {format_sse_json(ev)}\n\n"
-                if isinstance(payload.get("usageMetadata"), dict):
-                    u = payload["usageMetadata"]
-                    rec.usage = {
-                        "total_input_tokens": u.get("promptTokenCount", 0),
-                        "total_output_tokens": u.get("candidatesTokenCount", 0),
-                        "total_thought_tokens": u.get("thoughtsTokenCount", 0),
-                        "total_tokens": u.get("totalTokenCount", 0),
-                    }
+        except Exception as exc:
+            code, msg, status_str = classify_gemini_error_payload(exc)
+            rec.status = "failed"
+            rec.error = msg
+            rec.updated_at = time.time()
+            err_obj = {"code": code, "message": msg, "status": status_str}
+            yield f"event: error\ndata: {format_sse_json({'event_type': 'error', 'error': err_obj})}\n\n"
+            return
+
+        if not saw_terminal:
+            rec.status = "failed"
+            rec.error = "Stream ended without terminal finishReason"
+            rec.updated_at = time.time()
+            err_obj = {"code": 502, "message": rec.error, "status": "UNAVAILABLE"}
+            yield f"event: error\ndata: {format_sse_json({'event_type': 'error', 'error': err_obj})}\n\n"
+            return
+
         rec.outputs = _gemini_parts_to_interaction_outputs(collected_parts)
         if collected_parts:
             rec.history_contents.append({"role": "model", "parts": collected_parts})

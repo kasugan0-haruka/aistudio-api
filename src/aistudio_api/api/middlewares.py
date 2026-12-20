@@ -72,6 +72,12 @@ def safe_log_path(path: str) -> str:
     if path.startswith("/api-keys/") and len(path) > len("/api-keys/") + 8:
         raw_k = path[len("/api-keys/") :]
         return f"/api-keys/{raw_k[:8]}..."
+    if (
+        path.startswith("/api/distribution/tokens/")
+        and len(path) > len("/api/distribution/tokens/") + 8
+    ):
+        raw_k = path[len("/api/distribution/tokens/") :]
+        return f"/api/distribution/tokens/{raw_k[:8]}..."
     return path
 
 
@@ -80,7 +86,10 @@ async def logging_and_dump_middleware(request: Request, call_next):
     start_time = time.perf_counter()
     path = request.url.path
     log_path = safe_log_path(path)
-    is_static = path.startswith(("/static", "/assets")) or path in ("/favicon.ico",)
+    is_static = path.startswith(("/static", "/assets", "/claim/assets")) or path in (
+        "/favicon.ico",
+        "/claim/rain.js",
+    )
     console_dump = is_dump_requests_enabled() and not is_static
     file_dump = is_dump_to_file_enabled() and not is_static
     dump_enabled = console_dump or file_dump
@@ -274,6 +283,7 @@ async def spa_navigation_middleware(
     is_api = request.url.path.startswith(
         (
             "/api",
+            "/claim",
             "/pool",
             "/models",
             "/v1beta",

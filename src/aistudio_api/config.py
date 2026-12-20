@@ -158,6 +158,28 @@ def resolve_call_history_file() -> Path:
     return resolve_data_dir() / "call_history.jsonl"
 
 
+def get_effective_data_dir() -> Path:
+    """获取当前生效的 data_dir（兼容显式属性覆盖与动态环境变量切换）。"""
+    raw = getattr(settings, "_data_dir", _UNSET)
+    if raw is not _UNSET and isinstance(raw, str) and raw.strip():
+        path = Path(raw).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    return resolve_data_dir()
+
+
+def heartbeat_interval(env_name: str, default: float = 15.0) -> float:
+    """读取流式或长连接保活心跳间隔秒数（<=0 表示关闭）。"""
+    raw = os.getenv(env_name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    return val if val > 0 else 0.0
+
+
 _AUTH_SEARCH_ROOTS = [
     _DEFAULT_DATA_DIR,  # 项目内 data/ 目录
 ]
@@ -295,6 +317,14 @@ class Settings:
     _stats_file: object = _UNSET
     _rotator_state_file: object = _UNSET
     _config_file: object = _UNSET
+    _discord_client_id: object = _UNSET
+    _discord_client_secret: object = _UNSET
+    _discord_redirect_uri: object = _UNSET
+    _discord_guild_id: object = _UNSET
+    _discord_verified_role_id: object = _UNSET
+    _claim_session_secret: object = _UNSET
+    _ge_base_url: object = _UNSET
+    _ge_config_path: object = _UNSET
 
     @property
     def auth_file(self) -> str | None:
@@ -328,9 +358,9 @@ class Settings:
 
     @property
     def data_dir(self) -> str:
-        if self._data_dir is _UNSET:
-            self._data_dir = str(resolve_data_dir())
-        return self._data_dir  # type: ignore[return-value]
+        if self._data_dir is not _UNSET:
+            return self._data_dir  # type: ignore[return-value]
+        return str(resolve_data_dir())
 
     @data_dir.setter
     def data_dir(self, value: str) -> None:
@@ -365,6 +395,96 @@ class Settings:
     @config_file.setter
     def config_file(self, value: str) -> None:
         self._config_file = value
+
+    @property
+    def discord_client_id(self) -> str:
+        if self._discord_client_id is not _UNSET:
+            return str(self._discord_client_id or "")
+        return os.getenv("AISTUDIO_DISCORD_CLIENT_ID", "")
+
+    @discord_client_id.setter
+    def discord_client_id(self, value: str) -> None:
+        self._discord_client_id = value
+
+    @property
+    def discord_client_secret(self) -> str:
+        if self._discord_client_secret is not _UNSET:
+            return str(self._discord_client_secret or "")
+        return os.getenv("AISTUDIO_DISCORD_CLIENT_SECRET", "")
+
+    @discord_client_secret.setter
+    def discord_client_secret(self, value: str) -> None:
+        self._discord_client_secret = value
+
+    @property
+    def discord_redirect_uri(self) -> str:
+        if self._discord_redirect_uri is not _UNSET:
+            return str(self._discord_redirect_uri or "")
+        return os.getenv("AISTUDIO_DISCORD_REDIRECT_URI", "")
+
+    @discord_redirect_uri.setter
+    def discord_redirect_uri(self, value: str) -> None:
+        self._discord_redirect_uri = value
+
+    @property
+    def discord_guild_id(self) -> str:
+        if self._discord_guild_id is not _UNSET:
+            return str(self._discord_guild_id or "")
+        return os.getenv("AISTUDIO_DISCORD_GUILD_ID", "")
+
+    @discord_guild_id.setter
+    def discord_guild_id(self, value: str) -> None:
+        self._discord_guild_id = value
+
+    @property
+    def discord_verified_role_id(self) -> str:
+        if self._discord_verified_role_id is not _UNSET:
+            return str(self._discord_verified_role_id or "")
+        return os.getenv("AISTUDIO_DISCORD_VERIFIED_ROLE_ID", "")
+
+    @discord_verified_role_id.setter
+    def discord_verified_role_id(self, value: str) -> None:
+        self._discord_verified_role_id = value
+
+    @property
+    def claim_session_secret(self) -> str:
+        if self._claim_session_secret is not _UNSET:
+            return str(self._claim_session_secret or "")
+        return os.getenv("AISTUDIO_CLAIM_SESSION_SECRET", "")
+
+    @claim_session_secret.setter
+    def claim_session_secret(self, value: str) -> None:
+        self._claim_session_secret = value
+
+    @property
+    def ge_base_url(self) -> str:
+        raw = (
+            str(self._ge_base_url)
+            if self._ge_base_url is not _UNSET
+            else os.getenv("AISTUDIO_GE_BASE_URL", "http://127.0.0.1:8800")
+        )
+        cleaned = raw.strip().rstrip("/")
+        return "" if cleaned.lower() == "off" else cleaned
+
+    @ge_base_url.setter
+    def ge_base_url(self, value: str) -> None:
+        self._ge_base_url = value
+
+    @property
+    def ge_config_path(self) -> str:
+        raw = (
+            str(self._ge_config_path)
+            if self._ge_config_path is not _UNSET
+            else os.getenv(
+                "AISTUDIO_GE_CONFIG_PATH", "/srv/ai-gateways/ge-vps/config.json"
+            )
+        )
+        cleaned = raw.strip()
+        return "" if cleaned.lower() == "off" else cleaned
+
+    @ge_config_path.setter
+    def ge_config_path(self, value: str) -> None:
+        self._ge_config_path = value
 
     @property
     def auth_enabled(self) -> bool:

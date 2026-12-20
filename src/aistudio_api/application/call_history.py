@@ -50,6 +50,7 @@ class CallRecord:
     limit_unit: str = ""
     limit_value: int | None = None
     dimension: str = ""
+    caller: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -115,6 +116,7 @@ class CallRecord:
             limit_unit=str(raw.get("limit_unit") or ""),
             limit_value=_as_opt_int(raw.get("limit_value")),
             dimension=str(raw.get("dimension") or ""),
+            caller=str(raw.get("caller") or ""),
         )
 
 
@@ -257,8 +259,13 @@ class CallHistoryStore:
         limit_unit: str = "",
         limit_value: int | None = None,
         dimension: str = "",
+        caller: str = "",
     ) -> CallRecord:
+        from aistudio_api.distribution import diagnostics
+        from aistudio_api.distribution.enforcer import current_request_caller
+
         self._ensure_loaded()
+        resolved_caller = caller or current_request_caller() or ""
         pt = 0
         ct = 0
         rt = 0
@@ -301,12 +308,41 @@ class CallHistoryStore:
             limit_unit=limit_unit,
             limit_value=limit_value,
             dimension=dimension,
+            caller=resolved_caller,
         )
         with self._lock:
             self._records.append(rec)
             self._pending_append.append(rec)
             self._dirty_count += 1
         self._schedule_save(immediate=status in ("rate_limited", "error"))
+        diagnostics.append_usage_record(
+            channel="ge" if account_id == "GE-VPS" else "pg",
+            model=clean_model,
+            caller=resolved_caller or None,
+            account_id=account_id or None,
+            protocol="openai" if endpoint == "chat.completions" else "gemini",
+            stream=stream,
+            status="ok" if status == "success" else "error",
+            http_status=http_status,
+            duration_ms=duration_ms,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            reasoning_tokens=rt,
+            cached_tokens=cached,
+            total_tokens=tt,
+        )
+        if status != "success" and http_status >= 400:
+            diagnostics.record_error_entry(
+                path=endpoint,
+                status=http_status,
+                message=error_message or status,
+                code=status,
+                model=clean_model,
+                caller=resolved_caller or None,
+                account_id=account_id or None,
+                duration_ms=duration_ms,
+                source="pg",
+            )
         return rec
 
     def query(

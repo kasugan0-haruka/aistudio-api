@@ -1,0 +1,1181 @@
+"""Thread-safe SQLite store for identity groups, managed tokens, verified users, and lottery pools."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from aistudio_api.config import get_effective_data_dir
+from aistudio_api.infrastructure.config import (
+    add_configured_api_key,
+    delete_configured_api_key,
+    get_configured_api_key_items,
+    update_configured_api_key,
+)
+from aistudio_api.infrastructure.config.api_key_store import _UNSET_FIELD
+from aistudio_api.infrastructure.utils.logger import get_logger
+
+logger = get_logger("distribution.store")
+
+_TOKEN_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS identity_groups (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    discord_role_ids_json TEXT NOT NULL DEFAULT '[]',
+    allowed_models_json TEXT NOT NULL DEFAULT '["*"]',
+    rpm_limit INTEGER NOT NULL DEFAULT 0,
+    max_concurrency INTEGER NOT NULL DEFAULT 0,
+    daily_request_limit INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS managed_tokens (
+    key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'admin',
+    pool_id TEXT,
+    discord_id TEXT,
+    group_id TEXT NOT NULL DEFAULT 'default',
+    allowed_models_json TEXT,
+    quota_requests INTEGER NOT NULL DEFAULT 0,
+    used_requests INTEGER NOT NULL DEFAULT 0,
+    model_quotas_json TEXT NOT NULL DEFAULT '{}',
+    used_model_quotas_json TEXT NOT NULL DEFAULT '{}',
+    rpm_limit INTEGER NOT NULL DEFAULT 0,
+    max_concurrency INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    expires_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_managed_tokens_discord
+    ON managed_tokens(discord_id);
+CREATE INDEX IF NOT EXISTS idx_managed_tokens_pool
+    ON managed_tokens(pool_id);
+
+CREATE TABLE IF NOT EXISTS yaml_token_usage (
+    key TEXT PRIMARY KEY,
+    used_requests INTEGER NOT NULL DEFAULT 0,
+    used_model_quotas_json TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_daily_usage (
+    group_id TEXT NOT NULL,
+    date_key TEXT NOT NULL,
+    used_requests INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(group_id, date_key)
+);
+
+CREATE TABLE IF NOT EXISTS verified_users (
+    discord_id TEXT PRIMARY KEY,
+    username TEXT,
+    display_name TEXT,
+    roles_json TEXT NOT NULL DEFAULT '[]',
+    verified_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lottery_pools (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'scheduled',
+    status TEXT NOT NULL DEFAULT 'open',
+    signup_start_at REAL,
+    draw_at REAL NOT NULL,
+    winner_count INTEGER NOT NULL,
+    win_probability REAL,
+    allowed_role_ids_json TEXT NOT NULL DEFAULT '[]',
+    allowed_models_json TEXT NOT NULL DEFAULT '["*"]',
+    reward_total_requests INTEGER NOT NULL DEFAULT 0,
+    reward_model_quotas_json TEXT NOT NULL DEFAULT '{}',
+    reward_key_ttl_hours REAL NOT NULL DEFAULT 24.0,
+    reward_rpm INTEGER NOT NULL DEFAULT 2,
+    reward_max_concurrency INTEGER NOT NULL DEFAULT 2,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    drawn_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS lottery_entries (
+    pool_id TEXT NOT NULL,
+    discord_id TEXT NOT NULL,
+    username TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    joined_at REAL NOT NULL,
+    status TEXT NOT NULL,
+    issued_key TEXT,
+    PRIMARY KEY(pool_id, discord_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lottery_entries_discord
+    ON lottery_entries(discord_id);
+"""
+
+
+def generate_kasu_token(prefix: str = "sk-kasu-", length: int = 24) -> str:
+    """生成高熵可读密钥（默认 sk-kasu-<24位字母数字>）。"""
+    rand = secrets.SystemRandom()
+    body = "".join(rand.choice(_TOKEN_ALPHABET) for _ in range(length))
+    return f"{prefix}{body}"
+
+
+def mask_api_key(key: str) -> str:
+    """脱敏显示密钥。"""
+    clean = (key or "").strip()
+    if len(clean) <= 10:
+        return clean[:3] + "***"
+    return f"{clean[:10]}...{clean[-4:]}"
+
+
+def _json_list(raw: str | None, fallback: list[str] | None = None) -> list[str]:
+    if not raw:
+        return list(fallback) if fallback is not None else []
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return list(fallback) if fallback is not None else []
+    if not isinstance(parsed, list):
+        return list(fallback) if fallback is not None else []
+    return [str(x).strip() for x in parsed if str(x).strip()]
+
+
+def _json_int_dict(raw: str | None) -> dict[str, int]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in parsed.items():
+        pat = str(k).strip()
+        if not pat or isinstance(v, bool):
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            out[pat] = max(0, int(v))
+    return out
+
+
+def normalize_str_list(raw: object, *, default: list[str] | None = None) -> list[str]:
+    if raw is None:
+        return list(default) if default is not None else []
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+        return items if items else (list(default) if default is not None else [])
+    if isinstance(raw, list):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+        return items if items else (list(default) if default is not None else [])
+    return list(default) if default is not None else []
+
+
+def normalize_quota_map(raw: object) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        pat = str(k).strip()
+        if not pat or isinstance(v, bool):
+            continue
+        try:
+            limit = int(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"model_quotas['{pat}'] 必须是整数") from exc
+        if limit < 0:
+            raise ValueError(f"model_quotas['{pat}'] 不能为负数")
+        if pat == "*" and limit == 0:
+            continue
+        out[pat] = limit
+    return out
+
+
+def _ensure_secure_db_file(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+        os.close(fd)
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            if path.stat().st_mode & 0o077:
+                path.chmod(0o600)
+
+
+class DistributionStore:
+    """Thread-safe SQLite repository for distribution, groups, tokens, and lottery."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._initialized_paths: set[Path] = set()
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
+
+    def db_path(self) -> Path:
+        return get_effective_data_dir() / "distribution.db"
+
+    def legacy_db_path(self) -> Path:
+        return get_effective_data_dir() / "daily_claim.db"
+
+    def reset_cache(self) -> None:
+        with self._lock:
+            self._initialized_paths.clear()
+
+    def exists_on_disk(self) -> bool:
+        path = self.db_path()
+        return path.is_file() or self.legacy_db_path().is_file()
+
+    @contextmanager
+    def connect(self, *, create: bool = True) -> Iterator[sqlite3.Connection | None]:
+        path = self.db_path()
+        with self._lock:
+            if (
+                not create
+                and not path.is_file()
+                and not self.legacy_db_path().is_file()
+            ):
+                yield None
+                return
+            need_init = path not in self._initialized_paths or not path.is_file()
+            _ensure_secure_db_file(path)
+            with closing(sqlite3.connect(path, timeout=10.0)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA journal_mode=WAL")
+                if need_init:
+                    self._initialize_db(conn)
+                    self._initialized_paths.add(path)
+                yield conn
+
+    def _initialize_db(self, conn: sqlite3.Connection) -> None:
+        with conn:
+            conn.executescript(_SCHEMA_SQL)
+            now = time.time()
+            # Auto-seed ONLY the "default" group; NEVER seed any lottery pool!
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO identity_groups (
+                    id, name, description, discord_role_ids_json, allowed_models_json,
+                    rpm_limit, max_concurrency, daily_request_limit, enabled,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, '[]', '["*"]', 0, 0, 0, 1, ?, ?)
+                """,
+                ("default", "默认分组", "默认全局准入分组", now, now),
+            )
+            self._import_legacy_verified_users(conn)
+
+    def _import_legacy_verified_users(self, conn: sqlite3.Connection) -> None:
+        """首次初始化时只读迁移旧版 daily_claim.db 中的已验证社区成员（绝不创建任何奖池）。"""
+        legacy_path = self.legacy_db_path()
+        if not legacy_path.is_file():
+            return
+        count = int(conn.execute("SELECT COUNT(*) FROM verified_users").fetchone()[0])
+        if count > 0:
+            return
+        try:
+            uri = f"file:{legacy_path.as_posix()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=3.0)) as legacy_conn:
+                legacy_conn.row_factory = sqlite3.Row
+                tbl = legacy_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='verified_users'"
+                ).fetchone()
+                if tbl is None:
+                    return
+                rows = legacy_conn.execute(
+                    "SELECT discord_id, username, display_name, verified_at, updated_at FROM verified_users"
+                ).fetchall()
+            if not rows:
+                return
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO verified_users (
+                    discord_id, username, display_name, roles_json, verified_at, updated_at
+                ) VALUES (?, ?, ?, '[]', ?, ?)
+                """,
+                [
+                    (
+                        str(r["discord_id"]),
+                        str(r["username"] or ""),
+                        str(r["display_name"] or r["username"] or ""),
+                        float(r["verified_at"]),
+                        float(r["updated_at"]),
+                    )
+                    for r in rows
+                    if r["discord_id"]
+                ],
+            )
+            logger.info("已从旧版 daily_claim.db 迁移 %d 位已验证用户", len(rows))
+        except Exception as exc:
+            logger.warning("读取旧版 daily_claim.db 失败，跳过迁移: %s", exc)
+
+    # ─── Identity Groups CRUD ───
+
+    @staticmethod
+    def _row_to_group(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "description": str(row["description"] or ""),
+            "discord_role_ids": _json_list(row["discord_role_ids_json"]),
+            "allowed_models": _json_list(row["allowed_models_json"], ["*"]),
+            "rpm_limit": int(row["rpm_limit"] or 0),
+            "max_concurrency": int(row["max_concurrency"] or 0),
+            "daily_request_limit": int(row["daily_request_limit"] or 0),
+            "enabled": bool(row["enabled"]),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def list_groups(self) -> list[dict[str, Any]]:
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            rows = conn.execute(
+                "SELECT * FROM identity_groups ORDER BY CASE WHEN id='default' THEN 0 ELSE 1 END, created_at ASC"
+            ).fetchall()
+            return [self._row_to_group(r) for r in rows]
+
+    def get_group(self, group_id: str, *, create_db: bool = False) -> dict[str, Any]:
+        gid = (group_id or "default").strip() or "default"
+        with self.connect(create=create_db) as conn:
+            if conn is None:
+                return {
+                    "id": "default",
+                    "name": "默认分组",
+                    "description": "默认全局准入分组",
+                    "discord_role_ids": [],
+                    "allowed_models": ["*"],
+                    "rpm_limit": 0,
+                    "max_concurrency": 0,
+                    "daily_request_limit": 0,
+                    "enabled": True,
+                    "created_at": 0.0,
+                    "updated_at": 0.0,
+                }
+            row = conn.execute(
+                "SELECT * FROM identity_groups WHERE id=?", (gid,)
+            ).fetchone()
+            if row is None and gid != "default":
+                row = conn.execute(
+                    "SELECT * FROM identity_groups WHERE id='default'"
+                ).fetchone()
+            if row is None:
+                return {
+                    "id": "default",
+                    "name": "默认分组",
+                    "description": "",
+                    "discord_role_ids": [],
+                    "allowed_models": ["*"],
+                    "rpm_limit": 0,
+                    "max_concurrency": 0,
+                    "daily_request_limit": 0,
+                    "enabled": True,
+                    "created_at": 0.0,
+                    "updated_at": 0.0,
+                }
+            return self._row_to_group(row)
+
+    def create_group(
+        self,
+        *,
+        name: str,
+        group_id: str | None = None,
+        description: str = "",
+        discord_role_ids: list[str] | None = None,
+        allowed_models: list[str] | None = None,
+        rpm_limit: int = 0,
+        max_concurrency: int = 0,
+        daily_request_limit: int = 0,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("分组名称不能为空")
+        gid = (group_id or "").strip() or f"grp_{secrets.token_hex(4)}"
+        roles = normalize_str_list(discord_role_ids)
+        models = normalize_str_list(allowed_models, default=["*"])
+        now = time.time()
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            existing = conn.execute(
+                "SELECT 1 FROM identity_groups WHERE id=?", (gid,)
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"分组 '{gid}' 已存在")
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO identity_groups (
+                        id, name, description, discord_role_ids_json, allowed_models_json,
+                        rpm_limit, max_concurrency, daily_request_limit, enabled,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        gid,
+                        clean_name,
+                        (description or "").strip(),
+                        json.dumps(roles, ensure_ascii=False),
+                        json.dumps(models, ensure_ascii=False),
+                        max(0, int(rpm_limit)),
+                        max(0, int(max_concurrency)),
+                        max(0, int(daily_request_limit)),
+                        1 if enabled else 0,
+                        now,
+                        now,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM identity_groups WHERE id=?", (gid,)
+            ).fetchone()
+            assert row is not None
+            return self._row_to_group(row)
+
+    def update_group(
+        self, group_id: str, updates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        gid = (group_id or "").strip()
+        if not gid:
+            return None
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            row = conn.execute(
+                "SELECT * FROM identity_groups WHERE id=?", (gid,)
+            ).fetchone()
+            if row is None:
+                return None
+            current = self._row_to_group(row)
+            new_name = (
+                str(updates["name"]).strip()
+                if "name" in updates and updates["name"] is not None
+                else current["name"]
+            )
+            if not new_name:
+                raise ValueError("分组名称不能为空")
+            new_desc = (
+                str(updates["description"] or "").strip()
+                if "description" in updates
+                else current["description"]
+            )
+            new_roles = (
+                normalize_str_list(updates["discord_role_ids"])
+                if "discord_role_ids" in updates
+                else current["discord_role_ids"]
+            )
+            new_models = (
+                normalize_str_list(updates["allowed_models"], default=["*"])
+                if "allowed_models" in updates
+                else current["allowed_models"]
+            )
+            new_rpm = (
+                max(0, int(updates["rpm_limit"]))
+                if "rpm_limit" in updates and updates["rpm_limit"] is not None
+                else current["rpm_limit"]
+            )
+            new_conc = (
+                max(0, int(updates["max_concurrency"]))
+                if "max_concurrency" in updates
+                and updates["max_concurrency"] is not None
+                else current["max_concurrency"]
+            )
+            new_daily = (
+                max(0, int(updates["daily_request_limit"]))
+                if "daily_request_limit" in updates
+                and updates["daily_request_limit"] is not None
+                else current["daily_request_limit"]
+            )
+            new_enabled = (
+                bool(updates["enabled"])
+                if "enabled" in updates and updates["enabled"] is not None
+                else current["enabled"]
+            )
+            if gid == "default" and not new_enabled:
+                raise ValueError("默认分组不能被停用")
+            now = time.time()
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE identity_groups SET
+                        name=?, description=?, discord_role_ids_json=?, allowed_models_json=?,
+                        rpm_limit=?, max_concurrency=?, daily_request_limit=?, enabled=?,
+                        updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        new_name,
+                        new_desc,
+                        json.dumps(new_roles, ensure_ascii=False),
+                        json.dumps(new_models, ensure_ascii=False),
+                        new_rpm,
+                        new_conc,
+                        new_daily,
+                        1 if new_enabled else 0,
+                        now,
+                        gid,
+                    ),
+                )
+            updated = conn.execute(
+                "SELECT * FROM identity_groups WHERE id=?", (gid,)
+            ).fetchone()
+            assert updated is not None
+            return self._row_to_group(updated)
+
+    def delete_group(self, group_id: str) -> bool:
+        gid = (group_id or "").strip()
+        if gid == "default":
+            raise ValueError("默认分组不能删除")
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            with conn:
+                cur = conn.execute("DELETE FROM identity_groups WHERE id=?", (gid,))
+                if cur.rowcount == 0:
+                    return False
+                conn.execute(
+                    "UPDATE managed_tokens SET group_id='default' WHERE group_id=?",
+                    (gid,),
+                )
+                conn.execute(
+                    "DELETE FROM group_daily_usage WHERE group_id=?",
+                    (gid,),
+                )
+            return True
+
+    # ─── Managed & Unified Tokens CRUD ───
+
+    def has_any_managed_tokens(self) -> bool:
+        with self.connect(create=False) as conn:
+            if conn is None:
+                return False
+            row = conn.execute("SELECT 1 FROM managed_tokens LIMIT 1").fetchone()
+            return row is not None
+
+    @staticmethod
+    def _row_to_managed_token(
+        row: sqlite3.Row,
+        *,
+        pool_titles: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        raw_am = row["allowed_models_json"]
+        allowed_models = _json_list(raw_am) if raw_am else None
+        if allowed_models == []:
+            allowed_models = None
+        pool_id = str(row["pool_id"]) if row["pool_id"] else None
+        key_val = str(row["key"])
+        expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
+        return {
+            "key": key_val,
+            "masked_key": mask_api_key(key_val),
+            "name": str(row["name"]),
+            "source": str(row["source"] or "admin"),
+            "storage": "sqlite",
+            "pool_id": pool_id,
+            "pool_title": (pool_titles or {}).get(pool_id) if pool_id else None,
+            "discord_id": str(row["discord_id"]) if row["discord_id"] else None,
+            "group_id": str(row["group_id"] or "default"),
+            "allowed_models": allowed_models,
+            "quota_requests": int(row["quota_requests"] or 0),
+            "used_requests": int(row["used_requests"] or 0),
+            "model_quotas": _json_int_dict(row["model_quotas_json"]),
+            "used_model_quotas": _json_int_dict(row["used_model_quotas_json"]),
+            "rpm_limit": int(row["rpm_limit"] or 0),
+            "max_concurrency": int(row["max_concurrency"] or 0),
+            "enabled": bool(row["enabled"]),
+            "created_at": float(row["created_at"]),
+            "expires_at": expires_at,
+            "is_expired": bool(expires_at is not None and expires_at <= time.time()),
+        }
+
+    def get_managed_token(self, token_key: str) -> dict[str, Any] | None:
+        clean = (token_key or "").strip()
+        if not clean:
+            return None
+        with self.connect(create=False) as conn:
+            if conn is None:
+                return None
+            row = conn.execute(
+                "SELECT * FROM managed_tokens WHERE key=?", (clean,)
+            ).fetchone()
+            return self._row_to_managed_token(row) if row is not None else None
+
+    def get_yaml_token_usage(self, token_key: str) -> tuple[int, dict[str, int]]:
+        with self.connect(create=False) as conn:
+            if conn is None:
+                return 0, {}
+            row = conn.execute(
+                "SELECT used_requests, used_model_quotas_json FROM yaml_token_usage WHERE key=?",
+                (token_key,),
+            ).fetchone()
+            if row is None:
+                return 0, {}
+            return int(row["used_requests"] or 0), _json_int_dict(
+                row["used_model_quotas_json"]
+            )
+
+    def get_group_daily_used(self, group_id: str, date_key: str) -> int:
+        with self.connect(create=False) as conn:
+            if conn is None:
+                return 0
+            row = conn.execute(
+                "SELECT used_requests FROM group_daily_usage WHERE group_id=? AND date_key=?",
+                (group_id, date_key),
+            ).fetchone()
+            return int(row["used_requests"] or 0) if row is not None else 0
+
+    def record_token_consumption(
+        self,
+        *,
+        token_key: str,
+        is_managed: bool,
+        bucket_pattern: str | None,
+        group_id: str,
+        date_key: str,
+    ) -> None:
+        """仅在请求真实成功时扣减 1 次配额（无故障计费落盘）。"""
+        now = time.time()
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            with conn:
+                if is_managed:
+                    row = conn.execute(
+                        "SELECT used_requests, used_model_quotas_json FROM managed_tokens WHERE key=?",
+                        (token_key,),
+                    ).fetchone()
+                    if row is not None:
+                        used_req = int(row["used_requests"] or 0) + 1
+                        used_mq = _json_int_dict(row["used_model_quotas_json"])
+                        if bucket_pattern:
+                            used_mq[bucket_pattern] = used_mq.get(bucket_pattern, 0) + 1
+                        conn.execute(
+                            "UPDATE managed_tokens SET used_requests=?, used_model_quotas_json=? WHERE key=?",
+                            (
+                                used_req,
+                                json.dumps(used_mq, ensure_ascii=False),
+                                token_key,
+                            ),
+                        )
+                else:
+                    row = conn.execute(
+                        "SELECT used_requests, used_model_quotas_json FROM yaml_token_usage WHERE key=?",
+                        (token_key,),
+                    ).fetchone()
+                    used_req = (int(row["used_requests"] or 0) if row else 0) + 1
+                    used_mq = (
+                        _json_int_dict(row["used_model_quotas_json"]) if row else {}
+                    )
+                    if bucket_pattern:
+                        used_mq[bucket_pattern] = used_mq.get(bucket_pattern, 0) + 1
+                    conn.execute(
+                        """
+                        INSERT INTO yaml_token_usage (key, used_requests, used_model_quotas_json, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET
+                            used_requests=excluded.used_requests,
+                            used_model_quotas_json=excluded.used_model_quotas_json,
+                            updated_at=excluded.updated_at
+                        """,
+                        (
+                            token_key,
+                            used_req,
+                            json.dumps(used_mq, ensure_ascii=False),
+                            now,
+                        ),
+                    )
+                if group_id:
+                    conn.execute(
+                        """
+                        INSERT INTO group_daily_usage (group_id, date_key, used_requests)
+                        VALUES (?, ?, 1)
+                        ON CONFLICT(group_id, date_key) DO UPDATE SET
+                            used_requests = used_requests + 1
+                        """,
+                        (group_id, date_key),
+                    )
+
+    def create_managed_token(
+        self,
+        *,
+        name: str,
+        key: str | None = None,
+        source: str = "admin",
+        pool_id: str | None = None,
+        discord_id: str | None = None,
+        group_id: str = "default",
+        allowed_models: list[str] | None = None,
+        quota_requests: int = 0,
+        model_quotas: dict[str, int] | None = None,
+        rpm_limit: int = 0,
+        max_concurrency: int = 0,
+        enabled: bool = True,
+        expires_at: float | None = None,
+        persist_to_config: bool = False,
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip() or "API Key"
+        token_key = (key or "").strip() or generate_kasu_token()
+        gid = (group_id or "default").strip() or "default"
+        norm_am = (
+            normalize_str_list(allowed_models) if allowed_models is not None else None
+        )
+        if norm_am == []:
+            norm_am = None
+        norm_mq = normalize_quota_map(model_quotas) if model_quotas else {}
+
+        if persist_to_config:
+            created_yaml = add_configured_api_key(
+                name=clean_name,
+                key=token_key,
+                allowed_models=norm_am,
+                group_id=gid if gid != "default" else None,
+                enabled=enabled,
+                rpm_limit=max(0, int(rpm_limit)),
+                max_concurrency=max(0, int(max_concurrency)),
+                quota_requests=max(0, int(quota_requests)),
+                model_quotas=norm_mq or None,
+            )
+            return self._yaml_item_to_unified(created_yaml, 0, {})
+
+        yaml_keys = {str(x["key"]) for x in get_configured_api_key_items()}
+        if token_key in yaml_keys:
+            raise ValueError("该 API Key 已存在于 config.yaml")
+
+        now = time.time()
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            dup = conn.execute(
+                "SELECT 1 FROM managed_tokens WHERE key=?", (token_key,)
+            ).fetchone()
+            if dup is not None:
+                raise ValueError("该 API Key 已存在")
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO managed_tokens (
+                        key, name, source, pool_id, discord_id, group_id,
+                        allowed_models_json, quota_requests, used_requests,
+                        model_quotas_json, used_model_quotas_json,
+                        rpm_limit, max_concurrency, enabled, created_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '{}', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        token_key,
+                        clean_name,
+                        source,
+                        pool_id,
+                        discord_id,
+                        gid,
+                        json.dumps(norm_am, ensure_ascii=False)
+                        if norm_am is not None
+                        else None,
+                        max(0, int(quota_requests)),
+                        json.dumps(norm_mq, ensure_ascii=False),
+                        max(0, int(rpm_limit)),
+                        max(0, int(max_concurrency)),
+                        1 if enabled else 0,
+                        now,
+                        float(expires_at) if expires_at is not None else None,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM managed_tokens WHERE key=?", (token_key,)
+            ).fetchone()
+            assert row is not None
+            return self._row_to_managed_token(row)
+
+    @staticmethod
+    def _yaml_item_to_unified(
+        item: dict[str, Any],
+        used_requests: int,
+        used_model_quotas: dict[str, int],
+    ) -> dict[str, Any]:
+        key_val = str(item.get("key") or "")
+        created_raw = str(item.get("created_at") or "").strip()
+        created_ts = 0.0
+        if created_raw:
+            with contextlib.suppress(ValueError):
+                created_ts = (
+                    datetime.strptime(created_raw, "%Y-%m-%d %H:%M:%S")
+                    .replace(tzinfo=UTC)
+                    .timestamp()
+                )
+        am = item.get("allowed_models")
+        return {
+            "key": key_val,
+            "masked_key": mask_api_key(key_val),
+            "name": str(item.get("name") or "API Key"),
+            "source": "config",
+            "storage": "config_yaml",
+            "pool_id": None,
+            "pool_title": None,
+            "discord_id": None,
+            "group_id": str(item.get("group_id") or "default"),
+            "allowed_models": list(am) if isinstance(am, list) and am else None,
+            "quota_requests": int(item.get("quota_requests") or 0),
+            "used_requests": used_requests,
+            "model_quotas": dict(item["model_quotas"])
+            if isinstance(item.get("model_quotas"), dict)
+            else {},
+            "used_model_quotas": used_model_quotas,
+            "rpm_limit": int(item.get("rpm_limit") or 0),
+            "max_concurrency": int(item.get("max_concurrency") or 0),
+            "enabled": bool(item.get("enabled", True)),
+            "created_at": created_ts,
+            "created_at_text": created_raw or None,
+            "expires_at": None,
+            "is_expired": False,
+        }
+
+    def list_unified_tokens(self) -> list[dict[str, Any]]:
+        yaml_items = get_configured_api_key_items()
+        usage_map: dict[str, tuple[int, dict[str, int]]] = {}
+        managed_list: list[dict[str, Any]] = []
+
+        with self.connect(create=False) as conn:
+            if conn is not None:
+                for u_row in conn.execute(
+                    "SELECT key, used_requests, used_model_quotas_json FROM yaml_token_usage"
+                ).fetchall():
+                    usage_map[str(u_row["key"])] = (
+                        int(u_row["used_requests"] or 0),
+                        _json_int_dict(u_row["used_model_quotas_json"]),
+                    )
+                pool_titles = {
+                    str(p["id"]): str(p["title"])
+                    for p in conn.execute(
+                        "SELECT id, title FROM lottery_pools"
+                    ).fetchall()
+                }
+                for m_row in conn.execute(
+                    "SELECT * FROM managed_tokens ORDER BY created_at DESC"
+                ).fetchall():
+                    managed_list.append(
+                        self._row_to_managed_token(m_row, pool_titles=pool_titles)
+                    )
+
+        unified: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for y_item in yaml_items:
+            k = str(y_item.get("key") or "")
+            if not k:
+                continue
+            seen_keys.add(k)
+            used_req, used_mq = usage_map.get(k, (0, {}))
+            unified.append(self._yaml_item_to_unified(y_item, used_req, used_mq))
+
+        for m_item in managed_list:
+            if m_item["key"] not in seen_keys:
+                unified.append(m_item)
+        return unified
+
+    def update_unified_token(
+        self, token_key: str, updates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        clean_key = (token_key or "").strip()
+        if not clean_key:
+            return None
+
+        # 1. Check managed_tokens first
+        with self.connect(create=False) as conn:
+            managed_row = (
+                conn.execute(
+                    "SELECT * FROM managed_tokens WHERE key=?", (clean_key,)
+                ).fetchone()
+                if conn is not None
+                else None
+            )
+
+        if managed_row is not None:
+            with self.connect(create=True) as conn:
+                assert conn is not None
+                current = self._row_to_managed_token(managed_row)
+                new_name = (
+                    str(updates["name"]).strip() or "API Key"
+                    if "name" in updates and updates["name"] is not None
+                    else current["name"]
+                )
+                new_group = (
+                    str(updates["group_id"] or "default").strip() or "default"
+                    if "group_id" in updates
+                    else current["group_id"]
+                )
+                if "allowed_models" in updates:
+                    raw_am = updates["allowed_models"]
+                    norm_am = normalize_str_list(raw_am) if raw_am is not None else None
+                    if norm_am == []:
+                        norm_am = None
+                else:
+                    norm_am = current["allowed_models"]
+
+                new_quota = (
+                    max(0, int(updates["quota_requests"]))
+                    if "quota_requests" in updates
+                    and updates["quota_requests"] is not None
+                    else current["quota_requests"]
+                )
+                new_mq = (
+                    normalize_quota_map(updates["model_quotas"])
+                    if "model_quotas" in updates and updates["model_quotas"] is not None
+                    else current["model_quotas"]
+                )
+                new_rpm = (
+                    max(0, int(updates["rpm_limit"]))
+                    if "rpm_limit" in updates and updates["rpm_limit"] is not None
+                    else current["rpm_limit"]
+                )
+                new_conc = (
+                    max(0, int(updates["max_concurrency"]))
+                    if "max_concurrency" in updates
+                    and updates["max_concurrency"] is not None
+                    else current["max_concurrency"]
+                )
+                new_enabled = (
+                    bool(updates["enabled"])
+                    if "enabled" in updates and updates["enabled"] is not None
+                    else current["enabled"]
+                )
+                new_expires = (
+                    (
+                        float(updates["expires_at"])
+                        if updates["expires_at"] is not None
+                        else None
+                    )
+                    if "expires_at" in updates
+                    else current["expires_at"]
+                )
+                used_req = (
+                    0
+                    if updates.get("reset_usage")
+                    else (
+                        max(0, int(updates["used_requests"]))
+                        if "used_requests" in updates
+                        and updates["used_requests"] is not None
+                        else current["used_requests"]
+                    )
+                )
+                used_mq = (
+                    {}
+                    if updates.get("reset_usage")
+                    else (
+                        normalize_quota_map(updates["used_model_quotas"])
+                        if "used_model_quotas" in updates
+                        and updates["used_model_quotas"] is not None
+                        else current["used_model_quotas"]
+                    )
+                )
+                with conn:
+                    conn.execute(
+                        """
+                        UPDATE managed_tokens SET
+                            name=?, group_id=?, allowed_models_json=?,
+                            quota_requests=?, used_requests=?,
+                            model_quotas_json=?, used_model_quotas_json=?,
+                            rpm_limit=?, max_concurrency=?, enabled=?, expires_at=?
+                        WHERE key=?
+                        """,
+                        (
+                            new_name,
+                            new_group,
+                            json.dumps(norm_am, ensure_ascii=False)
+                            if norm_am is not None
+                            else None,
+                            new_quota,
+                            used_req,
+                            json.dumps(new_mq, ensure_ascii=False),
+                            json.dumps(used_mq, ensure_ascii=False),
+                            new_rpm,
+                            new_conc,
+                            1 if new_enabled else 0,
+                            new_expires,
+                            clean_key,
+                        ),
+                    )
+                refreshed = conn.execute(
+                    "SELECT * FROM managed_tokens WHERE key=?", (clean_key,)
+                ).fetchone()
+                assert refreshed is not None
+                return self._row_to_managed_token(refreshed)
+
+        # 2. Otherwise update config.yaml api_keys entry (preserving untouched fields!)
+        updated_yaml = update_configured_api_key(
+            clean_key,
+            new_name=(
+                str(updates["name"])
+                if "name" in updates and updates["name"] is not None
+                else None
+            ),
+            allowed_models=updates.get("allowed_models", _UNSET_FIELD),
+            group_id=updates.get("group_id", _UNSET_FIELD),
+            enabled=updates.get("enabled", _UNSET_FIELD),
+            rpm_limit=updates.get("rpm_limit", _UNSET_FIELD),
+            max_concurrency=updates.get("max_concurrency", _UNSET_FIELD),
+            quota_requests=updates.get("quota_requests", _UNSET_FIELD),
+            model_quotas=updates.get("model_quotas", _UNSET_FIELD),
+        )
+        if updated_yaml is None:
+            return None
+        if updates.get("reset_usage"):
+            with self.connect(create=False) as conn:
+                if conn is not None:
+                    with conn:
+                        conn.execute(
+                            "DELETE FROM yaml_token_usage WHERE key=?", (clean_key,)
+                        )
+        used_req, used_mq = self.get_yaml_token_usage(clean_key)
+        return self._yaml_item_to_unified(updated_yaml, used_req, used_mq)
+
+    def delete_unified_token(self, token_key: str) -> bool:
+        clean_key = (token_key or "").strip()
+        if not clean_key:
+            return False
+        deleted = False
+        with self.connect(create=False) as conn:
+            if conn is not None:
+                with conn:
+                    cur = conn.execute(
+                        "DELETE FROM managed_tokens WHERE key=?", (clean_key,)
+                    )
+                    conn.execute(
+                        "DELETE FROM yaml_token_usage WHERE key=?", (clean_key,)
+                    )
+                    if cur.rowcount > 0:
+                        deleted = True
+        if delete_configured_api_key(clean_key):
+            deleted = True
+        return deleted
+
+    def list_user_active_keys(
+        self, discord_id: str, *, now_ts: float | None = None
+    ) -> list[dict[str, Any]]:
+        uid = (discord_id or "").strip()
+        if not uid:
+            return []
+        now = time.time() if now_ts is None else now_ts
+        with self.connect(create=False) as conn:
+            if conn is None:
+                return []
+            pool_titles = {
+                str(p["id"]): str(p["title"])
+                for p in conn.execute("SELECT id, title FROM lottery_pools").fetchall()
+            }
+            rows = conn.execute(
+                """
+                SELECT * FROM managed_tokens
+                WHERE discord_id=? AND enabled=1 AND (expires_at IS NULL OR expires_at > ?)
+                ORDER BY created_at DESC
+                """,
+                (uid, now),
+            ).fetchall()
+            return [
+                self._row_to_managed_token(r, pool_titles=pool_titles) for r in rows
+            ]
+
+    # ─── Verified Discord Users ───
+
+    def upsert_verified_user(
+        self,
+        *,
+        discord_id: str,
+        username: str,
+        display_name: str,
+        roles: list[str] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        uid = (discord_id or "").strip()
+        if not uid:
+            raise ValueError("discord_id 不能为空")
+        now = time.time() if now_ts is None else now_ts
+        clean_roles = normalize_str_list(roles)
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO verified_users (
+                        discord_id, username, display_name, roles_json, verified_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(discord_id) DO UPDATE SET
+                        username=excluded.username,
+                        display_name=excluded.display_name,
+                        roles_json=excluded.roles_json,
+                        verified_at=excluded.verified_at,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        uid,
+                        (username or "").strip(),
+                        (display_name or username or "").strip(),
+                        json.dumps(clean_roles, ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+        return {
+            "discord_id": uid,
+            "username": (username or "").strip(),
+            "display_name": (display_name or username or "").strip(),
+            "roles": clean_roles,
+            "verified_at": now,
+            "updated_at": now,
+        }
+
+    def revoke_verified_user(self, discord_id: str) -> None:
+        uid = (discord_id or "").strip()
+        if not uid:
+            return
+        with self.connect(create=False) as conn:
+            if conn is not None:
+                with conn:
+                    conn.execute(
+                        "DELETE FROM verified_users WHERE discord_id=?", (uid,)
+                    )
+
+    def get_verified_user(
+        self,
+        discord_id: str | None,
+        *,
+        verify_ttl_days: int = 14,
+        now_ts: float | None = None,
+    ) -> dict[str, Any] | None:
+        uid = (discord_id or "").strip()
+        if not uid:
+            return None
+        now = time.time() if now_ts is None else now_ts
+        cutoff = now - verify_ttl_days * 86400.0
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            row = conn.execute(
+                "SELECT * FROM verified_users WHERE discord_id=? AND verified_at > ?",
+                (uid, cutoff),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "discord_id": str(row["discord_id"]),
+                "username": str(row["username"] or ""),
+                "display_name": str(row["display_name"] or row["username"] or ""),
+                "roles": _json_list(row["roles_json"]),
+                "verified_at": float(row["verified_at"]),
+                "updated_at": float(row["updated_at"]),
+            }
+
+
+distribution_store = DistributionStore()
+
+
+def reset_distribution_cache() -> None:
+    distribution_store.reset_cache()
