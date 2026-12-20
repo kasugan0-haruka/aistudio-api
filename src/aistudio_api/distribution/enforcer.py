@@ -187,7 +187,9 @@ class ResolvedTokenPolicy:
     allowed_models: list[str] = field(default_factory=lambda: ["*"])
     unlimited_quota: bool = True
     quota_requests: int = 0
+    used_requests: int = 0
     model_quotas: dict[str, int] = field(default_factory=dict)
+    used_model_quotas: dict[str, int] = field(default_factory=dict)
     token_rpm_limit: int = 0
     group_rpm_limit: int = 0
     rpm_limit: int = 0
@@ -335,7 +337,9 @@ def authenticate_connection(
             allowed_models=effective_am,
             unlimited_quota=bool(managed.get("unlimited_quota")),
             quota_requests=int(managed["quota_requests"] or 0),
+            used_requests=int(managed.get("used_requests") or 0),
             model_quotas=dict(managed["model_quotas"] or {}),
+            used_model_quotas=dict(managed.get("used_model_quotas") or {}),
             token_rpm_limit=tok_rpm,
             group_rpm_limit=grp_rpm,
             rpm_limit=_combine_positive_limit(tok_rpm, grp_rpm),
@@ -457,9 +461,68 @@ def get_request_policy(request: Request) -> ResolvedTokenPolicy:
     return policy
 
 
+def _user_has_usable_quota_for_model(
+    policy: ResolvedTokenPolicy, requested_model: str
+) -> bool:
+    """Return True iff a `source == 'user'` token currently has usable quota (grant or base) for `requested_model`."""
+    if not requested_model.strip():
+        return False
+
+    for g in policy.active_grants:
+        if g.get("is_exhausted"):
+            continue
+        if not matches_model_patterns(g.get("allowed_models"), requested_model):
+            continue
+        g_q = int(g.get("quota_requests") or 0)
+        g_used = int(g.get("used_requests") or 0)
+        g_mq = dict(g.get("model_quotas") or {})
+        g_used_mq = dict(g.get("used_model_quotas") or {})
+
+        if g_q == 0 and not g_mq:
+            return True
+        if g_q > 0 and not g_mq:
+            if g_used < g_q:
+                return True
+        elif g_q == 0 and g_mq:
+            gb = select_model_quota_bucket(g_mq, requested_model)
+            if gb is not None and g_used_mq.get(gb[0], 0) < gb[1]:
+                return True
+        else:
+            gb = select_model_quota_bucket(g_mq, requested_model)
+            if g_used < g_q and (gb is None or g_used_mq.get(gb[0], 0) < gb[1]):
+                return True
+
+    if not matches_model_patterns(policy.base_allowed_models, requested_model):
+        return False
+
+    bb = select_model_quota_bucket(policy.model_quotas, requested_model)
+    if policy.unlimited_quota:
+        return bb is None or policy.used_model_quotas.get(bb[0], 0) < bb[1]
+    if policy.quota_requests > 0 and not policy.model_quotas:
+        return policy.used_requests < policy.quota_requests
+    if policy.quota_requests == 0 and policy.model_quotas:
+        return bb is not None and policy.used_model_quotas.get(bb[0], 0) < bb[1]
+    if policy.quota_requests > 0 and policy.model_quotas:
+        return policy.used_requests < policy.quota_requests and (
+            bb is None or policy.used_model_quotas.get(bb[0], 0) < bb[1]
+        )
+    return False
+
+
 def check_model_allowed(request: Request, requested_model: str) -> ResolvedTokenPolicy:
     policy = get_request_policy(request)
     if policy.is_admin or policy.is_anonymous:
+        return policy
+    if policy.source == "user" and request.method == "GET":
+        if not _user_has_usable_quota_for_model(policy, requested_model):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "message": f"当前密钥未授权或暂无模型 '{requested_model}' 的可用额度",
+                    "type": "permission_error",
+                    "code": "model_not_allowed",
+                },
+            )
         return policy
     if not matches_model_patterns(policy.allowed_models, requested_model):
         if (
@@ -496,6 +559,14 @@ def filter_model_items(
     policy = get_request_policy(request)
     if policy.is_admin or policy.is_anonymous:
         return items
+    if policy.source == "user":
+        return [
+            item
+            for item in items
+            if _user_has_usable_quota_for_model(
+                policy, str(item.get("id") or item.get("name") or "")
+            )
+        ]
     if not policy.allowed_models or "*" in policy.allowed_models:
         return items
     return [

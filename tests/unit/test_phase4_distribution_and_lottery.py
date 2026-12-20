@@ -2215,12 +2215,18 @@ async def test_one_user_one_fixed_key_zero_default_quota_and_ban_safety(
             assert tok_2["name"] == "@sponsor_user"
             assert tok_2["group_id"] == "vip_member"
 
-            # 2. Default 0-quota player: /v1/models returns 200 (Tavern connection test green!), generation returns 429!
+            # 2. Default 0-quota player: /v1/models returns 200 with empty list [] (no ungranted models shown!), generation returns 429!
             r_models = await client.get(
                 "/v1/models", headers={"Authorization": f"Bearer {fixed_key_1}"}
             )
             assert r_models.status_code == 200
-            assert len(r_models.json()["data"]) >= 2
+            assert r_models.json()["data"] == []
+
+            r_single_403 = await client.get(
+                "/v1/models/gemini-3.7-flash",
+                headers={"Authorization": f"Bearer {fixed_key_1}"},
+            )
+            assert r_single_403.status_code == 403
 
             r_chat_429 = await client.post(
                 "/v1/chat/completions",
