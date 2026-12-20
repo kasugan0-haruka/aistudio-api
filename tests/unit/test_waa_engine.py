@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,9 +12,11 @@ import pytest
 
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
+    LocalWaaError,
     SessionExpiredError,
     TransportError,
 )
+from aistudio_api.infrastructure.gateway.transport import HTTPStreamTransport
 from aistudio_api.infrastructure.gateway.wire_types import AistudioContent, AistudioPart
 from aistudio_api.infrastructure.waa.daemon import LocalSignerProcess
 from aistudio_api.infrastructure.waa.signer import (
@@ -89,6 +92,73 @@ async def test_local_ipc_proof_signer_logical_error_no_retry():
         )
     assert fake_proc.request.await_count == 1
     await signer.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_ipc_timeout_cleans_pending_and_stays_local(stream):
+    proc = LocalSignerProcess()
+    proc._proc = MagicMock(returncode=None)
+    proc._proc.stdin.drain = AsyncMock()
+    with pytest.raises(LocalWaaError):
+        if stream:
+            await anext(proc.stream_request("rpc.send", timeout=0.01))
+        else:
+            await proc.request("proof.mint", timeout=0.01)
+    assert not proc._pending and not proc._streams
+
+
+@pytest.mark.asyncio
+async def test_mint_timeout_survives_retry_and_go_error_classification():
+    proc = MagicMock(spec=LocalSignerProcess)
+    signer = LocalIpcProofSigner(process=proc)
+    proc.request.side_effect = LocalWaaError("IPC timeout")
+    with pytest.raises(LocalWaaError):
+        await signer.mint_proof(cookies={"SAPISID": "test"})
+    assert proc.request.await_count == 2
+    proc.request.side_effect = None
+    proc.request.return_value = {
+        "ok": False,
+        "localWaa": True,
+        "error": "worker deadline",
+    }
+    with pytest.raises(LocalWaaError):
+        await signer.mint_proof(cookies={"SAPISID": "test"})
+    proc.request.return_value = {"ok": False, "error": "proxyconnect tcp: i/o timeout"}
+    with pytest.raises(TransportError) as exc:
+        await signer.mint_proof(cookies={"SAPISID": "test"})
+    assert not isinstance(exc.value, LocalWaaError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [True, False])
+async def test_rpc_deadline_only_local_during_preparation(local):
+    proc = MagicMock(spec=LocalSignerProcess)
+    failure = {"ok": False, "error": "context deadline exceeded", "localWaa": local}
+    proc.request.return_value = failure
+
+    async def stream(*args, **kwargs):
+        yield {"event": "error", **failure}
+
+    proc.stream_request = stream
+    transport = HTTPStreamTransport(ipc_process=proc)
+    kwargs = {
+        "url": "https://alkalimakersuite-pa.clients6.google.com/$rpc/test",
+        "headers": {},
+        "body": "[]",
+        "cookies": {"SAPISID": "test"},
+    }
+    with pytest.raises(TransportError) as exc:
+        await transport.send_request(**kwargs)
+    assert isinstance(exc.value, LocalWaaError) == local
+    async with contextlib.aclosing(
+        transport.send_streaming_request(**kwargs)
+    ) as events:
+        if local:
+            with pytest.raises(LocalWaaError):
+                await anext(events)
+        else:
+            assert await anext(events) == ("error", failure["error"])
 
 
 @pytest.mark.asyncio
@@ -317,8 +387,6 @@ async def test_local_signer_process_startup_crash_diagnostics_and_termux_env(
 async def test_local_signer_process_stream_request_and_ipc_transport(tmp_path):
     """Verify LocalSignerProcess.stream_request and HTTPStreamTransport IPC rpc.send."""
     import base64
-
-    from aistudio_api.infrastructure.gateway.transport import HTTPStreamTransport
 
     fake_bin = tmp_path / "waa-signer"
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")

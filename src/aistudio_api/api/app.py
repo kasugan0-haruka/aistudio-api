@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -282,10 +283,24 @@ def main():
     args = parser.parse_args()
 
     import uvicorn
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    # /claim 必须依据原始连接对端决定是否信任转发头，不能预先被 XFF 改写。
+    forwarded = ProxyHeadersMiddleware(
+        app,  # type: ignore[arg-type]  # Uvicorn 和 Starlette 对 ASGI scope 的类型声明不同。
+        trusted_hosts=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1,::1"),
+    )
+
+    async def serve(scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith("/claim/"):
+            await app(scope, receive, send)
+        else:
+            await forwarded(scope, receive, send)
 
     logger.info("启动服务: 监听端口=%d, 日志级别=%s", args.port, get_log_level())
     uvicorn.run(
-        app,
+        serve,
+        proxy_headers=False,
         host="0.0.0.0",
         port=args.port,
         log_level=get_log_level().lower(),

@@ -19,6 +19,7 @@ from aistudio_api.application.retry_executor import handle_attempt_exception
 from aistudio_api.config import settings
 from aistudio_api.domain.errors import (
     AccountVerificationRequiredError,
+    LocalWaaError,
     RequestError,
     UsageLimitExceeded,
     classify_error,
@@ -149,6 +150,7 @@ def test_verification_save_failure_rolls_back_metadata(
     ("status", "body", "expected"),
     [
         (503, "overload", 503),
+        (None, "local IPC timeout", 502),
         (429, "limit", 429),
         (200, "<html>captcha</html>", 403),
     ],
@@ -173,6 +175,8 @@ async def test_media_errors_bound_to_dispatched_account(
         assert options["ctx"] is ctx
         assert rotator._inflight_counts == {first.id: 1}
         service.set_active_account(second.id)
+        if status is None:
+            raise LocalWaaError(body)
         options["response_headers"]["retry-after"] = "17"
         return status, body.encode()
 
@@ -185,6 +189,9 @@ async def test_media_errors_bound_to_dispatched_account(
     st = rotator.get_account_stats(first.id)
     other = rotator.get_account_stats(second.id)
     assert st and other and not other.daily_models and not rotator._inflight_counts
+    if status is None:
+        assert st.network_faults == 0 and st.network_avoid_until == 0
+        return
     assert st.daily_models["example"].requests == int(expected == 429)
     if expected == 429:
         assert st.daily_models["example"].last_limit_retry_after == 17

@@ -239,12 +239,27 @@ async def test_custom_multi_pool_scheduled_lottery_oauth_role_gating_and_timed_d
         cb_res = await client.get(
             "/claim/callback",
             params={"state": raw_state, "code": "oauth_code_abc"},
-            headers={"Cookie": f"claim_state={state_cookie}"},
+            headers={
+                "Cookie": f"claim_state={state_cookie}",
+                "CF-Connecting-IP": "2001:db8:0::a",
+            },
         )
         assert cb_res.status_code == 302
         assert cb_res.headers["location"] == "/claim"
         player_a_cookie = cb_res.cookies.get("claim_session")
         assert player_a_cookie is not None
+        with distribution_store.connect() as conn:
+            assert conn is not None
+            login = conn.execute(
+                """SELECT u.last_ip, u.last_ip_at, r.* FROM verified_users u
+                   JOIN user_ip_records r ON r.discord_id=u.discord_id AND r.ip=u.last_ip
+                   WHERE u.discord_id='100001'"""
+            ).fetchone()
+            assert login["last_ip"] == "2001:db8::a"
+            assert (
+                login["last_ip_at"] == login["first_seen_at"] == login["last_seen_at"]
+            )
+            assert login["last_source"] == "oauth_callback" and login["hit_count"] == 1
 
         # Also seed two additional verified users (one VIP, one regular)
         distribution_store.upsert_verified_user(

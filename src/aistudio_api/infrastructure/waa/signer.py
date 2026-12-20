@@ -12,6 +12,7 @@ from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AccountVerificationRequiredError,
     AistudioError,
+    LocalWaaError,
     RegionNotSupportedError,
     SessionExpiredError,
     TransportError,
@@ -167,6 +168,8 @@ class LocalIpcProofSigner:
 
                 if not data.get("ok") or not data.get("proof"):
                     err_msg = str(data.get("error") or "unknown local IPC signer error")
+                    if data.get("localWaa") or err_msg == "context deadline exceeded":
+                        raise LocalWaaError(f"Local proof minting failed: {err_msg}")
                     if (
                         "隔离登录态失效" in err_msg
                         or "accounts.google.com" in err_msg.lower()
@@ -235,9 +238,9 @@ class LocalIpcProofSigner:
                 if attempt < max_attempts:
                     await asyncio.sleep(0.2)
 
-        raise TransportError(
+        raise LocalWaaError(
             f"Local proof minting failed after {max_attempts} attempts: {last_error}"
-        )
+        ) from last_error
 
 
 class WaaSigner:

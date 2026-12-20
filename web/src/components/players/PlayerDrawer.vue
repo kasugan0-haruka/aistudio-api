@@ -61,6 +61,12 @@ const { copy, copied } = useClipboard()
 
 const loading = ref(false)
 const detail = ref<PlayerDetailResponse | null>(null)
+const ipSources: Record<string, string> = {
+  oauth_callback: 'Discord 登录',
+  lottery_join: '抽奖报名',
+  redeem: '兑换码',
+  claim_status: '领卡门户',
+}
 const actionBusy = ref(false)
 const revokingGrantId = ref<string | null>(null)
 
@@ -614,6 +620,74 @@ function formatJsonPayload(payload: unknown): string {
                   </div>
                 </div>
               </div>
+
+              <section class="rounded-2xl border border-gray-200/80 p-4 space-y-3 text-xs">
+                <div class="flex items-center justify-between gap-2">
+                  <h3 class="font-bold text-gray-900">
+                    登录与报名 IP 足迹
+                  </h3>
+                  <span class="text-gray-500">{{ detail.player.distinct_ip_count }} 个有效 IP</span>
+                </div>
+                <p
+                  v-if="!detail.ip_records.length"
+                  class="text-gray-400"
+                >
+                  暂无足迹
+                </p>
+                <ul
+                  v-else
+                  class="max-h-44 overflow-y-auto divide-y divide-gray-100"
+                >
+                  <li
+                    v-for="record in detail.ip_records"
+                    :key="record.ip"
+                    class="flex flex-wrap items-center justify-between gap-1.5 py-2"
+                  >
+                    <div class="min-w-0">
+                      <div class="font-mono break-all text-gray-800">
+                        {{ privacyStore.maskIp(record.ip) }}
+                      </div>
+                      <div class="mt-0.5 text-[11px] text-gray-500">
+                        {{ ipSources[record.last_source] || '其他' }} · 累计 {{ record.hit_count }} 次
+                      </div>
+                    </div>
+                    <div class="text-[11px] text-gray-500 tabular-nums">
+                      <div>最近 {{ formatBeijingTime(record.last_seen_at, { withYear: true }) }}</div>
+                      <div>首次 {{ formatBeijingTime(record.first_seen_at, { withYear: true }) }}</div>
+                    </div>
+                  </li>
+                </ul>
+                <div
+                  v-if="detail.shared_ip_accounts.length"
+                  class="rounded-xl bg-amber-50 border border-amber-200/70 p-3"
+                >
+                  <h4 class="font-bold text-amber-900">
+                    同 IP 关联账号 · {{ detail.shared_ip_accounts.length }} 人
+                  </h4>
+                  <ul class="mt-1 max-h-48 overflow-y-auto divide-y divide-amber-200/60">
+                    <li
+                      v-for="peer in detail.shared_ip_accounts"
+                      :key="peer.discord_id"
+                      class="py-2 space-y-1"
+                    >
+                      <div class="flex flex-wrap items-center gap-x-2">
+                        <strong>{{ privacyStore.maskPlayerName(peer.display_name || peer.discord_username, peer.discord_id) }}</strong>
+                        <span class="font-mono text-gray-600">{{ privacyStore.maskDiscordId(peer.discord_id) }}</span>
+                        <span class="ml-auto text-[11px] text-gray-500">{{ formatBeijingTime(peer.last_seen_at) }}</span>
+                      </div>
+                      <div class="font-mono break-all text-amber-900">
+                        {{ peer.shared_ips.map(ip => privacyStore.maskIp(ip)).join(' · ') }}
+                      </div>
+                    </li>
+                  </ul>
+                </div>
+                <p
+                  v-else
+                  class="text-gray-500"
+                >
+                  暂无同 IP 关联账号
+                </p>
+              </section>
 
               <!-- 1. 此刻 /v1/models 可见模型预览（折叠胶囊列表） -->
               <div class="border border-gray-200/80 rounded-2xl p-4 bg-gray-50/50 space-y-2.5">

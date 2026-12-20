@@ -141,6 +141,8 @@ export interface LotteryEntry {
   username: string
   display_name: string
   joined_at: number
+  join_ip: string | null
+  same_ip_in_pool: number
   status: LotteryEntryStatus
   issued_key: string | null
 }
@@ -587,7 +589,7 @@ export type MethodBudgetsConfig = Record<string, MethodBudgetRule>
 
 // ─── 2.3 玩家管理、模拟排障与去重全量 RP 请求原文 ───
 
-export type PlayerListFilter = 'all' | 'has_quota' | 'exhausted' | 'recent_error' | 'disabled'
+export type PlayerListFilter = 'all' | 'has_quota' | 'exhausted' | 'recent_error' | 'disabled' | 'shared_ip'
 
 export interface PlayerAvailableSummaryItem {
   model: string
@@ -600,6 +602,10 @@ export interface PlayerListItem {
   discord_id: string
   display_name: string
   discord_username: string
+  last_ip: string | null
+  last_ip_at: number | null
+  distinct_ip_count: number
+  shared_ip_user_count: number
   group_id: string
   group_name: string
   token_key: string
@@ -666,6 +672,20 @@ export interface PlayerRpSampleDetail extends PlayerRpSampleSummary {
 
 export interface PlayerDetailResponse {
   player: PlayerListItem
+  ip_records: Array<{
+    ip: string
+    first_seen_at: number
+    last_seen_at: number
+    hit_count: number
+    last_source: string
+  }>
+  shared_ip_accounts: Array<{
+    discord_id: string
+    display_name: string | null
+    discord_username: string | null
+    shared_ips: string[]
+    last_seen_at: number
+  }>
   visible_models: string[]
   grants: TokenGrant[]
   recent_calls: UnifiedCallItem[]

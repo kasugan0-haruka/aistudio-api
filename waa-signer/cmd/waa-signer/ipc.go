@@ -34,6 +34,7 @@ type ipcResponse struct {
 	Data      string            `json:"data,omitempty"`
 	Encoding  string            `json:"encoding,omitempty"`
 	Error     string            `json:"error,omitempty"`
+	LocalWAA  bool              `json:"localWaa,omitempty"`
 }
 
 const (
@@ -183,10 +184,10 @@ loop:
 					break
 				}
 			} else {
-				// The next input line can cancel this send before its goroutine runs.
+				// Register before dispatch so even a queued mint or send can be canceled.
 				var reqCtx context.Context
 				var reqCancel context.CancelFunc
-				if req.Method == "rpc.send" {
+				if req.Method == "rpc.send" || req.Method == "proof.mint" {
 					reqCtx, reqCancel = context.WithCancel(ipcCtx)
 					registerCancel(req.ID, reqCancel)
 				}
@@ -203,6 +204,10 @@ loop:
 				go func(r ipcRequest) {
 					defer wg.Done()
 					defer func() { <-sem }()
+					if reqCancel != nil {
+						defer unregisterCancel(r.ID)
+						defer reqCancel()
+					}
 					switch r.Method {
 					case "proof.mint":
 						var mintReq MintRequest
@@ -212,17 +217,13 @@ loop:
 						} else if paramErr := json.Unmarshal(r.Params, &mintReq); paramErr != nil {
 							resp = ipcResponse{ID: r.ID, OK: false, Error: "invalid mint params: " + paramErr.Error()}
 						} else {
-							resp = handleMintProof(ipcCtx, pool, mintReq)
+							resp = handleMintProof(reqCtx, pool, mintReq)
 							resp.ID = r.ID
 						}
 						if ipcCtx.Err() == nil {
 							_ = writeLine(resp)
 						}
 					case "rpc.send":
-						defer func() {
-							unregisterCancel(r.ID)
-							reqCancel()
-						}()
 						var sendReq SendRequest
 						if len(r.Params) == 0 {
 							if ipcCtx.Err() == nil {

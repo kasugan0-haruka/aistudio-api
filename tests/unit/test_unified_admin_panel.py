@@ -20,6 +20,7 @@ from aistudio_api.distribution import (
     capacity,
     diagnostics,
     ge_channel,
+    lottery,
 )
 from aistudio_api.distribution.store import distribution_store as db
 from aistudio_api.infrastructure.config import resolve_tier_quota_limits
@@ -356,6 +357,113 @@ async def test_direct_simulation_revoke_and_zero(panel, monkeypatch):
             await c.post(f"{API}/players/{USER2}/simulate", json={"model": CARBON})
         ).json()
         assert not sim["allowed"]
+
+
+@pytest.mark.asyncio
+async def test_claim_ip_history_sharing_and_admin_only_results(panel):
+    pool = lottery.create_pool(
+        {
+            "title": "同池报名",
+            "draw_at": time.time() + 600,
+            "winner_count": 1,
+            "reward_total_requests": 1,
+        }
+    )
+    ip = "192.168.1.4"
+    other = "2001:db8::1"
+    third = "10.0.0.3"
+    pid = pool["id"]
+
+    def private(response):
+        assert response.status_code == 200
+        for value in (
+            ip,
+            other,
+            third,
+            "join_ip",
+            "claim_ip",
+            "last_ip",
+            "ip_records",
+            "same_ip_in_pool",
+            "shared_ip",
+        ):
+            assert value not in response.text
+
+    async with panel as c:
+        for uid in (USER, USER2):
+            headers = {**claim(uid), "X-Real-IP": ip}
+            private(await c.post(f"/claim/pools/{pid}/join", headers=headers))
+            private(await c.post(f"/claim/pools/{pid}/join", headers=headers))
+            private(await c.get("/claim/status", headers=headers))
+        with db.connect() as conn:
+            assert conn is not None
+            rows = conn.execute("SELECT * FROM user_ip_records").fetchall()
+            assert len(rows) == 2
+            assert all(
+                r["ip"] == ip
+                and r["last_source"] == "lottery_join"
+                and r["hit_count"] == 1
+                for r in rows
+            )
+        entries = (await c.get(f"{API}/pools/{pid}")).json()["entries"]
+        assert len(entries) == 2
+        assert all(e["join_ip"] == ip and e["same_ip_in_pool"] == 1 for e in entries)
+        lottery.draw_pool_now(pid)
+        assert (await c.get(API + "/pools")).json()["items"][0]["winners"][0][
+            "same_ip_in_pool"
+        ] == 1
+
+        campaign = (
+            await c.post(API + "/redeem-codes", json={**REWARD, "max_claims": 1})
+        ).json()
+        data = {"code": campaign["code"]}
+        private(
+            await c.post(
+                "/claim/redeem", headers={**claim(USER), "X-Real-IP": other}, json=data
+            )
+        )
+        failed = await c.post(
+            "/claim/redeem", headers={**claim(USER), "X-Real-IP": third}, json=data
+        )
+        assert failed.status_code == 409
+        with db.connect() as conn:
+            assert conn is not None
+            row = conn.execute(
+                """SELECT * FROM redeem_claims c JOIN verified_users u USING(discord_id)
+                   JOIN user_ip_records r ON r.discord_id=c.discord_id AND r.ip=c.claim_ip"""
+            ).fetchone()
+            assert row["claim_ip"] == row["last_ip"] == other
+            assert row["claimed_at"] == row["last_ip_at"] == row["last_seen_at"]
+            assert row["last_source"] == "redeem" and row["hit_count"] == 1
+
+        private(
+            await c.get("/claim/status", headers={**claim(USER2), "X-Real-IP": other})
+        )
+        private(
+            await c.get("/claim/status", headers={**claim(USER2), "X-Real-IP": third})
+        )
+        db.upsert_verified_user(
+            discord_id="12345", username="solo", display_name="solo", client_ip=ip + "0"
+        )
+        for query in (ip, "2001:0DB8:0000::1"):
+            result = (await c.get(API + "/players", params={"q": query})).json()
+            assert {p["discord_id"] for p in result["items"]} == {USER, USER2}
+        result = (await c.get(API + "/players", params={"filter": "shared_ip"})).json()
+        assert result["total"] == 2
+        assert all(p["shared_ip_user_count"] == 1 for p in result["items"])
+        detail = (await c.get(f"{API}/players/{USER}")).json()
+        assert detail["player"]["distinct_ip_count"] == 2
+        assert [r["ip"] for r in detail["ip_records"]] == [other, ip]
+        (peer,) = detail["shared_ip_accounts"]
+        assert peer["discord_id"] == USER2 and peer["display_name"] == "玩家Yuki"
+        assert peer["discord_username"] == "Yuki" and set(peer["shared_ips"]) == {
+            ip,
+            other,
+        }
+        assert peer["last_seen_at"] > 0
+        assert (await c.get(f"{API}/players/{USER2}")).json()["player"][
+            "last_ip"
+        ] == third
 
 
 @pytest.mark.asyncio

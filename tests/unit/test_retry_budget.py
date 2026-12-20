@@ -17,6 +17,7 @@ from aistudio_api.api.schemas import GeminiGenerateContentRequest
 from aistudio_api.application import api_service_gemini as gemini
 from aistudio_api.domain.errors import (
     AuthError,
+    LocalWaaError,
     RequestError,
     SessionExpiredError,
     StaleSessionError,
@@ -118,6 +119,30 @@ def _generation_calls(client, stream: bool) -> int:
         if stream
         else client.generate_content.await_count
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("local", [True, False])
+async def test_waa_local_deadline_does_not_avoid_account(
+    request_runtime, stream, local
+):
+    failure = (LocalWaaError if local else TransportError)("context deadline exceeded")
+    with pytest.raises(HTTPException) as raised:
+        await gemini.handle_attempt_exception(
+            failure,
+            attempt=0,
+            model_path="synthetic-model",
+            normalized_model="models/synthetic-model",
+            stream=stream,
+            duration_ms=90_000,
+        )
+    assert raised.value.status_code == 502
+    faults = [
+        c for c in request_runtime.events.call_args_list if c.args[0] == "network_fault"
+    ]
+    assert len(faults) == (0 if local else 1)
+    request_runtime.switch.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
@@ -343,15 +345,109 @@ func TestWorkerPoolInitializationFailureDoesNotPublish(t *testing.T) {
 		t.Fatal("failed initialization published a usable lease")
 	}
 	entry := pool.getEntry(accountKeyFromState(offlineState(t, updated), 0))
-	entry.mu.Lock()
+	if err := entry.gate.Acquire(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
 	published := entry.workerSnapshot() != nil || entry.inputFingerprint != "" || len(entry.inputCookies) != 0
-	entry.mu.Unlock()
+	entry.gate.Release(1)
 	if published || oldWorker.closeCount() != 1 {
 		t.Fatal("failed replacement published credentials or left the stale worker live")
 	}
 	retry := acquireOffline(t, pool, updated)
 	if retry.poolState != "cold" || factory.calls() != 3 || offlineEntryCount(pool) != 1 {
 		t.Fatal("failed replacement prevented a clean retry on the same entry")
+	}
+}
+
+type pendingResponseWorker struct {
+	*fakePoolWorker
+	sent   chan struct{}
+	resume chan struct{}
+}
+
+func (w *pendingResponseWorker) SendProtected(ctx context.Context, req aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
+	onSent := camoufoxnative.ProtectedSent(ctx)
+	if onSent == nil {
+		return nil, errors.New("missing sent callback")
+	}
+	onSent()
+	close(w.sent)
+	select {
+	case <-w.resume:
+		onSent() // A repeated notification must not release the next lease.
+		return w.fakePoolWorker.SendProtected(ctx, req)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestRPCReleasesLeaseBeforeResponseHeaders(t *testing.T) {
+	pool, _ := newOfflinePool()
+	first := acquireOffline(t, pool, offlineCookies)
+	w := &pendingResponseWorker{first.worker.(*fakePoolWorker), make(chan struct{}), make(chan struct{})}
+	first.entry.setWorker(w)
+	first.Release()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	var response ipcResponse
+	go func() {
+		defer close(done)
+		handleSendRPC(ctx, 1, pool, SendRequest{Cookies: offlineCookies, URL: "https://example.test/rpc"}, func(r ipcResponse) error {
+			response = r
+			return nil
+		})
+	}()
+	select {
+	case <-w.sent:
+	case <-done:
+		t.Fatalf("send ended before writing headers: %s", response.Error)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	second, err := pool.AcquireWorker(ctx, offlineCookies, 0, defaultModel, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Release()
+	close(w.resume)
+	select {
+	case <-done:
+		if !response.OK || response.Status != 200 || second.worker != w || second.entry.gate.TryAcquire(1) {
+			t.Fatal("response or subsequent lease was corrupted")
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestWorkerWaitHonorsContext(t *testing.T) {
+	pool, _ := newOfflinePool()
+	first := acquireOffline(t, pool, offlineCookies)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		lease, err := pool.AcquireWorker(ctx, offlineCookies, 0, defaultModel, "")
+		if lease != nil {
+			lease.Release()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) || !preparationFailure(err).LocalWAA {
+			t.Fatalf("expected local deadline, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expired waiter still blocked behind the first lease")
+	}
+	first.Release()
+	if lease, err := pool.AcquireWorker(ctx, offlineCookies, 0, defaultModel, ""); lease != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("expired context acquired a free worker")
+	}
+	if preparationFailure(&url.Error{Op: "Get", Err: context.DeadlineExceeded}).LocalWAA {
+		t.Fatal("HTTP timeout classified as a local deadline")
 	}
 }
 

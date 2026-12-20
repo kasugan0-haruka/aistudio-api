@@ -9,11 +9,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
 type MintRequest struct {
@@ -57,6 +60,14 @@ type CancelRequest struct {
 	TargetID uint64 `json:"targetId"`
 }
 
+// 仅标记排队、初始化和签名的本地超时。冷启动期间也可能发生真实 HTTP/代理错误。
+func preparationFailure(err error) ipcResponse {
+	var httpErr *url.Error
+	var networkErr *net.OpError
+	local := errors.Is(err, context.DeadlineExceeded) && !errors.As(err, &httpErr) && !errors.As(err, &networkErr)
+	return ipcResponse{Error: err.Error(), LocalWAA: local}
+}
+
 func handleMintProof(ctx context.Context, pool *WorkerPool, req MintRequest) ipcResponse {
 	if strings.TrimSpace(req.Cookies) == "" {
 		return ipcResponse{OK: false, Error: "cookies are required"}
@@ -77,7 +88,7 @@ func handleMintProof(ctx context.Context, pool *WorkerPool, req MintRequest) ipc
 	lease, err := pool.AcquireWorker(reqCtx, req.Cookies, authUser, req.Model, req.Proxy)
 	if err != nil {
 		slog.Warn("获取 WAA Worker 失败", "auth_user", authUser, "error", err)
-		return ipcResponse{OK: false, Error: err.Error()}
+		return preparationFailure(err)
 	}
 	defer lease.Release()
 
@@ -86,7 +97,7 @@ func handleMintProof(ctx context.Context, pool *WorkerPool, req MintRequest) ipc
 		slog.Warn("收到 forceRecreate 请求，强制销毁热 Worker 并冷重建", "auth_user", authUser, "pool_state", poolState)
 		if recreateErr := lease.Recreate(reqCtx); recreateErr != nil {
 			slog.Warn("强制重建 WAA Worker 失败", "auth_user", authUser, "error", recreateErr)
-			return ipcResponse{OK: false, Error: recreateErr.Error()}
+			return preparationFailure(recreateErr)
 		}
 		worker, poolState = lease.worker, lease.poolState
 	}
@@ -102,7 +113,7 @@ func handleMintProof(ctx context.Context, pool *WorkerPool, req MintRequest) ipc
 	}
 	if err != nil {
 		slog.Warn("生成 WAA Proof 失败", "auth_user", authUser, "error", err)
-		return ipcResponse{OK: false, Error: err.Error()}
+		return preparationFailure(err)
 	}
 
 	headers := buildSessionHeaders(reqCtx, worker, protoHeaders, req.G1Tier)
@@ -133,24 +144,22 @@ func handleSendRPC(
 	req SendRequest,
 	writeLine func(ipcResponse) error,
 ) {
-	fail := func(msg string) {
-		var err error
+	fail := func(resp ipcResponse) {
+		resp.ID = reqID
 		if req.Stream {
-			err = writeLine(ipcResponse{ID: reqID, Event: "error", OK: false, Error: msg})
-		} else {
-			err = writeLine(ipcResponse{ID: reqID, OK: false, Error: msg})
+			resp.Event = "error"
 		}
-		if err != nil {
+		if err := writeLine(resp); err != nil {
 			slog.Warn("IPC 错误响应写入失败", "id", reqID, "error", err)
 		}
 	}
 
 	if strings.TrimSpace(req.Cookies) == "" {
-		fail("cookies are required")
+		fail(ipcResponse{Error: "cookies are required"})
 		return
 	}
 	if strings.TrimSpace(req.URL) == "" {
-		fail("url is required")
+		fail(ipcResponse{Error: "url is required"})
 		return
 	}
 
@@ -171,7 +180,7 @@ func handleSendRPC(
 	lease, err := pool.AcquireWorker(prepCtx, req.Cookies, authUser, req.Model, req.Proxy)
 	if err != nil {
 		prepCancel()
-		fail(err.Error())
+		fail(preparationFailure(err))
 		return
 	}
 	defer lease.Release()
@@ -180,7 +189,7 @@ func handleSendRPC(
 	if req.ForceRecreate && poolState == "hot" {
 		if recreateErr := lease.Recreate(prepCtx); recreateErr != nil {
 			prepCancel()
-			fail(recreateErr.Error())
+			fail(preparationFailure(recreateErr))
 			return
 		}
 		worker, poolState = lease.worker, lease.poolState
@@ -206,11 +215,13 @@ func handleSendRPC(
 		if recreateErr := lease.Recreate(prepCtx); recreateErr == nil {
 			worker, poolState = lease.worker, lease.poolState
 			prepared, err = worker.Prepare(prepCtx, protReq)
+		} else {
+			err = recreateErr
 		}
 	}
 	prepCancel()
 	if err != nil {
-		fail(err.Error())
+		fail(preparationFailure(err))
 		return
 	}
 
@@ -225,23 +236,23 @@ func handleSendRPC(
 		Model:      req.Model,
 	}
 
-	resp, err := worker.SendProtected(timeoutCtx, sendReq)
-	lease.Release()
+	resp, err := worker.SendProtected(camoufoxnative.WithProtectedSent(timeoutCtx, lease.Release), sendReq)
 	if err != nil {
-		fail(err.Error())
+		fail(ipcResponse{Error: err.Error()})
 		return
 	}
+	lease.Release()
 	defer resp.Body.Close()
 
 	flatHeaders, setCookies := flattenResponseHeaders(resp.Header)
 	if !req.Stream {
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxUnaryBodyBytes+1))
 		if readErr != nil {
-			fail(readErr.Error())
+			fail(ipcResponse{Error: readErr.Error()})
 			return
 		}
 		if len(bodyBytes) > maxUnaryBodyBytes {
-			fail("unary response exceeded maxUnaryBodyBytes")
+			fail(ipcResponse{Error: "unary response exceeded maxUnaryBodyBytes"})
 			return
 		}
 		if writeErr := writeLine(ipcResponse{

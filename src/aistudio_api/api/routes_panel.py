@@ -110,7 +110,7 @@ def delete_code(campaign_id: str):
 def list_players(
     q: str = "",
     filter_by: Literal[
-        "all", "has_quota", "exhausted", "recent_error", "disabled"
+        "all", "has_quota", "exhausted", "recent_error", "disabled", "shared_ip"
     ] = Query("all", alias="filter"),
     limit: int = Query(200, ge=1),
     offset: int = Query(0, ge=0),

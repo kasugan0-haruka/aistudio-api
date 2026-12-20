@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from aistudio_api.config import settings
-from aistudio_api.domain.errors import TransportError
+from aistudio_api.domain.errors import LocalWaaError, TransportError
 from aistudio_api.infrastructure.account.benefit_tier import get_tier_header_value
 from aistudio_api.infrastructure.account.cookie_codec import filter_minimal_cookies
 from aistudio_api.infrastructure.account.credential_cache import (
@@ -398,6 +398,8 @@ class HTTPStreamTransport:
             )
             if not data.get("ok"):
                 err_msg = str(data.get("error") or "IPC rpc.send failed")
+                if data.get("localWaa"):
+                    raise LocalWaaError(err_msg)
                 raise TransportError(f"HTTP request failed: {err_msg}")
             raw_sc = data.get("setCookie")
             if isinstance(raw_sc, list):
@@ -558,10 +560,14 @@ class HTTPStreamTransport:
                                     yield ("chunk", base64.b64decode(raw_chunk))
                         elif ev_type == "error" or not ev.get("ok", True):
                             err_msg = str(ev.get("error") or "IPC stream failed")
+                            if ev.get("localWaa"):
+                                raise LocalWaaError(err_msg)
                             yield ("error", err_msg)
                             return
                         elif ev_type == "done":
                             return
+            except LocalWaaError:
+                raise
             except Exception as exc:
                 err_detail = (
                     f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__

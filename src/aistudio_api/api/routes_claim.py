@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
 from aistudio_api.config import settings
 from aistudio_api.distribution import enforcer, ge_channel, issuance, lottery
-from aistudio_api.distribution.store import distribution_store
+from aistudio_api.distribution.store import distribution_store, normalize_client_ip
 
 router = APIRouter(prefix="/claim", tags=["claim"])
 
@@ -168,13 +168,14 @@ def _problem_html(message: str, status_code: int) -> HTMLResponse:
 
 
 def _resolve_client_ip(request: Request) -> str:
-    for hdr in ("cf-connecting-ip", "x-real-ip", "x-forwarded-for"):
-        raw = (request.headers.get(hdr) or "").strip()
-        if raw:
-            first = raw.split(",", 1)[0].strip()
-            if first:
-                return first
-    return request.client.host if request.client else "unknown"
+    host = str(request.client.host).strip().lower() if request.client else ""
+    peer = normalize_client_ip(host)
+    if peer in ("127.0.0.1", "::1") or host in ("localhost", "testclient"):
+        for header in ("cf-connecting-ip", "x-real-ip", "x-forwarded-for"):
+            for value in request.headers.get(header, "").split(","):
+                if value.strip():
+                    return normalize_client_ip(value)
+    return peer
 
 
 _join_attempts: OrderedDict[tuple[str, str], tuple[float, int]] = OrderedDict()
@@ -186,9 +187,9 @@ def reset_claim_rate_limits() -> None:
         _join_attempts.clear()
 
 
-def _check_join_rate_limit(request: Request, uid: str | None) -> None:
+def _check_join_rate_limit(client_ip: str, uid: str | None) -> None:
     now = time.time()
-    checks: list[tuple[str, str, int]] = [("ip", _resolve_client_ip(request)[:64], 60)]
+    checks: list[tuple[str, str, int]] = [("ip", client_ip, 60)]
     if uid:
         checks.append(("user", uid, 10))
     with _rate_lock:
@@ -276,6 +277,7 @@ def build_claim_status(
             display_name=user_record["display_name"],
             roles=user_roles,
             now_ts=now,
+            status_ip=_resolve_client_ip(request),
         )
         if personal_tok["enabled"] and not personal_tok["is_expired"]:
             primary_key = str(personal_tok["key"])
@@ -457,6 +459,7 @@ async def claim_discord_callback(
         username=username,
         display_name=display_name,
         roles=roles_list,
+        client_ip=_resolve_client_ip(request),
     )
     personal_tok = distribution_store.ensure_user_personal_token(
         discord_id=uid,
@@ -489,10 +492,13 @@ async def claim_status(request: Request) -> dict[str, Any]:
 @router.post("/pools/{pool_id}/join")
 async def claim_join_pool(pool_id: str, request: Request) -> dict[str, Any]:
     uid = get_session_discord_id(request)
-    _check_join_rate_limit(request, uid)
+    client_ip = _resolve_client_ip(request)
+    _check_join_rate_limit(client_ip, uid)
     if not uid:
         raise HTTPException(status_code=401, detail="请先通过 Discord 登录认证")
-    entry = lottery.join_pool(pool_id, uid, verify_ttl_days=_VERIFY_TTL_DAYS)
+    entry = lottery.join_pool(
+        pool_id, uid, verify_ttl_days=_VERIFY_TTL_DAYS, client_ip=client_ip
+    )
     return {
         "ok": True,
         "entry": entry,
@@ -503,7 +509,10 @@ async def claim_join_pool(pool_id: str, request: Request) -> dict[str, Any]:
 @router.post("/redeem")
 def claim_redeem(request: Request, payload: dict[str, str]) -> dict[str, Any]:
     uid = get_session_discord_id(request)
-    _check_join_rate_limit(request, uid)
+    client_ip = _resolve_client_ip(request)
+    _check_join_rate_limit(client_ip, uid)
     if not uid:
         raise HTTPException(401, "请先通过 Discord 登录认证")
-    return issuance.redeem(uid, payload.get("code", ""), _VERIFY_TTL_DAYS)
+    return issuance.redeem(
+        uid, payload.get("code", ""), _VERIFY_TTL_DAYS, client_ip=client_ip
+    )

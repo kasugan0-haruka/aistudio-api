@@ -12,6 +12,7 @@ from contextlib import aclosing
 from aistudio_api.domain.errors import (
     EmptyOutputError,
     InterruptedStreamError,
+    LocalWaaError,
     SessionExpiredError,
     TransportError,
     classify_error,
@@ -288,7 +289,7 @@ class StreamingGateway:
                     except (TransportError, OSError) as exc:
                         if blocked:
                             break
-                        if received_any_chunk:
+                        if received_any_chunk and not isinstance(exc, LocalWaaError):
                             raise InterruptedStreamError(str(exc)) from exc
                         raise
                     if event_type == "error":

@@ -15,6 +15,7 @@ import (
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
+	"golang.org/x/sync/semaphore"
 )
 
 // maxWorkerAge 限定热 Worker 的最长复用时长：常驻数小时后，官网构建号与 visitId 会老化，
@@ -35,7 +36,7 @@ type poolWorker interface {
 type workerFactory func(context.Context, string, camoufoxnative.Options, aistudio.StorageState) (poolWorker, error)
 
 type workerEntry struct {
-	mu               sync.Mutex
+	gate             *semaphore.Weighted
 	workerMu         sync.RWMutex
 	worker           poolWorker
 	inputFingerprint string
@@ -104,14 +105,14 @@ func (p *WorkerPool) CloseAll() {
 	p.mu.Unlock()
 
 	for _, entry := range entries {
-		entry.mu.Lock()
+		_ = entry.gate.Acquire(context.Background(), 1)
 		if worker := entry.workerSnapshot(); worker != nil {
 			_ = worker.Close()
 			entry.setWorker(nil)
 		}
 		entry.inputFingerprint = ""
 		entry.inputCookies = nil
-		entry.mu.Unlock()
+		entry.gate.Release(1)
 	}
 }
 
@@ -152,7 +153,7 @@ func (p *WorkerPool) getEntry(key string) *workerEntry {
 	defer p.mu.Unlock()
 	entry, ok := p.entries[key]
 	if !ok {
-		entry = &workerEntry{}
+		entry = &workerEntry{gate: semaphore.NewWeighted(1)}
 		p.entries[key] = entry
 	}
 	return entry
@@ -173,7 +174,7 @@ func (p *WorkerPool) evictExpiredEntries(excludeKey string) {
 	p.mu.RUnlock()
 
 	for i, entry := range staleEntries {
-		if !entry.mu.TryLock() {
+		if !entry.gate.TryAcquire(1) {
 			continue
 		}
 		key := staleKeys[i]
@@ -193,7 +194,7 @@ func (p *WorkerPool) evictExpiredEntries(excludeKey string) {
 			}
 			p.mu.Unlock()
 		}
-		entry.mu.Unlock()
+		entry.gate.Release(1)
 	}
 }
 
@@ -210,7 +211,7 @@ type workerLease struct {
 }
 
 func (lease *workerLease) Release() {
-	lease.releaseOnce.Do(func() { lease.entry.mu.Unlock() })
+	lease.releaseOnce.Do(func() { lease.entry.gate.Release(1) })
 }
 
 func (lease *workerLease) Recreate(ctx context.Context) error {
@@ -269,6 +270,9 @@ func (p *WorkerPool) initializeWorker(ctx context.Context, entry *workerEntry, k
 }
 
 func (p *WorkerPool) AcquireWorker(ctx context.Context, rawCookies string, authUser int, model string, proxyOverride string) (*workerLease, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	state, err := aistudio.ParseCookieText(rawCookies)
 	if err != nil {
 		return nil, fmt.Errorf("解析 Cookie 失败: %w", err)
@@ -279,11 +283,24 @@ func (p *WorkerPool) AcquireWorker(ctx context.Context, rawCookies string, authU
 	}
 	key := accountKeyFromState(state, authUser)
 	p.evictExpiredEntries(key)
-	entry := p.getEntry(key)
-	entry.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		entry.mu.Unlock()
-		return nil, err
+	var entry *workerEntry
+	for {
+		entry = p.getEntry(key)
+		if err := entry.gate.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			entry.gate.Release(1)
+			return nil, err
+		}
+		// 等待期间其他账号可能已淘汰此 entry，不能在脱离池的旧对象上重建。
+		p.mu.RLock()
+		current := p.entries[key] == entry
+		p.mu.RUnlock()
+		if current {
+			break
+		}
+		entry.gate.Release(1)
 	}
 
 	effectiveProxy := strings.TrimSpace(proxyOverride)
@@ -332,7 +349,7 @@ func (p *WorkerPool) AcquireWorker(ctx context.Context, rawCookies string, authU
 	}
 	worker, err := p.initializeWorker(ctx, entry, key, lease.options, state, inputFingerprint)
 	if err != nil {
-		entry.mu.Unlock()
+		lease.Release()
 		return nil, err
 	}
 	lease.worker, lease.poolState = worker, "cold"

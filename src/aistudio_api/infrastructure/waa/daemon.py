@@ -24,7 +24,7 @@ from collections import deque
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
-from aistudio_api.domain.errors import TransportError
+from aistudio_api.domain.errors import LocalWaaError
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 from .binary_staging import (
@@ -101,7 +101,7 @@ class LocalSignerProcess:
 
             bin_path = self._resolve_binary()
             if not bin_path.is_file():
-                raise TransportError(_missing_binary_message(bin_path))
+                raise LocalWaaError(_missing_binary_message(bin_path))
             exec_path = bin_path
             if sys.platform != "win32":
                 if not os.access(exec_path, os.X_OK):
@@ -119,7 +119,7 @@ class LocalSignerProcess:
                         )
                         exec_path = staged
                 if not os.access(exec_path, os.X_OK):
-                    raise TransportError(_missing_binary_message(bin_path))
+                    raise LocalWaaError(_missing_binary_message(bin_path))
 
             cmd = self._build_command(exec_path)
             child_env = self._build_child_env()
@@ -166,11 +166,11 @@ class LocalSignerProcess:
                             **popen_kwargs,  # type: ignore[arg-type]
                         )
                     else:
-                        raise TransportError(
+                        raise LocalWaaError(
                             _diagnose_startup_failure(str(exc), None, [])
                         ) from exc
                 else:
-                    raise TransportError(
+                    raise LocalWaaError(
                         _diagnose_startup_failure(str(exc), None, [])
                     ) from exc
 
@@ -201,7 +201,7 @@ class LocalSignerProcess:
                     str(exc), returncode, stderr_snapshot
                 )
                 logger.error("%s", diag_msg)
-                raise TransportError(diag_msg) from exc
+                raise LocalWaaError(diag_msg) from exc
 
     async def _read_stdout_loop(self) -> None:
         proc = self._proc
@@ -250,15 +250,20 @@ class LocalSignerProcess:
             logger.warning("读取 waa-signer IPC 输出异常: %s", exc)
         finally:
             if self._ready_future is not None and not self._ready_future.done():
-                self._ready_future.set_exception(TransportError(close_reason))
+                self._ready_future.set_exception(LocalWaaError(close_reason))
             for fut in list(self._pending.values()):
                 if not fut.done():
-                    fut.set_exception(TransportError(close_reason))
+                    fut.set_exception(LocalWaaError(close_reason))
             self._pending.clear()
             for stream_q in list(self._streams.values()):
                 with contextlib.suppress(Exception):
                     stream_q.put_nowait(
-                        {"event": "error", "ok": False, "error": close_reason}
+                        {
+                            "event": "error",
+                            "ok": False,
+                            "error": close_reason,
+                            "localWaa": True,
+                        }
                     )
             self._streams.clear()
 
@@ -298,7 +303,7 @@ class LocalSignerProcess:
         loop = self._ensure_loop_primitives()
         proc = self._proc
         if proc is None or proc.stdin is None or proc.returncode is not None:
-            raise TransportError("本地 WAA 签名进程不可用")
+            raise LocalWaaError("本地 WAA 签名进程不可用")
 
         assert self._write_lock is not None
         self._next_id += 1
@@ -326,11 +331,11 @@ class LocalSignerProcess:
         except TimeoutError as exc:
             self._pending.pop(req_id, None)
             await self._send_cancel(req_id)
-            raise TransportError(f"waa-signer IPC 请求超时 ({method})") from exc
+            raise LocalWaaError(f"waa-signer IPC 请求超时 ({method})") from exc
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             self._pending.pop(req_id, None)
             await self.stop()
-            raise TransportError(f"waa-signer IPC 管道中断: {exc}") from exc
+            raise LocalWaaError(f"waa-signer IPC 管道中断: {exc}") from exc
         except Exception:
             self._pending.pop(req_id, None)
             raise
@@ -371,7 +376,7 @@ class LocalSignerProcess:
         self._ensure_loop_primitives()
         proc = self._proc
         if proc is None or proc.stdin is None or proc.returncode is not None:
-            raise TransportError("本地 WAA 签名进程不可用")
+            raise LocalWaaError("本地 WAA 签名进程不可用")
 
         assert self._write_lock is not None
         self._next_id += 1
@@ -388,7 +393,7 @@ class LocalSignerProcess:
 
         finished = False
         try:
-            async with self._write_lock:
+            async with asyncio.timeout(timeout), self._write_lock:
                 proc.stdin.write(encoded)
                 await proc.stdin.drain()
             while True:
@@ -400,10 +405,10 @@ class LocalSignerProcess:
                 if finished:
                     break
         except TimeoutError as exc:
-            raise TransportError(f"waa-signer IPC 流式请求超时 ({method})") from exc
+            raise LocalWaaError(f"waa-signer IPC 流式请求超时 ({method})") from exc
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             await self.stop()
-            raise TransportError(f"waa-signer IPC 管道中断: {exc}") from exc
+            raise LocalWaaError(f"waa-signer IPC 管道中断: {exc}") from exc
         finally:
             self._streams.pop(req_id, None)
             if not finished:

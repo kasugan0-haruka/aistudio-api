@@ -14,7 +14,11 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import call_journal as journal, enforcer, ge_channel
-from .store import _ensure_user_personal_token_in_tx, distribution_store as db
+from .store import (
+    _ensure_user_personal_token_in_tx,
+    distribution_store as db,
+    record_user_ip_in_tx,
+)
 
 Amount = Annotated[int, Field(strict=True, ge=0, le=2147483647)]
 Count = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
@@ -414,7 +418,7 @@ def change_code(cid, req: CampaignChange | None):
         )
 
 
-def redeem(uid, code, verify_days):
+def redeem(uid, code, verify_days, *, client_ip: str | None = None):
     now = time.time()
     with db.connect() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -436,8 +440,11 @@ def redeem(uid, code, verify_days):
         if not player["enabled"] or player["is_expired"]:
             raise HTTPException(403, "玩家已停用")
         cid = item["id"]
+        ip = record_user_ip_in_tx(conn, uid, client_ip, "redeem", now)
         if not conn.execute(
-            "INSERT OR IGNORE INTO redeem_claims VALUES(?,?)", (cid, uid)
+            """INSERT OR IGNORE INTO redeem_claims (campaign_id, discord_id, claim_ip, claimed_at)
+               VALUES (?, ?, ?, ?)""",
+            (cid, uid, ip, now),
         ).rowcount:
             raise HTTPException(409, "已领取过本次福利")
         if not conn.execute(

@@ -18,6 +18,7 @@ import {
   unixToBeijingDatetimeLocal,
 } from '@/utils/beijingTime.ts'
 import { useToastStore } from '@/stores/toast.ts'
+import { usePrivacyStore } from '@/stores/privacy.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useClipboard } from '@/composables/useClipboard.ts'
 import { usePolling } from '@/composables/usePolling.ts'
@@ -44,6 +45,7 @@ import {
 } from 'lucide-vue-next'
 
 const toast = useToastStore()
+const privacyStore = usePrivacyStore()
 const { confirm } = useConfirm()
 const { copy, copied } = useClipboard()
 
@@ -177,12 +179,6 @@ function statusMeta(status: LotteryPoolStatus): {
     default:
       return { label: status, variant: 'gray' }
   }
-}
-
-function maskKey(key: string | null): string {
-  if (!key) return '-'
-  if (key.length <= 12) return `${key.slice(0, 4)}••••••`
-  return `${key.slice(0, 8)}••••••••${key.slice(-4)}`
 }
 
 function applyPresetTime(preset: 'plus30m' | 'plus1h' | 'tonight20' | 'tomorrow12') {
@@ -1094,6 +1090,9 @@ async function handleDeletePool(pool: LotteryPool) {
                   Discord 成员
                 </th>
                 <th class="py-2.5 px-3.5">
+                  报名 IP
+                </th>
+                <th class="py-2.5 px-3.5">
                   参与时间 (UTC+8)
                 </th>
                 <th class="py-2.5 px-3.5">
@@ -1112,11 +1111,23 @@ async function handleDeletePool(pool: LotteryPool) {
               >
                 <td class="py-2.5 px-3.5">
                   <div class="font-semibold text-gray-900">
-                    {{ entry.display_name || entry.username }}
+                    {{ privacyStore.maskPlayerName(entry.display_name || entry.username, entry.discord_id) }}
                   </div>
                   <div class="text-[11px] text-gray-400 font-mono">
-                    @{{ entry.username }} · {{ entry.discord_id }}
+                    {{ privacyStore.maskDiscordUsername(entry.username) }} · {{ privacyStore.maskDiscordId(entry.discord_id) }}
                   </div>
+                </td>
+                <td class="py-2.5 px-3.5">
+                  <div class="font-mono text-gray-700 break-all">
+                    {{ privacyStore.maskIp(entry.join_ip) }}
+                  </div>
+                  <Badge
+                    v-if="entry.same_ip_in_pool > 0"
+                    size="sm"
+                    variant="amber"
+                  >
+                    同池同 IP 另有 {{ entry.same_ip_in_pool }} 人
+                  </Badge>
                 </td>
                 <td class="py-2.5 px-3.5 font-mono text-gray-500">
                   {{ formatBeijingTime(entry.joined_at, { withSeconds: true }) }}
@@ -1147,9 +1158,10 @@ async function handleDeletePool(pool: LotteryPool) {
                     class="inline-flex items-center gap-1.5"
                   >
                     <span class="px-2 py-0.5 bg-gray-50 border border-gray-200 rounded text-gray-700">
-                      {{ maskKey(entry.issued_key) }}
+                      {{ privacyStore.maskKey(entry.issued_key) }}
                     </span>
                     <button
+                      v-if="!privacyStore.screenshotMode"
                       type="button"
                       class="p-1 text-gray-400 hover:text-brand-600 rounded hover:bg-brand-50 cursor-pointer"
                       title="复制完整签发密钥"

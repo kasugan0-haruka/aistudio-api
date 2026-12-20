@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import os
 import secrets
@@ -13,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 from aistudio_api.config import get_effective_data_dir
 from aistudio_api.infrastructure.config import (
@@ -119,7 +120,8 @@ CREATE TABLE IF NOT EXISTS redeem_codes (
  enabled INTEGER NOT NULL DEFAULT 1, expires_at REAL, created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS redeem_claims (
- campaign_id TEXT, discord_id TEXT, PRIMARY KEY(campaign_id,discord_id)
+ campaign_id TEXT, discord_id TEXT, claim_ip TEXT, claimed_at REAL,
+ PRIMARY KEY(campaign_id,discord_id)
 );
 
 CREATE TABLE IF NOT EXISTS yaml_token_usage (
@@ -142,8 +144,21 @@ CREATE TABLE IF NOT EXISTS verified_users (
     display_name TEXT,
     roles_json TEXT NOT NULL DEFAULT '[]',
     verified_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    last_ip TEXT,
+    last_ip_at REAL
 );
+
+CREATE TABLE IF NOT EXISTS user_ip_records (
+    discord_id TEXT NOT NULL,
+    ip TEXT NOT NULL,
+    first_seen_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    last_source TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (discord_id, ip)
+);
+CREATE INDEX IF NOT EXISTS idx_user_ip_records_ip ON user_ip_records(ip);
 
 CREATE TABLE IF NOT EXISTS lottery_pools (
     id TEXT PRIMARY KEY,
@@ -175,12 +190,66 @@ CREATE TABLE IF NOT EXISTS lottery_entries (
     joined_at REAL NOT NULL,
     status TEXT NOT NULL,
     issued_key TEXT,
+    join_ip TEXT,
     PRIMARY KEY(pool_id, discord_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_lottery_entries_discord
     ON lottery_entries(discord_id);
 """
+
+
+def normalize_client_ip(value: str | None) -> str:
+    raw = (value or "").strip()
+    if not raw or len(raw) > 64 or "%" in raw:
+        return "unknown"
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        return "unknown"
+
+
+def is_player_ip(value: str | None) -> bool:
+    """内网地址可关联，回环、未指定及其他占位地址不可关联。"""
+    try:
+        addr = ipaddress.ip_address(value or "")
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return not (addr.is_loopback or addr.is_unspecified or addr.is_multicast)
+
+
+def record_user_ip_in_tx(
+    conn: sqlite3.Connection, uid: str, client_ip: str | None, source: str, now: float
+) -> str | None:
+    if client_ip is None:
+        return None
+    ip = normalize_client_ip(client_ip)
+    if source == "claim_status":
+        if not is_player_ip(ip):
+            return None
+        recent = conn.execute(
+            """SELECT 1 FROM verified_users u JOIN user_ip_records r
+               ON r.discord_id=u.discord_id AND r.ip=u.last_ip
+               WHERE u.discord_id=? AND r.ip=? AND r.last_seen_at>?""",
+            (uid, ip, now - 3600),
+        ).fetchone()
+        if recent:
+            return ip
+    conn.execute(
+        "UPDATE verified_users SET last_ip=?, last_ip_at=? WHERE discord_id=?",
+        (ip, now, uid),
+    )
+    conn.execute(
+        """INSERT INTO user_ip_records (discord_id, ip, first_seen_at, last_seen_at, last_source)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(discord_id, ip) DO UPDATE SET
+               last_seen_at=excluded.last_seen_at, hit_count=hit_count+1,
+               last_source=excluded.last_source""",
+        (uid, ip, now, now, source),
+    )
+    return ip
 
 
 def generate_kasu_token(prefix: str = "sk-kasu-", length: int = 24) -> str:
@@ -444,6 +513,16 @@ class DistributionStore:
         path = self.db_path()
         return path.is_file() or self.legacy_db_path().is_file()
 
+    @overload
+    @contextmanager
+    def connect(
+        self, *, create: Literal[True] = True
+    ) -> Iterator[sqlite3.Connection]: ...
+
+    @overload
+    @contextmanager
+    def connect(self, *, create: bool) -> Iterator[sqlite3.Connection | None]: ...
+
     @contextmanager
     def connect(self, *, create: bool = True) -> Iterator[sqlite3.Connection | None]:
         path = self.db_path()
@@ -469,6 +548,20 @@ class DistributionStore:
     def _initialize_db(self, conn: sqlite3.Connection) -> None:
         with conn:
             conn.executescript(_SCHEMA_SQL)
+            for table, columns in {
+                "verified_users": {"last_ip": "TEXT", "last_ip_at": "REAL"},
+                "lottery_entries": {"join_ip": "TEXT"},
+                "redeem_claims": {"claim_ip": "TEXT", "claimed_at": "REAL"},
+            }.items():
+                existing = {
+                    r["name"] for r in conn.execute(f"PRAGMA table_info({table})")
+                }
+                for name, sql in columns.items():
+                    if name not in existing:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lottery_entries_ip ON lottery_entries(join_ip)"
+            )
             grant_cols = {
                 r["name"] for r in conn.execute("PRAGMA table_info(token_grants)")
             }
@@ -978,6 +1071,7 @@ class DistributionStore:
         display_name: str = "",
         roles: list[str] | None = None,
         now_ts: float | None = None,
+        status_ip: str | None = None,
     ) -> dict[str, Any]:
         now = time.time() if now_ts is None else now_ts
         with self.connect(create=True) as conn:
@@ -991,6 +1085,10 @@ class DistributionStore:
                     roles=roles,
                     now=now,
                 )
+                if status_ip is not None:
+                    record_user_ip_in_tx(
+                        conn, discord_id, status_ip, "claim_status", now
+                    )
             return self._hydrate_managed_row_in_conn(conn, row, now=now)
 
     def _provision_personal_tokens_in_conn(
@@ -1684,6 +1782,7 @@ class DistributionStore:
         display_name: str,
         roles: list[str] | None = None,
         now_ts: float | None = None,
+        client_ip: str | None = None,
     ) -> dict[str, Any]:
         uid = (discord_id or "").strip()
         if not uid:
@@ -1714,6 +1813,7 @@ class DistributionStore:
                         now,
                     ),
                 )
+                record_user_ip_in_tx(conn, uid, client_ip, "oauth_callback", now)
         return {
             "discord_id": uid,
             "username": (username or "").strip(),

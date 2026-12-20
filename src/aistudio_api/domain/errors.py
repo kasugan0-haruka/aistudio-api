@@ -64,6 +64,10 @@ class TransportError(RuntimeError):
     """Upstream HTTP or WAA proof transport failure before completion."""
 
 
+class LocalWaaError(TransportError):
+    """Local signer IPC or preparation failure unrelated to account connectivity."""
+
+
 class InterruptedStreamError(TransportError):
     """响应已开始传输，中断后不得重新派发。"""
 
@@ -316,6 +320,7 @@ __all__ = [
     "AistudioError",
     "AuthError",
     "InterruptedStreamError",
+    "LocalWaaError",
     "QuotaErrorInfo",
     "RegionNotSupportedError",
     "RequestError",

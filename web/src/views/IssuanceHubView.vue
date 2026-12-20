@@ -2659,6 +2659,9 @@ function verdictPill(verdict: string) {
             <thead>
               <tr class="bg-gray-50 text-gray-500 font-semibold border-b border-gray-100">
                 <th class="py-2.5 px-3.5">Discord 玩家</th>
+                <th class="py-2.5 px-3.5">
+                  报名 IP
+                </th>
                 <th class="py-2.5 px-3.5">参与时间 (UTC+8)</th>
                 <th class="py-2.5 px-3.5">状态</th>
                 <th class="py-2.5 px-3.5">绑定专属密钥</th>
@@ -2677,6 +2680,18 @@ function verdictPill(verdict: string) {
                   <div class="text-[11px] text-gray-400 font-mono">
                     {{ privacyStore.maskDiscordUsername(entry.username) }} · {{ privacyStore.maskDiscordId(entry.discord_id) }}
                   </div>
+                </td>
+                <td class="py-2.5 px-3.5">
+                  <div class="font-mono text-gray-700 break-all">
+                    {{ privacyStore.maskIp(entry.join_ip) }}
+                  </div>
+                  <Badge
+                    v-if="entry.same_ip_in_pool > 0"
+                    size="sm"
+                    variant="amber"
+                  >
+                    同池同 IP 另有 {{ entry.same_ip_in_pool }} 人
+                  </Badge>
                 </td>
                 <td class="py-2.5 px-3.5 font-mono text-gray-500">
                   {{ formatBeijingTime(entry.joined_at, { withSeconds: true }) }}

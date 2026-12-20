@@ -80,6 +80,7 @@ const filterOptions: Array<{ key: PlayerListFilter; label: string }> = [
   { key: 'has_quota', label: '有可用额度' },
   { key: 'exhausted', label: '额度已耗尽' },
   { key: 'recent_error', label: '近期报错' },
+  { key: 'shared_ip', label: '同 IP 关联' },
   { key: 'disabled', label: '已封禁' },
 ]
 
@@ -666,11 +667,12 @@ function toggleKeyReveal(key: string) {
             <Search class="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               v-model="playerQuery"
-              type="search"
+              :type="privacyStore.screenshotMode ? 'password' : 'search'"
+              autocomplete="off"
               autocorrect="off"
               autocapitalize="none"
               spellcheck="false"
-              placeholder="搜 Discord 昵称、Discord ID、Key 尾号 4 位或分组…"
+              placeholder="搜昵称、Discord ID、历史 IP、Key 尾号或分组…"
               class="w-full pl-9 pr-3 py-1.5 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500"
             >
           </div>
@@ -766,6 +768,18 @@ function toggleKeyReveal(key: string) {
                     >
                       ••••{{ p.key_suffix }}
                     </span>
+                  </div>
+                  <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500">
+                    <span :title="formatBeijingTime(p.last_ip_at, { withYear: true })">
+                      最近 IP <span class="font-mono break-all text-gray-700">{{ privacyStore.maskIp(p.last_ip) }}</span>
+                    </span>
+                    <Badge
+                      v-if="p.shared_ip_user_count > 0"
+                      size="sm"
+                      variant="amber"
+                    >
+                      同 IP 关联 {{ p.shared_ip_user_count }} 人
+                    </Badge>
                   </div>
                 </td>
 

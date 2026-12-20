@@ -97,6 +97,11 @@ export const usePrivacyStore = defineStore('privacy', () => {
     return 'UID·已隐藏'
   }
 
+  function maskIp(ip?: string | null): string {
+    if (!ip || ip === 'unknown') return '—'
+    return screenshotMode.value ? `IP·${stableHexHash4(ip)}` : ip
+  }
+
   /**
    * API Key / 掩码 Key 脱敏：截图模式下隐藏尾号与前缀。
    */
@@ -208,6 +213,7 @@ export const usePrivacyStore = defineStore('privacy', () => {
     maskPlayerName,
     maskDiscordUsername,
     maskDiscordId,
+    maskIp,
     maskKey,
     maskAccountName,
     resolveSafeAccountAlias,

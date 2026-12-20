@@ -22,8 +22,10 @@ from .store import (
     _json_int_dict,
     _json_list,
     distribution_store,
+    is_player_ip,
     normalize_quota_map,
     normalize_str_list,
+    record_user_ip_in_tx,
 )
 
 logger = get_logger("distribution.lottery")
@@ -517,6 +519,28 @@ def delete_pool(pool_id: str) -> bool:
             return cur.rowcount > 0
 
 
+def _admin_entries(
+    conn: sqlite3.Connection, pool_ids: list[str], *, winners_only: bool = False
+) -> list[dict[str, Any]]:
+    # 先按全池报名人数计数，最后再筛选中奖名单。公网响应只使用 _row_to_entry。
+    placeholders = ",".join("?" for _ in pool_ids)
+    rows = conn.execute(
+        f"""SELECT * FROM (
+                SELECT *, COUNT(*) OVER (PARTITION BY pool_id, join_ip) - 1 AS peers
+                FROM lottery_entries WHERE pool_id IN ({placeholders})
+            ) WHERE ? = 0 OR status='won' ORDER BY joined_at ASC""",
+        (*pool_ids, winners_only),
+    )
+    return [
+        {
+            **_row_to_entry(row),
+            "join_ip": row["join_ip"],
+            "same_ip_in_pool": row["peers"] if is_player_ip(row["join_ip"]) else 0,
+        }
+        for row in rows
+    ]
+
+
 def list_pools(
     *, include_entries_summary: bool = True, tick: bool = True
 ) -> list[dict[str, Any]]:
@@ -535,19 +559,8 @@ def list_pools(
         counts_map = _pool_entry_counts(conn, pids)
         winners_by_pool: dict[str, list[dict[str, Any]]] = {}
         if include_entries_summary:
-            placeholders = ",".join("?" for _ in pids)
-            w_rows = conn.execute(
-                f"""
-                SELECT * FROM lottery_entries
-                WHERE pool_id IN ({placeholders}) AND status='won'
-                ORDER BY joined_at ASC
-                """,
-                pids,
-            ).fetchall()
-            for wr in w_rows:
-                winners_by_pool.setdefault(str(wr["pool_id"]), []).append(
-                    _row_to_entry(wr)
-                )
+            for winner in _admin_entries(conn, pids, winners_only=True):
+                winners_by_pool.setdefault(winner["pool_id"], []).append(winner)
 
         result: list[dict[str, Any]] = []
         for r in rows:
@@ -571,11 +584,7 @@ def get_pool_detail(pool_id: str) -> dict[str, Any] | None:
         row = conn.execute("SELECT * FROM lottery_pools WHERE id=?", (pid,)).fetchone()
         if row is None:
             return None
-        e_rows = conn.execute(
-            "SELECT * FROM lottery_entries WHERE pool_id=? ORDER BY joined_at ASC",
-            (pid,),
-        ).fetchall()
-        entries = [_row_to_entry(er) for er in e_rows]
+        entries = _admin_entries(conn, [pid])
         winners = [e for e in entries if e["status"] == "won"]
         pool_dict = _row_to_pool(row, signup_count=len(entries), won_count=len(winners))
         pool_dict["entries"] = entries
@@ -794,6 +803,7 @@ def join_pool(
     *,
     verify_ttl_days: int = DEFAULT_VERIFY_TTL_DAYS,
     now_ts: float | None = None,
+    client_ip: str | None = None,
 ) -> dict[str, Any]:
     """Player signup for a `scheduled` pool or single-shot draw for an `instant` pool."""
     now = time.time() if now_ts is None else now_ts
@@ -858,13 +868,14 @@ def join_pool(
                 if existing is not None:
                     conn.commit()
                     return _row_to_entry(existing)
+                ip = record_user_ip_in_tx(conn, uid, client_ip, "lottery_join", now)
                 conn.execute(
                     """
                     INSERT INTO lottery_entries (
-                        pool_id, discord_id, username, display_name, joined_at, status, issued_key
-                    ) VALUES (?, ?, ?, ?, ?, 'registered', NULL)
+                        pool_id, discord_id, username, display_name, joined_at, status, issued_key, join_ip
+                    ) VALUES (?, ?, ?, ?, ?, 'registered', NULL, ?)
                     """,
-                    (pid, uid, user["username"], user["display_name"], now),
+                    (pid, uid, user["username"], user["display_name"], now, ip),
                 )
                 created_row = conn.execute(
                     "SELECT * FROM lottery_entries WHERE pool_id=? AND discord_id=?",
@@ -918,11 +929,12 @@ def join_pool(
                     )
                 need_ge_sync = allows_any_ge_model(pool["allowed_models"])
 
+            ip = record_user_ip_in_tx(conn, uid, client_ip, "lottery_join", now)
             conn.execute(
                 """
                 INSERT INTO lottery_entries (
-                    pool_id, discord_id, username, display_name, joined_at, status, issued_key
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    pool_id, discord_id, username, display_name, joined_at, status, issued_key, join_ip
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pid,
@@ -932,6 +944,7 @@ def join_pool(
                     now,
                     "won" if won else "lost",
                     issued_key,
+                    ip,
                 ),
             )
             created_row = conn.execute(

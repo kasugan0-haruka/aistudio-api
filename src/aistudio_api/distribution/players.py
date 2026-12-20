@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections import defaultdict
 from datetime import datetime
@@ -9,7 +10,7 @@ from datetime import datetime
 from fastapi import HTTPException, Request
 
 from . import call_journal as journal, enforcer, issuance
-from .store import distribution_store as db
+from .store import distribution_store as db, is_player_ip, normalize_client_ip
 
 
 def token_for(identifier):
@@ -61,6 +62,10 @@ def _player(token, group, stats):
         "discord_id": uid,
         "display_name": token["discord_display_name"] or token["name"],
         "discord_username": token["discord_username"],
+        "last_ip": stats.get("last_ip"),
+        "last_ip_at": stats.get("last_ip_at"),
+        "distinct_ip_count": stats.get("distinct_ip_count", 0),
+        "shared_ip_user_count": stats.get("shared_ip_user_count", 0),
         "group_id": group["id"],
         "group_name": group["name"],
         "token_key": key,
@@ -85,7 +90,7 @@ def _player(token, group, stats):
     }
 
 
-def _stats(uid=None):
+def _stats(uid=None, query=""):
     now = time.time()
     start = journal.window_start("quota_day", now)
     values = defaultdict(dict)
@@ -105,13 +110,36 @@ def _stats(uid=None):
             params,
         ):
             values[r[0]]["grants"] = r[1]
+        for r in conn.execute(
+            f"SELECT discord_id,last_ip,last_ip_at FROM verified_users {clause}", params
+        ):
+            values[r[0]].update(last_ip=r[1], last_ip_at=r[2])
+        conn.create_function("is_player_ip", 1, is_player_ip, deterministic=True)
+        for r in conn.execute(
+            f"""SELECT mine.discord_id, COUNT(DISTINCT mine.ip), COUNT(DISTINCT peer.discord_id)
+                FROM user_ip_records mine LEFT JOIN user_ip_records peer
+                    ON peer.ip=mine.ip AND peer.discord_id<>mine.discord_id
+                WHERE is_player_ip(mine.ip) {"AND mine.discord_id=?" if uid else ""}
+                GROUP BY mine.discord_id""",
+            params,
+        ):
+            values[r[0]].update(distinct_ip_count=r[1], shared_ip_user_count=r[2])
+        if query:
+            exact = normalize_client_ip(query) != "unknown"
+            predicate = "ip=?" if exact else "instr(ip, ?)>0"
+            for r in conn.execute(
+                f"SELECT discord_id FROM user_ip_records WHERE {predicate}", (query,)
+            ):
+                values[r[0]]["ip_match"] = True
     return values
 
 
 def players(q, filter_by, limit, offset):
     db.provision_personal_tokens_for_verified_users()
     groups = {g["id"]: g for g in db.list_groups()}
-    stats = _stats()
+    q = q.strip().casefold()
+    ip = normalize_client_ip(q)
+    stats = _stats(query=ip if ip != "unknown" else q)
     rows = []
     for t in db.list_unified_tokens():
         if t["source"] != "user":
@@ -119,15 +147,23 @@ def players(q, filter_by, limit, offset):
         row = _player(
             t, groups.get(t["group_id"], groups["default"]), stats[t["discord_id"]]
         )
-        if q and not any(
-            q.casefold() in str(row[k] or "").casefold()
-            for k in (
-                "display_name",
-                "discord_username",
-                "discord_id",
-                "group_id",
-                "group_name",
-                "key_suffix",
+        last_ip = row["last_ip"] or ""
+        ip_match = stats[t["discord_id"]].get("ip_match") or (
+            ip == last_ip if ip != "unknown" else q in last_ip
+        )
+        if (
+            q
+            and not ip_match
+            and not any(
+                q in str(row[k] or "").casefold()
+                for k in (
+                    "display_name",
+                    "discord_username",
+                    "discord_id",
+                    "group_id",
+                    "group_name",
+                    "key_suffix",
+                )
             )
         ):
             continue
@@ -137,6 +173,7 @@ def players(q, filter_by, limit, offset):
             "has_quota": bool(row["available_summary"]),
             "exhausted": not row["available_summary"],
             "recent_error": row["errors_24h"] > 0,
+            "shared_ip": row["shared_ip_user_count"] > 0,
         }[filter_by]:
             rows.append(row)
     return {"total": len(rows), "items": rows[offset : offset + limit]}
@@ -212,6 +249,27 @@ def detail(token, visible):
     uid = token["discord_id"]
     player = _player(token, db.get_group(token["group_id"]), _stats(uid)[uid])
     with db.connect() as conn:
+        ip_records = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT * FROM user_ip_records WHERE discord_id=? ORDER BY last_seen_at DESC, ip",
+                (uid,),
+            )
+        ]
+        conn.create_function("is_player_ip", 1, is_player_ip, deterministic=True)
+        shared_ip_accounts = [
+            {**dict(row), "shared_ips": json.loads(row["shared_ips"])}
+            for row in conn.execute(
+                """SELECT peer.discord_id, u.display_name, u.username AS discord_username,
+                          json_group_array(peer.ip) AS shared_ips, MAX(peer.last_seen_at) AS last_seen_at
+                   FROM user_ip_records mine JOIN user_ip_records peer
+                      ON peer.ip=mine.ip AND peer.discord_id<>mine.discord_id
+                   LEFT JOIN verified_users u ON u.discord_id=peer.discord_id
+                   WHERE mine.discord_id=? AND is_player_ip(mine.ip)
+                   GROUP BY peer.discord_id ORDER BY last_seen_at DESC, peer.discord_id""",
+                (uid,),
+            )
+        ]
         grants = [
             db._row_to_grant(r)
             for r in conn.execute(
@@ -245,6 +303,8 @@ def detail(token, visible):
     ][:5]
     return {
         "player": player,
+        "ip_records": ip_records,
+        "shared_ip_accounts": shared_ip_accounts,
         "visible_models": visible,
         "grants": grants,
         "recent_calls": calls[:20],

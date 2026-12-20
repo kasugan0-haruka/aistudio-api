@@ -24,6 +24,7 @@ from aistudio_api.application.retry_context import (
 )
 from aistudio_api.domain.errors import (
     AccountVerificationRequiredError,
+    LocalWaaError,
     RequestError,
     SessionExpiredError,
     TransportError,
@@ -171,7 +172,7 @@ def _media_attempt(ctx: SessionContext, model: str) -> Iterator[None]:
         raise RequestError(403, str(exc)) from exc
     except (TransportError, OSError, RequestError) as exc:
         status = exc.status if isinstance(exc, RequestError) else 502
-        if status in (500, 502, 503, 504):
+        if status in (500, 502, 503, 504) and not isinstance(exc, LocalWaaError):
             record_request_rotator_event("network_fault", model=model, request_ctx=ctx)
         if isinstance(exc, RequestError):
             raise

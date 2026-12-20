@@ -190,10 +190,17 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 		headers = headers.Clone()
 		headers.Set("Priority", "u=0")
 	}
+	// 发包后租约可能已移交，旧请求的传输错误不能覆盖新任务或已关闭的状态。
+	var handoff sync.Once
+	if release := camoufoxnative.ProtectedSent(ctx); release != nil {
+		ctx = camoufoxnative.WithProtectedSent(ctx, func() {
+			handoff.Do(release)
+		})
+	}
 	response, err := worker.runtime.SendProtected(ctx, request.URL, headers, request.Body)
 	if err != nil {
 		if ctx.Err() == nil {
-			worker.setPhase(WorkerFailed)
+			handoff.Do(func() { worker.setPhase(WorkerFailed) })
 		}
 		return nil, err
 	}

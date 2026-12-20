@@ -34,6 +34,7 @@ from aistudio_api.domain.errors import (
     AuthError,
     EmptyOutputError,
     InterruptedStreamError,
+    LocalWaaError,
     RegionNotSupportedError,
     RequestError,
     SessionExpiredError,
@@ -754,6 +755,18 @@ async def handle_attempt_exception(
             clean_upstream_error_message(str(exc)),
         )
         return True
+
+    if isinstance(exc, LocalWaaError):
+        _record_and_raise(
+            exc,
+            model=target_model,
+            http_status=502,
+            error_type="local_waa_error",
+            request_ctx=request_ctx,
+            endpoint=endpoint,
+            stream=stream,
+            duration_ms=duration_ms,
+        )
 
     if is_transport_error(exc) or isinstance(exc, OSError):
         return await _handle_transport_error(
