@@ -36,6 +36,7 @@ class TokenCreateRequest(BaseModel):
     key: str | None = None
     group_id: str = "default"
     allowed_models: list[str] | None = None
+    unlimited_quota: bool | None = None
     quota_requests: int = 0
     model_quotas: dict[str, int] | None = None
     rpm_limit: int = 0
@@ -140,6 +141,7 @@ async def create_distribution_token(req: TokenCreateRequest) -> dict[str, Any]:
             source="admin",
             group_id=req.group_id,
             allowed_models=req.allowed_models,
+            unlimited_quota=req.unlimited_quota,
             quota_requests=req.quota_requests,
             model_quotas=req.model_quotas,
             rpm_limit=req.rpm_limit,
@@ -152,6 +154,18 @@ async def create_distribution_token(req: TokenCreateRequest) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     ge_channel.sync_keys_to_ge()
     return created
+
+
+@router.post("/tokens/{token_key:path}/rotate")
+async def rotate_distribution_token(token_key: str) -> dict[str, Any]:
+    try:
+        rotated = distribution_store.rotate_managed_token_key(token_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if rotated is None:
+        raise HTTPException(status_code=404, detail="未找到该 API Key")
+    ge_channel.sync_keys_to_ge()
+    return rotated
 
 
 @router.put("/tokens/{token_key:path}")
@@ -181,6 +195,14 @@ async def update_distribution_token(
 async def delete_distribution_token(token_key: str) -> dict[str, bool]:
     if not distribution_store.delete_unified_token(token_key):
         raise HTTPException(status_code=404, detail="未找到该 API Key")
+    ge_channel.sync_keys_to_ge()
+    return {"ok": True}
+
+
+@router.delete("/grants/{grant_id}")
+async def delete_distribution_grant(grant_id: str) -> dict[str, bool]:
+    if not distribution_store.delete_grant(grant_id):
+        raise HTTPException(status_code=404, detail="未找到该活动奖励记录")
     ge_channel.sync_keys_to_ge()
     return {"ok": True}
 

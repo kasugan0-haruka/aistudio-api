@@ -1,6 +1,6 @@
 <script setup lang="ts">
 interface Props {
-  variant?: 'green' | 'red' | 'amber' | 'blue' | 'gray'
+  variant?: 'green' | 'red' | 'amber' | 'blue' | 'purple' | 'gray'
   size?: 'sm' | 'md'
 }
 
@@ -20,6 +20,7 @@ withDefaults(defineProps<Props>(), {
         'bg-rose-50 text-rose-700 border border-rose-200/60': variant === 'red',
         'bg-amber-50 text-amber-700 border border-amber-200/60': variant === 'amber',
         'bg-blue-50 text-blue-700 border border-blue-200/60': variant === 'blue',
+        'bg-purple-50 text-purple-700 border border-purple-200/60': variant === 'purple',
         'bg-gray-100 text-gray-700 border border-gray-200/60': variant === 'gray',
       },
     ]"

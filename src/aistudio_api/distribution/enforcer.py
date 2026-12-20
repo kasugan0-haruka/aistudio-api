@@ -180,22 +180,52 @@ def select_model_quota_bucket(
 class ResolvedTokenPolicy:
     key: str
     caller: str
+    source: str = "config"
+    discord_id: str | None = None
     group_id: str = "default"
+    base_allowed_models: list[str] = field(default_factory=lambda: ["*"])
     allowed_models: list[str] = field(default_factory=lambda: ["*"])
+    unlimited_quota: bool = True
     quota_requests: int = 0
     model_quotas: dict[str, int] = field(default_factory=dict)
+    token_rpm_limit: int = 0
+    group_rpm_limit: int = 0
     rpm_limit: int = 0
+    token_max_concurrency: int = 0
+    group_max_concurrency: int = 0
     max_concurrency: int = 0
     daily_request_limit: int = 0
+    active_grants: list[dict[str, Any]] = field(default_factory=list)
     is_managed: bool = False
     is_admin: bool = False
     is_anonymous: bool = False
     track_usage: bool = False
 
 
-def _combine_positive_limit(token_val: int, group_val: int) -> int:
-    positives = [v for v in (token_val, group_val) if v > 0]
+def _combine_positive_limit(*vals: int) -> int:
+    positives = [v for v in vals if v > 0]
     return min(positives) if positives else 0
+
+
+def _union_model_patterns(
+    base_patterns: list[str], active_grants: list[dict[str, Any]]
+) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for pat in base_patterns or ["*"]:
+        clean = pat.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            merged.append(clean)
+    for g in active_grants:
+        if g.get("is_exhausted"):
+            continue
+        for pat in g.get("allowed_models") or ["*"]:
+            clean = str(pat).strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                merged.append(clean)
+    return merged or ["*"]
 
 
 def authenticate_connection(
@@ -215,6 +245,7 @@ def authenticate_connection(
         return ResolvedTokenPolicy(
             key=token,
             caller="admin",
+            source="admin_password",
             is_admin=True,
         )
 
@@ -236,6 +267,7 @@ def authenticate_connection(
         return ResolvedTokenPolicy(
             key=token or "",
             caller="anonymous",
+            source="anonymous",
             is_anonymous=True,
         )
 
@@ -251,7 +283,7 @@ def authenticate_connection(
         )
 
     # 4. Managed token in distribution.db
-    managed = distribution_store.get_managed_token(token)
+    managed = distribution_store.get_managed_token(token, now_ts=now)
     if managed is not None and secrets.compare_digest(token, str(managed["key"])):
         if not managed["enabled"] or (
             managed["expires_at"] is not None and float(managed["expires_at"]) <= now
@@ -274,26 +306,44 @@ def authenticate_connection(
                 },
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        source = str(managed.get("source") or "admin")
         explicit_am = managed["allowed_models"]
-        effective_am = (
+        base_am = (
             list(explicit_am)
             if isinstance(explicit_am, list) and explicit_am
             else list(grp["allowed_models"])
         )
+        active_grants = list(managed.get("active_grants") or [])
+        effective_am = (
+            _union_model_patterns(base_am, active_grants)
+            if source == "user"
+            else list(base_am)
+        )
+        tok_rpm = int(managed["rpm_limit"] or 0)
+        grp_rpm = int(grp["rpm_limit"] or 0)
+        tok_conc = int(managed["max_concurrency"] or 0)
+        grp_conc = int(grp["max_concurrency"] or 0)
         return ResolvedTokenPolicy(
             key=token,
             caller=str(managed["name"] or "managed-key"),
+            source=source,
+            discord_id=str(managed["discord_id"])
+            if managed.get("discord_id")
+            else None,
             group_id=str(grp["id"]),
+            base_allowed_models=base_am,
             allowed_models=effective_am,
+            unlimited_quota=bool(managed.get("unlimited_quota")),
             quota_requests=int(managed["quota_requests"] or 0),
             model_quotas=dict(managed["model_quotas"] or {}),
-            rpm_limit=_combine_positive_limit(
-                int(managed["rpm_limit"] or 0), int(grp["rpm_limit"] or 0)
-            ),
-            max_concurrency=_combine_positive_limit(
-                int(managed["max_concurrency"] or 0), int(grp["max_concurrency"] or 0)
-            ),
+            token_rpm_limit=tok_rpm,
+            group_rpm_limit=grp_rpm,
+            rpm_limit=_combine_positive_limit(tok_rpm, grp_rpm),
+            token_max_concurrency=tok_conc,
+            group_max_concurrency=grp_conc,
+            max_concurrency=_combine_positive_limit(tok_conc, grp_conc),
             daily_request_limit=int(grp["daily_request_limit"] or 0),
+            active_grants=active_grants,
             is_managed=True,
             track_usage=True,
         )
@@ -334,21 +384,28 @@ def authenticate_connection(
                 if isinstance(item.get("model_quotas"), dict)
                 else {}
             )
+            unlimited = bool(item.get("unlimited_quota")) or (q_req == 0 and not mq)
+            tok_rpm = int(item.get("rpm_limit") or 0)
+            grp_rpm = int(grp["rpm_limit"] or 0)
+            tok_conc = int(item.get("max_concurrency") or 0)
+            grp_conc = int(grp["max_concurrency"] or 0)
             daily_lim = int(grp["daily_request_limit"] or 0)
             return ResolvedTokenPolicy(
                 key=token,
                 caller=str(item.get("name") or "API Key"),
+                source="config",
                 group_id=str(grp["id"]),
+                base_allowed_models=list(effective_am),
                 allowed_models=effective_am,
+                unlimited_quota=unlimited,
                 quota_requests=q_req,
                 model_quotas=mq,
-                rpm_limit=_combine_positive_limit(
-                    int(item.get("rpm_limit") or 0), int(grp["rpm_limit"] or 0)
-                ),
-                max_concurrency=_combine_positive_limit(
-                    int(item.get("max_concurrency") or 0),
-                    int(grp["max_concurrency"] or 0),
-                ),
+                token_rpm_limit=tok_rpm,
+                group_rpm_limit=grp_rpm,
+                rpm_limit=_combine_positive_limit(tok_rpm, grp_rpm),
+                token_max_concurrency=tok_conc,
+                group_max_concurrency=grp_conc,
+                max_concurrency=_combine_positive_limit(tok_conc, grp_conc),
                 daily_request_limit=daily_lim,
                 is_managed=False,
                 track_usage=bool(
@@ -364,6 +421,7 @@ def authenticate_connection(
         return ResolvedTokenPolicy(
             key=token,
             caller="env-key",
+            source="env",
         )
 
     if token.startswith(("sk-kasu-", "sk-daily-")):
@@ -404,6 +462,23 @@ def check_model_allowed(request: Request, requested_model: str) -> ResolvedToken
     if policy.is_admin or policy.is_anonymous:
         return policy
     if not matches_model_patterns(policy.allowed_models, requested_model):
+        if (
+            policy.source == "user"
+            and request.method != "GET"
+            and any(
+                g.get("is_exhausted")
+                and matches_model_patterns(g.get("allowed_models"), requested_model)
+                for g in policy.active_grants
+            )
+        ):
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "message": "当前密钥在该模型的活动奖励额度已用尽",
+                    "type": "rate_limit_error",
+                    "code": "token_quota_exhausted",
+                },
+            )
         raise HTTPException(
             status_code=403,
             detail={
@@ -437,7 +512,10 @@ def filter_model_items(
 _ENFORCER_LOCK = threading.RLock()
 _rpm_windows: dict[str, deque[float]] = {}
 _inflight_by_key: dict[str, int] = {}
-_inflight_by_bucket: dict[tuple[str, str], int] = {}
+_inflight_base_by_key: dict[str, int] = {}
+_inflight_base_by_bucket: dict[tuple[str, str], int] = {}
+_inflight_by_grant: dict[str, int] = {}
+_inflight_by_grant_bucket: dict[tuple[str, str], int] = {}
 _inflight_by_group: dict[str, int] = {}
 
 
@@ -445,7 +523,10 @@ def reset_enforcer_state() -> None:
     with _ENFORCER_LOCK:
         _rpm_windows.clear()
         _inflight_by_key.clear()
-        _inflight_by_bucket.clear()
+        _inflight_base_by_key.clear()
+        _inflight_base_by_bucket.clear()
+        _inflight_by_grant.clear()
+        _inflight_by_grant_bucket.clear()
         _inflight_by_group.clear()
     set_current_request_caller(None)
 
@@ -466,6 +547,9 @@ class TokenLease:
     policy: ResolvedTokenPolicy
     requested_model: str
     bucket_pattern: str | None = None
+    grant_id: str | None = None
+    grant_bucket_pattern: str | None = None
+    funded_by_base: bool = False
     date_key: str = ""
     _active: bool = False
     _released: bool = False
@@ -487,13 +571,32 @@ class TokenLease:
             else:
                 _inflight_by_key.pop(key, None)
 
-            if self.bucket_pattern:
-                bkey = (key, self.bucket_pattern)
-                new_b = _inflight_by_bucket.get(bkey, 1) - 1
-                if new_b > 0:
-                    _inflight_by_bucket[bkey] = new_b
+            if self.grant_id:
+                new_gr = _inflight_by_grant.get(self.grant_id, 1) - 1
+                if new_gr > 0:
+                    _inflight_by_grant[self.grant_id] = new_gr
                 else:
-                    _inflight_by_bucket.pop(bkey, None)
+                    _inflight_by_grant.pop(self.grant_id, None)
+                if self.grant_bucket_pattern:
+                    gb_key = (self.grant_id, self.grant_bucket_pattern)
+                    new_gb = _inflight_by_grant_bucket.get(gb_key, 1) - 1
+                    if new_gb > 0:
+                        _inflight_by_grant_bucket[gb_key] = new_gb
+                    else:
+                        _inflight_by_grant_bucket.pop(gb_key, None)
+            elif self.funded_by_base:
+                new_bk = _inflight_base_by_key.get(key, 1) - 1
+                if new_bk > 0:
+                    _inflight_base_by_key[key] = new_bk
+                else:
+                    _inflight_base_by_key.pop(key, None)
+                if self.bucket_pattern:
+                    bkey = (key, self.bucket_pattern)
+                    new_b = _inflight_base_by_bucket.get(bkey, 1) - 1
+                    if new_b > 0:
+                        _inflight_base_by_bucket[bkey] = new_b
+                    else:
+                        _inflight_base_by_bucket.pop(bkey, None)
 
             gid = self.policy.group_id
             if gid:
@@ -523,6 +626,8 @@ class TokenLease:
                     bucket_pattern=self.bucket_pattern,
                     group_id=self.policy.group_id,
                     date_key=self.date_key or _today_bjt_key(time.time()),
+                    grant_id=self.grant_id,
+                    grant_bucket_pattern=self.grant_bucket_pattern,
                 )
 
 
@@ -536,6 +641,120 @@ class LeaseGuard:
 
     def __del__(self) -> None:
         self._lease.release()
+
+
+def _validate_base_quota_locked(
+    *,
+    token_key: str,
+    requested_model: str,
+    unlimited_quota: bool,
+    quota_requests: int,
+    used_requests: int,
+    model_quotas: dict[str, int],
+    used_model_quotas: dict[str, int],
+    is_user_token: bool,
+    saw_matching_exhausted_grant: bool = False,
+) -> str | None:
+    """Validate base token quota under `_ENFORCER_LOCK` and return matched bucket pattern (if any)."""
+    bucket = select_model_quota_bucket(model_quotas, requested_model)
+    b_pat = bucket[0] if bucket is not None else None
+    b_lim = bucket[1] if bucket is not None else None
+    inflight_base = _inflight_base_by_key.get(token_key, 0)
+    inflight_base_b = (
+        _inflight_base_by_bucket.get((token_key, b_pat), 0) if b_pat else 0
+    )
+
+    if unlimited_quota:
+        if (
+            b_pat is not None
+            and b_lim is not None
+            and used_model_quotas.get(b_pat, 0) + inflight_base_b >= b_lim
+        ):
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "message": f"当前密钥在模型分桶 '{b_pat}' 的调用额度 ({b_lim}) 已用尽",
+                    "type": "rate_limit_error",
+                    "code": "token_quota_exhausted",
+                },
+            )
+        return b_pat
+
+    if quota_requests > 0 and not model_quotas:
+        if used_requests + inflight_base >= quota_requests:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "message": f"当前密钥总请求额度 ({quota_requests}) 已用尽",
+                    "type": "rate_limit_error",
+                    "code": "token_quota_exhausted",
+                },
+            )
+        return None
+
+    if quota_requests == 0 and model_quotas:
+        if b_pat is None or b_lim is None:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "message": f"当前密钥在模型 '{requested_model}' 无可用分桶额度",
+                    "type": "rate_limit_error",
+                    "code": "token_quota_exhausted",
+                },
+            )
+        if used_model_quotas.get(b_pat, 0) + inflight_base_b >= b_lim:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "message": f"当前密钥在模型分桶 '{b_pat}' 的调用额度 ({b_lim}) 已用尽",
+                    "type": "rate_limit_error",
+                    "code": "token_quota_exhausted",
+                },
+            )
+        return b_pat
+
+    if quota_requests > 0 and model_quotas:
+        if used_requests + inflight_base >= quota_requests:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "message": f"当前密钥总请求额度 ({quota_requests}) 已用尽",
+                    "type": "rate_limit_error",
+                    "code": "token_quota_exhausted",
+                },
+            )
+        if (
+            b_pat is not None
+            and b_lim is not None
+            and used_model_quotas.get(b_pat, 0) + inflight_base_b >= b_lim
+        ):
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "message": f"当前密钥在模型分桶 '{b_pat}' 的调用额度 ({b_lim}) 已用尽",
+                    "type": "rate_limit_error",
+                    "code": "token_quota_exhausted",
+                },
+            )
+        return b_pat
+
+    # not unlimited_quota and quota_requests == 0 and not model_quotas
+    if is_user_token:
+        msg = (
+            "当前密钥在该模型的活动奖励额度已用尽，且暂无常驻可用额度"
+            if saw_matching_exhausted_grant
+            else "当前专属密钥暂无可用额度，请前往领卡中心参与抽奖活动或联系管理员获取额度"
+        )
+    else:
+        msg = "当前密钥暂无可用调用额度"
+    raise HTTPException(
+        status_code=429,
+        detail={
+            "message": msg,
+            "type": "rate_limit_error",
+            "code": "token_quota_exhausted",
+        },
+    )
 
 
 def acquire_token_lease(
@@ -562,80 +781,201 @@ def acquire_token_lease(
             _settled=True,
         )
 
-    if not matches_model_patterns(policy.allowed_models, requested_model):
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "message": f"当前密钥未授权访问模型 '{requested_model}'",
-                "type": "permission_error",
-                "code": "model_not_allowed",
-            },
-        )
-
-    bucket = select_model_quota_bucket(policy.model_quotas, requested_model)
-    bucket_pattern = bucket[0] if bucket is not None else None
-    bucket_limit = bucket[1] if bucket is not None else None
     date_key = _today_bjt_key(now)
 
     with _ENFORCER_LOCK:
         key = policy.key
         inflight_key = _inflight_by_key.get(key, 0)
-        inflight_bucket = (
-            _inflight_by_bucket.get((key, bucket_pattern), 0) if bucket_pattern else 0
-        )
         inflight_group = _inflight_by_group.get(policy.group_id, 0)
 
-        # Fetch durable usage only when quota checks apply
-        if policy.quota_requests > 0 or bucket is not None:
-            if policy.is_managed:
-                m_row = distribution_store.get_managed_token(key)
-                if (
-                    m_row is None
-                    or not m_row["enabled"]
-                    or (
-                        m_row["expires_at"] is not None
-                        and float(m_row["expires_at"]) <= now
-                    )
+        selected_grant: dict[str, Any] | None = None
+        selected_grant_bucket: str | None = None
+        selected_base_bucket: str | None = None
+        funded_by_base = False
+
+        if policy.is_managed and policy.source == "user":
+            m_row = distribution_store.get_managed_token(key, now_ts=now)
+            if (
+                m_row is None
+                or not m_row["enabled"]
+                or (
+                    m_row["expires_at"] is not None
+                    and float(m_row["expires_at"]) <= now
+                )
+            ):
+                raise HTTPException(
+                    status_code=401,
+                    detail={
+                        "message": "API Key 已过期或已停用",
+                        "type": "authentication_error",
+                    },
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+
+            discord_id = str(m_row.get("discord_id") or "").strip()
+            active_grants = (
+                distribution_store.list_active_grants_for_user(discord_id, now_ts=now)
+                if discord_id
+                else []
+            )
+
+            saw_matching_exhausted_grant = False
+            for g in active_grants:
+                if not matches_model_patterns(g["allowed_models"], requested_model):
+                    continue
+                gid = str(g["id"])
+                g_q = int(g["quota_requests"] or 0)
+                g_used = int(g["used_requests"] or 0)
+                g_mq = dict(g["model_quotas"] or {})
+                g_used_mq = dict(g["used_model_quotas"] or {})
+                inflight_g = _inflight_by_grant.get(gid, 0)
+
+                if g_q == 0 and not g_mq:
+                    # 情形 A: 限时畅玩包
+                    selected_grant = g
+                    selected_grant_bucket = None
+                    break
+                if g_q > 0 and not g_mq:
+                    # 情形 B: 仅总请求数限制
+                    if g_used + inflight_g < g_q:
+                        selected_grant = g
+                        selected_grant_bucket = None
+                        break
+                    saw_matching_exhausted_grant = True
+                elif g_q == 0 and g_mq:
+                    # 情形 C: 仅按模型分桶限制（未命中分桶绝不白送不限额！）
+                    g_bucket = select_model_quota_bucket(g_mq, requested_model)
+                    if g_bucket is not None:
+                        gb_pat, gb_lim = g_bucket
+                        inflight_gb = _inflight_by_grant_bucket.get((gid, gb_pat), 0)
+                        if g_used_mq.get(gb_pat, 0) + inflight_gb < gb_lim:
+                            selected_grant = g
+                            selected_grant_bucket = gb_pat
+                            break
+                        saw_matching_exhausted_grant = True
+                else:
+                    # 情形 D: 总额 + 分桶双重限制
+                    total_ok = g_used + inflight_g < g_q
+                    g_bucket = select_model_quota_bucket(g_mq, requested_model)
+                    if g_bucket is not None:
+                        gb_pat, gb_lim = g_bucket
+                        inflight_gb = _inflight_by_grant_bucket.get((gid, gb_pat), 0)
+                        bucket_ok = g_used_mq.get(gb_pat, 0) + inflight_gb < gb_lim
+                    else:
+                        gb_pat = None
+                        bucket_ok = True
+                    if total_ok and bucket_ok:
+                        selected_grant = g
+                        selected_grant_bucket = gb_pat
+                        break
+                    saw_matching_exhausted_grant = True
+
+            if selected_grant is None:
+                if not matches_model_patterns(
+                    policy.base_allowed_models, requested_model
                 ):
+                    if saw_matching_exhausted_grant:
+                        raise HTTPException(
+                            status_code=429,
+                            detail={
+                                "message": "当前密钥在该模型的活动奖励额度已用尽",
+                                "type": "rate_limit_error",
+                                "code": "token_quota_exhausted",
+                            },
+                        )
                     raise HTTPException(
-                        status_code=401,
+                        status_code=403,
                         detail={
-                            "message": "API Key 已过期或已停用",
-                            "type": "authentication_error",
+                            "message": f"当前密钥未授权访问模型 '{requested_model}'",
+                            "type": "permission_error",
+                            "code": "model_not_allowed",
                         },
-                        headers={"WWW-Authenticate": "Bearer"},
                     )
-                used_total = int(m_row["used_requests"] or 0)
-                used_mq = dict(m_row["used_model_quotas"] or {})
+
+                selected_base_bucket = _validate_base_quota_locked(
+                    token_key=key,
+                    requested_model=requested_model,
+                    unlimited_quota=bool(m_row["unlimited_quota"]),
+                    quota_requests=int(m_row["quota_requests"] or 0),
+                    used_requests=int(m_row["used_requests"] or 0),
+                    model_quotas=dict(m_row["model_quotas"] or {}),
+                    used_model_quotas=dict(m_row["used_model_quotas"] or {}),
+                    is_user_token=True,
+                    saw_matching_exhausted_grant=saw_matching_exhausted_grant,
+                )
+                funded_by_base = True
+                eff_conc = _combine_positive_limit(
+                    policy.token_max_concurrency, policy.group_max_concurrency
+                )
+                eff_rpm = _combine_positive_limit(
+                    policy.token_rpm_limit, policy.group_rpm_limit
+                )
             else:
-                used_total, used_mq = distribution_store.get_yaml_token_usage(key)
-
-            if (
-                policy.quota_requests > 0
-                and used_total + inflight_key >= policy.quota_requests
-            ):
+                eff_conc = _combine_positive_limit(
+                    policy.token_max_concurrency,
+                    policy.group_max_concurrency,
+                    int(selected_grant["max_concurrency"] or 0),
+                )
+                eff_rpm = _combine_positive_limit(
+                    policy.token_rpm_limit,
+                    policy.group_rpm_limit,
+                    int(selected_grant["rpm_limit"] or 0),
+                )
+        else:
+            if not matches_model_patterns(policy.allowed_models, requested_model):
                 raise HTTPException(
-                    status_code=429,
+                    status_code=403,
                     detail={
-                        "message": f"当前密钥总请求额度 ({policy.quota_requests}) 已用尽",
-                        "type": "rate_limit_error",
-                        "code": "token_quota_exhausted",
+                        "message": f"当前密钥未授权访问模型 '{requested_model}'",
+                        "type": "permission_error",
+                        "code": "model_not_allowed",
                     },
                 )
 
-            if (
-                bucket_pattern is not None
-                and bucket_limit is not None
-                and used_mq.get(bucket_pattern, 0) + inflight_bucket >= bucket_limit
-            ):
-                raise HTTPException(
-                    status_code=429,
-                    detail={
-                        "message": f"当前密钥在模型分桶 '{bucket_pattern}' 的调用额度 ({bucket_limit}) 已用尽",
-                        "type": "rate_limit_error",
-                        "code": "token_quota_exhausted",
-                    },
+            if not policy.unlimited_quota or bool(policy.model_quotas):
+                if policy.is_managed:
+                    m_row = distribution_store.get_managed_token(key, now_ts=now)
+                    if (
+                        m_row is None
+                        or not m_row["enabled"]
+                        or (
+                            m_row["expires_at"] is not None
+                            and float(m_row["expires_at"]) <= now
+                        )
+                    ):
+                        raise HTTPException(
+                            status_code=401,
+                            detail={
+                                "message": "API Key 已过期或已停用",
+                                "type": "authentication_error",
+                            },
+                            headers={"WWW-Authenticate": "Bearer"},
+                        )
+                    base_unlimited = bool(m_row["unlimited_quota"])
+                    base_q = int(m_row["quota_requests"] or 0)
+                    used_total = int(m_row["used_requests"] or 0)
+                    base_mq = dict(m_row["model_quotas"] or {})
+                    used_mq = dict(m_row["used_model_quotas"] or {})
+                else:
+                    used_total, used_mq = distribution_store.get_yaml_token_usage(key)
+                    base_unlimited = policy.unlimited_quota
+                    base_q = policy.quota_requests
+                    base_mq = policy.model_quotas
+
+                selected_base_bucket = _validate_base_quota_locked(
+                    token_key=key,
+                    requested_model=requested_model,
+                    unlimited_quota=base_unlimited,
+                    quota_requests=base_q,
+                    used_requests=used_total,
+                    model_quotas=base_mq,
+                    used_model_quotas=used_mq,
+                    is_user_token=False,
                 )
+
+            funded_by_base = True
+            eff_conc = policy.max_concurrency
+            eff_rpm = policy.rpm_limit
 
         if policy.daily_request_limit > 0:
             group_used = distribution_store.get_group_daily_used(
@@ -651,27 +991,27 @@ def acquire_token_lease(
                     },
                 )
 
-        if policy.max_concurrency > 0 and inflight_key >= policy.max_concurrency:
+        if eff_conc > 0 and inflight_key >= eff_conc:
             raise HTTPException(
                 status_code=429,
                 detail={
-                    "message": f"当前密钥并发数已达上限 ({policy.max_concurrency})，请等待前一条请求完成后重试",
+                    "message": f"当前密钥并发数已达上限 ({eff_conc})，请等待前一条请求完成后重试",
                     "type": "rate_limit_error",
                     "code": "token_rate_limited",
                 },
             )
 
-        if policy.rpm_limit > 0:
+        if eff_rpm > 0:
             win = _rpm_windows.setdefault(key, deque())
             cutoff = now - 60.0
             while win and win[0] <= cutoff:
                 win.popleft()
-            if len(win) >= policy.rpm_limit:
+            if len(win) >= eff_rpm:
                 wait_s = max(1, math.ceil(win[0] + 60.0 - now))
                 raise HTTPException(
                     status_code=429,
                     detail={
-                        "message": f"当前密钥触发每分钟调用限制 ({policy.rpm_limit} RPM)，请在 {wait_s} 秒后重试",
+                        "message": f"当前密钥触发每分钟调用限制 ({eff_rpm} RPM)，请在 {wait_s} 秒后重试",
                         "type": "rate_limit_error",
                         "code": "token_rate_limited",
                     },
@@ -680,15 +1020,35 @@ def acquire_token_lease(
             win.append(now)
 
         _inflight_by_key[key] = inflight_key + 1
-        if bucket_pattern:
-            _inflight_by_bucket[(key, bucket_pattern)] = inflight_bucket + 1
+        grant_id_val: str | None = None
+        if selected_grant is not None:
+            grant_id_val = str(selected_grant["id"])
+            _inflight_by_grant[grant_id_val] = (
+                _inflight_by_grant.get(grant_id_val, 0) + 1
+            )
+            if selected_grant_bucket:
+                gb_key = (grant_id_val, selected_grant_bucket)
+                _inflight_by_grant_bucket[gb_key] = (
+                    _inflight_by_grant_bucket.get(gb_key, 0) + 1
+                )
+        elif funded_by_base:
+            _inflight_base_by_key[key] = _inflight_base_by_key.get(key, 0) + 1
+            if selected_base_bucket:
+                bkey = (key, selected_base_bucket)
+                _inflight_base_by_bucket[bkey] = (
+                    _inflight_base_by_bucket.get(bkey, 0) + 1
+                )
+
         if policy.group_id:
             _inflight_by_group[policy.group_id] = inflight_group + 1
 
         return TokenLease(
             policy=policy,
             requested_model=requested_model,
-            bucket_pattern=bucket_pattern,
+            bucket_pattern=selected_base_bucket,
+            grant_id=grant_id_val,
+            grant_bucket_pattern=selected_grant_bucket,
+            funded_by_base=funded_by_base,
             date_key=date_key,
             _active=True,
             _settled=False,

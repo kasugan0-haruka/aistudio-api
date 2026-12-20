@@ -69,6 +69,24 @@ export const distributionApi = {
     })
   },
 
+  rotateToken(tokenKey: string): Promise<UnifiedToken> {
+    return request<UnifiedToken>(
+      `/api/distribution/tokens/${encodeURIComponent(tokenKey)}/rotate`,
+      {
+        method: 'POST',
+      }
+    )
+  },
+
+  deleteGrant(grantId: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(
+      `/api/distribution/grants/${encodeURIComponent(grantId)}`,
+      {
+        method: 'DELETE',
+      }
+    )
+  },
+
   syncGeKeys(): Promise<GeSyncResult> {
     return request<GeSyncResult>('/api/distribution/ge/sync', {
       method: 'POST',

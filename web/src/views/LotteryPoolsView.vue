@@ -153,9 +153,12 @@ const pendingSignupsCount = computed(() =>
     .reduce((acc, p) => acc + (p.signup_count || 0), 0)
 )
 
-const activeLotteryKeysCount = computed(
-  () =>
-    tokens.value.filter((t) => t.source === 'lottery' && t.enabled && !t.is_expired).length
+const activeRewardGrantsCount = computed(() =>
+  tokens.value.reduce(
+    (acc, t) =>
+      acc + (t.active_grants ? t.active_grants.filter((g) => !g.is_exhausted).length : 0),
+    0
+  )
 )
 
 function statusMeta(status: LotteryPoolStatus): {
@@ -221,7 +224,7 @@ function openEditModal(pool: LotteryPool) {
   form.allowedModels = pool.allowed_models?.length ? [...pool.allowed_models] : ['*']
   form.rewardTotalRequests = pool.reward_total_requests || 0
   form.rewardModelQuotas = { ...(pool.reward_model_quotas || {}) }
-  form.rewardKeyTtlHours = pool.reward_key_ttl_hours || 24
+  form.rewardKeyTtlHours = pool.reward_key_ttl_hours ?? 24
   form.rewardRpm = pool.reward_rpm ?? 2
   form.rewardMaxConcurrency = pool.reward_max_concurrency ?? 2
   form.allowedRoleIdsText = (pool.allowed_role_ids || []).join(', ')
@@ -249,8 +252,8 @@ async function handleSavePool() {
     toast.error('中奖份数必须为大于等于 1 的整数')
     return
   }
-  if (!Number.isFinite(form.rewardKeyTtlHours) || form.rewardKeyTtlHours <= 0) {
-    toast.error('密钥有效时长必须大于 0 小时')
+  if (!Number.isFinite(form.rewardKeyTtlHours) || form.rewardKeyTtlHours < 0) {
+    toast.error('奖励有效时长不能为负数（填 0 表示永久有效）')
     return
   }
 
@@ -445,9 +448,9 @@ async function handleDeletePool(pool: LotteryPool) {
       </StatCard>
 
       <StatCard
-        label="有效中签密钥数"
-        :value="activeLotteryKeysCount"
-        sub-value="未过期且启用中"
+        label="生效中活动奖励数"
+        :value="activeRewardGrantsCount"
+        sub-value="未过期且未耗尽的活动奖励授权"
         color="amber"
       >
         <template #icon>
@@ -601,7 +604,8 @@ async function handleDeletePool(pool: LotteryPool) {
               </span>
 
               <span class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-gray-100 text-gray-600">
-                有效 {{ pool.reward_key_ttl_hours }}h · RPM {{ pool.reward_rpm || '不限' }} · 并发
+                {{ pool.reward_key_ttl_hours > 0 ? `有效 ${pool.reward_key_ttl_hours}h` : '永久有效' }} · RPM
+                {{ pool.reward_rpm || '不限' }} · 并发
                 {{ pool.reward_max_concurrency || '不限' }}
               </span>
 
@@ -918,8 +922,13 @@ async function handleDeletePool(pool: LotteryPool) {
 
         <!-- Per-Winner Quota & Rate Limit -->
         <div class="p-4 rounded-xl bg-gray-50/70 border border-gray-200/80 space-y-4">
-          <div class="text-xs font-bold text-gray-800">
-            每份中签密钥额度与限流策略
+          <div class="space-y-0.5">
+            <div class="text-xs font-bold text-gray-800">
+              每份中签活动奖励额度与限流策略
+            </div>
+            <p class="text-[11px] text-gray-500">
+              奖励直接充入中签玩家的固定专属密钥；奖励有效时长 (小时，填 0 为永久额度；到期仅回收本轮剩余额度，不作废玩家固定密钥)。
+            </p>
           </div>
 
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -945,13 +954,13 @@ async function handleDeletePool(pool: LotteryPool) {
                 for="pool-ttl"
                 class="block text-[11px] font-semibold text-gray-600 mb-1"
               >
-                有效时长 (小时)
+                奖励有效时长 (小时，0=永久)
               </label>
               <input
                 id="pool-ttl"
                 v-model.number="form.rewardKeyTtlHours"
                 type="number"
-                min="0.1"
+                min="0"
                 step="any"
                 required
                 class="w-full px-3 py-1.5 text-xs font-mono bg-white border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500"

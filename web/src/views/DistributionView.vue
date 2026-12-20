@@ -6,6 +6,7 @@ import type {
   CreateGroupPayload,
   CreateTokenPayload,
   IdentityGroup,
+  TokenGrant,
   TokenSource,
   UnifiedToken,
   UpdateTokenPayload,
@@ -32,9 +33,11 @@ import {
   Edit3,
   Eye,
   EyeOff,
+  Gift,
   KeyRound,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   Sparkles,
@@ -67,12 +70,14 @@ const busyKey = ref<string | null>(null)
 const tokenModalOpen = ref(false)
 const editingToken = ref<UnifiedToken | null>(null)
 const savingToken = ref(false)
+const busyGrantId = ref<string | null>(null)
 const tokenForm = reactive({
   name: '',
   customKey: '',
   groupId: 'default',
   overrideModels: false,
   allowedModels: ['*'] as string[],
+  unlimitedQuota: false,
   quotaRequests: 0,
   modelQuotas: {} as Record<string, number>,
   rpmLimit: 0,
@@ -160,6 +165,19 @@ const groupMap = computed(() => {
   return map
 })
 
+const sourceFilterOptions = computed(() => {
+  const base: Array<{ key: 'all' | TokenSource; label: string }> = [
+    { key: 'all', label: '全部' },
+    { key: 'user', label: '玩家专属' },
+    { key: 'config', label: '常驻配置' },
+    { key: 'admin', label: '管理签发' },
+  ]
+  if (tokens.value.some((t) => t.source === 'lottery')) {
+    base.push({ key: 'lottery', label: '历史抽奖' })
+  }
+  return base
+})
+
 const filteredTokens = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return tokens.value.filter((t) => {
@@ -167,21 +185,28 @@ const filteredTokens = computed(() => {
       return false
     }
     if (!q) return true
+    const groupName = groupMap.value.get(t.group_id)?.name || ''
     return (
       t.name.toLowerCase().includes(q) ||
       t.masked_key.toLowerCase().includes(q) ||
       t.group_id.toLowerCase().includes(q) ||
+      groupName.toLowerCase().includes(q) ||
       (t.pool_title && t.pool_title.toLowerCase().includes(q)) ||
-      (t.discord_id && t.discord_id.toLowerCase().includes(q))
+      (t.discord_id && t.discord_id.toLowerCase().includes(q)) ||
+      (t.discord_username && t.discord_username.toLowerCase().includes(q)) ||
+      (t.discord_display_name && t.discord_display_name.toLowerCase().includes(q)) ||
+      (t.active_grants && t.active_grants.some((g) => g.title.toLowerCase().includes(q)))
     )
   })
 })
 
 function sourceBadgeMeta(source: TokenSource): {
   label: string
-  variant: 'blue' | 'green' | 'amber' | 'gray'
+  variant: 'blue' | 'green' | 'amber' | 'purple' | 'gray'
 } {
   switch (source) {
+    case 'user':
+      return { label: '玩家专属', variant: 'purple' }
     case 'config':
       return { label: '常驻配置', variant: 'blue' }
     case 'admin':
@@ -191,6 +216,19 @@ function sourceBadgeMeta(source: TokenSource): {
     default:
       return { label: source, variant: 'gray' }
   }
+}
+
+function formatGrantQuotaSummary(g: TokenGrant): string {
+  const parts: string[] = []
+  if (g.quota_requests > 0) {
+    parts.push(`${g.used_requests}/${g.quota_requests}次`)
+  }
+  const buckets = Object.entries(g.model_quotas || {})
+  for (const [pat, lim] of buckets) {
+    const used = g.used_model_quotas?.[pat] || 0
+    parts.push(`${pat} ${used}/${lim}`)
+  }
+  return parts.length > 0 ? parts.join(' · ') : `限时畅玩 (已用${g.used_requests}次)`
 }
 
 function toggleKeyReveal(key: string) {
@@ -245,6 +283,7 @@ function openCreateTokenModal() {
   tokenForm.groupId = 'default'
   tokenForm.overrideModels = false
   tokenForm.allowedModels = ['*']
+  tokenForm.unlimitedQuota = true
   tokenForm.quotaRequests = 0
   tokenForm.modelQuotas = {}
   tokenForm.rpmLimit = 0
@@ -271,6 +310,7 @@ function openEditTokenModal(tok: UnifiedToken) {
     tokenForm.overrideModels = false
     tokenForm.allowedModels = ['*']
   }
+  tokenForm.unlimitedQuota = Boolean(tok.unlimited_quota)
   tokenForm.quotaRequests = tok.quota_requests || 0
   tokenForm.modelQuotas = { ...(tok.model_quotas || {}) }
   tokenForm.rpmLimit = tok.rpm_limit || 0
@@ -290,6 +330,18 @@ function openEditTokenModal(tok: UnifiedToken) {
   void ensureCatalogLoaded()
 }
 
+function onUnlimitedQuotaChange() {
+  if (tokenForm.unlimitedQuota) {
+    tokenForm.quotaRequests = 0
+  }
+}
+
+function onQuotaRequestsInput() {
+  if (Number(tokenForm.quotaRequests) > 0 && tokenForm.unlimitedQuota) {
+    tokenForm.unlimitedQuota = false
+  }
+}
+
 async function handleSaveToken() {
   const cleanName = tokenForm.name.trim() || 'API Key'
   if (tokenForm.overrideModels && tokenForm.allowedModels.length === 0) {
@@ -306,7 +358,10 @@ async function handleSaveToken() {
         name: cleanName,
         group_id: tokenForm.groupId,
         allowed_models: allowedModelsValue,
-        quota_requests: Math.max(0, Math.floor(Number(tokenForm.quotaRequests) || 0)),
+        unlimited_quota: tokenForm.unlimitedQuota,
+        quota_requests: tokenForm.unlimitedQuota
+          ? 0
+          : Math.max(0, Math.floor(Number(tokenForm.quotaRequests) || 0)),
         model_quotas: tokenForm.modelQuotas,
         rpm_limit: Math.max(0, Math.floor(Number(tokenForm.rpmLimit) || 0)),
         max_concurrency: Math.max(0, Math.floor(Number(tokenForm.maxConcurrency) || 0)),
@@ -341,7 +396,10 @@ async function handleSaveToken() {
         key: tokenForm.customKey.trim() || null,
         group_id: tokenForm.groupId,
         allowed_models: allowedModelsValue,
-        quota_requests: Math.max(0, Math.floor(Number(tokenForm.quotaRequests) || 0)),
+        unlimited_quota: tokenForm.unlimitedQuota,
+        quota_requests: tokenForm.unlimitedQuota
+          ? 0
+          : Math.max(0, Math.floor(Number(tokenForm.quotaRequests) || 0)),
         model_quotas: tokenForm.modelQuotas,
         rpm_limit: Math.max(0, Math.floor(Number(tokenForm.rpmLimit) || 0)),
         max_concurrency: Math.max(0, Math.floor(Number(tokenForm.maxConcurrency) || 0)),
@@ -388,6 +446,53 @@ async function handleToggleTokenEnabled(tok: UnifiedToken) {
     toast.error(err instanceof Error ? err.message : '切换启用状态失败')
   } finally {
     busyKey.value = null
+  }
+}
+
+async function handleRotateToken(tok: UnifiedToken) {
+  if (tok.storage !== 'sqlite') return
+  const ok = await confirm({
+    title: '重置专属密钥串',
+    message: `确定为「${tok.name}」(${tok.masked_key}) 重新生成新 sk-kasu-* 密钥吗？旧密钥将立即失效，原 Discord 绑定、常驻额度与名下所有活动奖励包均完整保留。`,
+    confirmText: '确认重置密钥',
+    variant: 'primary',
+  })
+  if (!ok) return
+
+  busyKey.value = tok.key
+  try {
+    const rotated = await distributionApi.rotateToken(tok.key)
+    toast.success(`已为「${rotated.name}」生成新密钥：${rotated.masked_key}`)
+    await fetchCoreData()
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '重置密钥失败')
+  } finally {
+    busyKey.value = null
+  }
+}
+
+async function handleDeleteGrant(grant: TokenGrant) {
+  const ok = await confirm({
+    title: '移除活动奖励包',
+    message: `确定移除活动奖励「${grant.title || grant.id}」吗？移除后该笔奖励剩余额度与临时模型权限将立即回收（玩家专属固定密钥本身不受影响）。`,
+    confirmText: '确认移除',
+    variant: 'danger',
+  })
+  if (!ok) return
+
+  busyGrantId.value = grant.id
+  try {
+    await distributionApi.deleteGrant(grant.id)
+    toast.success(`已移除活动奖励「${grant.title || grant.id}」`)
+    await fetchCoreData()
+    if (editingToken.value) {
+      editingToken.value =
+        tokens.value.find((t) => t.key === editingToken.value?.key) || editingToken.value
+    }
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '移除活动奖励失败')
+  } finally {
+    busyGrantId.value = null
   }
 }
 
@@ -615,19 +720,14 @@ async function handleDeleteGroup(grp: IdentityGroup) {
               autocorrect="off"
               autocapitalize="none"
               spellcheck="false"
-              placeholder="搜索名称、掩码、分组或奖池…"
+              placeholder="搜索玩家昵称、Discord 用户名/UID、掩码、分组或奖励包…"
               class="w-full pl-9 pr-3 py-1.5 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500"
             >
           </search>
 
           <div class="inline-flex p-0.5 bg-gray-100 rounded-xl border border-gray-200/60 text-xs">
             <button
-              v-for="opt in [
-                { key: 'all', label: '全部' },
-                { key: 'config', label: '常驻配置' },
-                { key: 'admin', label: '管理签发' },
-                { key: 'lottery', label: '抽奖发放' },
-              ]"
+              v-for="opt in sourceFilterOptions"
               :key="opt.key"
               type="button"
               class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer"
@@ -724,15 +824,15 @@ async function handleDeleteGroup(grp: IdentityGroup) {
                     </Badge>
                   </div>
                   <div
-                    v-if="tok.pool_title || tok.discord_id"
-                    class="text-[11px] text-gray-400 mt-0.5"
+                    v-if="tok.discord_username || tok.discord_id || tok.pool_title"
+                    class="text-[11px] text-gray-400 mt-0.5 flex flex-wrap items-center gap-x-1.5"
                   >
-                    <span v-if="tok.pool_title">奖池: {{ tok.pool_title }}</span>
-                    <span v-if="tok.pool_title && tok.discord_id"> · </span>
+                    <span v-if="tok.discord_username">@{{ tok.discord_username }}</span>
                     <span
                       v-if="tok.discord_id"
                       class="font-mono"
                     >UID: {{ tok.discord_id }}</span>
+                    <span v-if="tok.pool_title">奖池: {{ tok.pool_title }}</span>
                   </div>
                 </td>
 
@@ -810,13 +910,38 @@ async function handleDeleteGroup(grp: IdentityGroup) {
                       </span>
                     </template>
                   </div>
+                  <div
+                    v-if="tok.active_grants && tok.active_grants.some((g) => !g.is_exhausted)"
+                    class="flex flex-wrap gap-1 pt-0.5"
+                  >
+                    <span
+                      v-for="g in tok.active_grants.filter((x) => !x.is_exhausted)"
+                      :key="`m:${g.id}`"
+                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono bg-purple-50 text-purple-700 border border-purple-200/70"
+                      :title="`活动奖励「${g.title}」开放模型: ${g.allowed_models.join(', ')}`"
+                    >
+                      <Gift class="w-2.5 h-2.5 shrink-0" />
+                      <span>{{ g.allowed_models.includes('*') ? '全模型(*)' : g.allowed_models.slice(0, 2).join(', ') }}</span>
+                    </span>
+                  </div>
                 </td>
 
                 <!-- Quota Usage -->
-                <td class="py-3.5 px-4 align-top min-w-[180px] space-y-1.5">
-                  <div v-if="tok.quota_requests > 0">
+                <td class="py-3.5 px-4 align-top min-w-[210px] space-y-1.5">
+                  <div
+                    v-if="tok.unlimited_quota"
+                    class="text-[11px] font-mono flex items-center gap-1.5 flex-wrap"
+                  >
+                    <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/70 font-semibold">
+                      常驻不限额度
+                    </span>
+                    <span class="text-gray-500">
+                      已用 <strong class="text-gray-800">{{ tok.used_requests }}</strong> 次
+                    </span>
+                  </div>
+                  <div v-else-if="tok.quota_requests > 0">
                     <div class="flex items-center justify-between text-[11px] font-mono mb-1">
-                      <span class="text-gray-600">总额度</span>
+                      <span class="text-gray-600">{{ tok.source === 'user' ? '常驻额度' : '总额度' }}</span>
                       <span
                         class="font-semibold tabular-nums"
                         :class="tok.used_requests >= tok.quota_requests ? 'text-rose-600' : 'text-gray-900'"
@@ -839,10 +964,22 @@ async function handleDeleteGroup(grp: IdentityGroup) {
                     </div>
                   </div>
                   <div
+                    v-else-if="Object.keys(tok.model_quotas || {}).length > 0"
+                    class="text-[11px] text-gray-600 font-mono"
+                  >
+                    常驻分桶配额 (已用 <strong class="text-gray-800">{{ tok.used_requests }}</strong> 次)
+                  </div>
+                  <div
                     v-else
                     class="text-[11px] text-gray-500 font-mono"
                   >
-                    已成功调用 <strong class="text-gray-800">{{ tok.used_requests }}</strong> 次 (总额不限)
+                    <span class="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 border border-gray-200/70">
+                      常驻额度: 0 次
+                    </span>
+                    <span
+                      v-if="tok.used_requests > 0"
+                      class="ml-1 text-gray-400"
+                    >(历史已用 {{ tok.used_requests }})</span>
                   </div>
 
                   <div
@@ -861,6 +998,32 @@ async function handleDeleteGroup(grp: IdentityGroup) {
                     >
                       {{ pat }}: {{ tok.used_model_quotas?.[pat] || 0 }}/{{ lim }}
                     </span>
+                  </div>
+
+                  <!-- Active Reward Grants -->
+                  <div
+                    v-if="tok.active_grants && tok.active_grants.length > 0"
+                    class="space-y-1 pt-0.5"
+                  >
+                    <div
+                      v-for="g in tok.active_grants"
+                      :key="g.id"
+                      class="px-2 py-1 rounded-lg border text-[10px] font-mono flex flex-wrap items-center justify-between gap-1"
+                      :class="
+                        g.is_exhausted
+                          ? 'bg-gray-50 text-gray-400 border-gray-200/80'
+                          : 'bg-amber-50/70 text-amber-900 border-amber-200/80'
+                      "
+                    >
+                      <span class="font-semibold truncate max-w-[160px]">
+                        🎁 {{ g.title || '活动奖励' }}: {{ formatGrantQuotaSummary(g) }}
+                      </span>
+                      <span class="shrink-0">
+                        <template v-if="g.is_exhausted">已用尽</template>
+                        <template v-else-if="g.expires_at">{{ formatBeijingTime(g.expires_at) }}到期</template>
+                        <template v-else>永久</template>
+                      </span>
+                    </div>
                   </div>
                 </td>
 
@@ -912,6 +1075,18 @@ async function handleDeleteGroup(grp: IdentityGroup) {
                     >
                       <Edit3 class="w-3.5 h-3.5 text-brand-600" />
                       <span>权限/额度</span>
+                    </button>
+
+                    <button
+                      v-if="tok.storage === 'sqlite'"
+                      type="button"
+                      class="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-gray-600 hover:text-amber-700 hover:bg-amber-50 transition-colors cursor-pointer disabled:opacity-40"
+                      :disabled="busyKey === tok.key"
+                      title="重置泄露密钥串（换新 sk-kasu-* 并保留常驻额度与活动奖励包）"
+                      @click="handleRotateToken(tok)"
+                    >
+                      <RotateCcw class="w-3.5 h-3.5" />
+                      <span>重置密钥</span>
                     </button>
 
                     <button
@@ -1183,19 +1358,31 @@ async function handleDeleteGroup(grp: IdentityGroup) {
 
         <!-- Quota & Rate Limits -->
         <div class="p-4 rounded-xl bg-gray-50/70 border border-gray-200/80 space-y-4">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-bold text-gray-800">配额与限流策略（无故障计费：仅成功响应扣减）</span>
-            <label
-              v-if="editingToken"
-              class="inline-flex items-center gap-1.5 text-xs text-amber-700 font-medium cursor-pointer select-none"
-            >
-              <input
-                v-model="tokenForm.resetUsage"
-                type="checkbox"
-                class="rounded accent-amber-600"
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-bold text-gray-800">常驻基础配额与限流策略（无故障计费：仅成功响应扣减）</span>
+            <div class="flex flex-wrap items-center gap-3">
+              <label class="inline-flex items-center gap-1.5 text-xs text-emerald-700 font-semibold cursor-pointer select-none">
+                <input
+                  v-model="tokenForm.unlimitedQuota"
+                  type="checkbox"
+                  class="rounded accent-emerald-600"
+                  @change="onUnlimitedQuotaChange"
+                >
+                <span>设为常驻不限额度</span>
+              </label>
+
+              <label
+                v-if="editingToken"
+                class="inline-flex items-center gap-1.5 text-xs text-amber-700 font-medium cursor-pointer select-none"
               >
-              <span>保存时清零已用次数 ({{ editingToken.used_requests }} 次)</span>
-            </label>
+                <input
+                  v-model="tokenForm.resetUsage"
+                  type="checkbox"
+                  class="rounded accent-amber-600"
+                >
+                <span>保存时清零常驻已用 ({{ editingToken.used_requests }} 次)</span>
+              </label>
+            </div>
           </div>
 
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1204,7 +1391,11 @@ async function handleDeleteGroup(grp: IdentityGroup) {
                 for="tok-quota"
                 class="block text-[11px] font-semibold text-gray-600 mb-1"
               >
-                总请求次数上限 (0=不限)
+                {{
+                  tokenForm.unlimitedQuota
+                    ? '常驻总请求上限 (已开启不限额度)'
+                    : '常驻总请求次数上限 (0=0次基础额度)'
+                }}
               </label>
               <input
                 id="tok-quota"
@@ -1212,7 +1403,9 @@ async function handleDeleteGroup(grp: IdentityGroup) {
                 type="number"
                 min="0"
                 step="1"
-                class="w-full px-3 py-1.5 text-xs font-mono bg-white border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500"
+                :disabled="tokenForm.unlimitedQuota"
+                class="w-full px-3 py-1.5 text-xs font-mono bg-white border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 disabled:bg-gray-100 disabled:text-gray-400"
+                @input="onQuotaRequestsInput"
               >
             </div>
 
@@ -1253,9 +1446,61 @@ async function handleDeleteGroup(grp: IdentityGroup) {
 
           <div class="space-y-1.5">
             <div class="text-[11px] font-semibold text-gray-600">
-              按模型分桶额度 (model_quotas)
+              常驻按模型分桶额度 (model_quotas)
             </div>
             <ModelQuotaBucketsField v-model="tokenForm.modelQuotas" />
+          </div>
+        </div>
+
+        <!-- Active Reward Grants Management (Edit Mode) -->
+        <div
+          v-if="editingToken && editingToken.active_grants && editingToken.active_grants.length > 0"
+          class="p-4 rounded-xl bg-amber-50/50 border border-amber-200/80 space-y-2.5"
+        >
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-bold text-amber-900">
+              名下生效中的活动奖励包 ({{ editingToken.active_grants.length }})
+            </span>
+            <span class="text-[11px] text-amber-700">
+              优先消耗最快到期的活动奖励包，不侵占常驻基础额度
+            </span>
+          </div>
+
+          <div class="space-y-2">
+            <div
+              v-for="g in editingToken.active_grants"
+              :key="g.id"
+              class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-xl bg-white border border-amber-200/70 text-xs"
+            >
+              <div class="space-y-0.5 min-w-0">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="font-bold text-gray-900">🎁 {{ g.title || '活动奖励' }}</span>
+                  <Badge
+                    size="sm"
+                    :variant="g.is_exhausted ? 'gray' : 'amber'"
+                  >
+                    {{ g.is_exhausted ? '额度已用尽' : '生效中' }}
+                  </Badge>
+                  <span class="text-[11px] font-mono text-gray-500">
+                    {{ g.expires_at ? `${formatBeijingTime(g.expires_at, { withYear: true })} 到期` : '永久奖励' }}
+                  </span>
+                </div>
+                <div class="text-[11px] font-mono text-gray-600">
+                  模型: {{ g.allowed_models.join(', ') }} · 配额: {{ formatGrantQuotaSummary(g) }}
+                </div>
+              </div>
+
+              <Button
+                variant="danger"
+                size="sm"
+                type="button"
+                :loading="busyGrantId === g.id"
+                @click="handleDeleteGrant(g)"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+                <span>移除奖励</span>
+              </Button>
+            </div>
           </div>
         </div>
 

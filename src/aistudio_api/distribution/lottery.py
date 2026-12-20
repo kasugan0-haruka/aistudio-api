@@ -18,10 +18,10 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 from .enforcer import allows_any_ge_model
 from .store import (
+    _ensure_user_personal_token_in_tx,
     _json_int_dict,
     _json_list,
     distribution_store,
-    generate_kasu_token,
     normalize_quota_map,
     normalize_str_list,
 )
@@ -103,7 +103,11 @@ def _row_to_pool(
         "allowed_models": _json_list(row["allowed_models_json"], ["*"]),
         "reward_total_requests": int(row["reward_total_requests"] or 0),
         "reward_model_quotas": _json_int_dict(row["reward_model_quotas_json"]),
-        "reward_key_ttl_hours": float(row["reward_key_ttl_hours"] or 24.0),
+        "reward_key_ttl_hours": (
+            float(row["reward_key_ttl_hours"])
+            if row["reward_key_ttl_hours"] is not None
+            else 24.0
+        ),
         "reward_rpm": int(row["reward_rpm"] or 0),
         "reward_max_concurrency": int(row["reward_max_concurrency"] or 0),
         "created_at": float(row["created_at"]),
@@ -150,41 +154,41 @@ def _pool_entry_counts(
     }
 
 
-def _mint_winner_token_in_tx(
+def _grant_winner_reward_in_tx(
     conn: sqlite3.Connection,
     *,
     pool: dict[str, Any],
     discord_id: str,
     username: str,
+    display_name: str = "",
+    roles: list[str] | None = None,
     now: float,
 ) -> str:
-    token_key = generate_kasu_token()
-    while (
-        conn.execute(
-            "SELECT 1 FROM managed_tokens WHERE key=?", (token_key,)
-        ).fetchone()
-        is not None
-    ):
-        token_key = generate_kasu_token()
-
-    short_title = pool["title"][:16]
-    clean_user = (username or discord_id)[-24:]
-    token_name = f"lottery:{short_title}:{clean_user}"
-    expires_at = now + float(pool["reward_key_ttl_hours"]) * 3600.0
+    personal_tok = _ensure_user_personal_token_in_tx(
+        conn,
+        discord_id=discord_id,
+        username=username,
+        display_name=display_name,
+        roles=roles,
+        now=now,
+    )
+    personal_key = str(personal_tok["key"])
+    ttl_hours = float(pool["reward_key_ttl_hours"])
+    expires_at = (now + ttl_hours * 3600.0) if ttl_hours > 0 else None
+    grant_id = f"grant_{secrets.token_hex(8)}"
     conn.execute(
         """
-        INSERT INTO managed_tokens (
-            key, name, source, pool_id, discord_id, group_id,
-            allowed_models_json, quota_requests, used_requests,
-            model_quotas_json, used_model_quotas_json,
-            rpm_limit, max_concurrency, enabled, created_at, expires_at
-        ) VALUES (?, ?, 'lottery', ?, ?, 'default', ?, ?, 0, ?, '{}', ?, ?, 1, ?, ?)
+        INSERT OR IGNORE INTO token_grants (
+            id, discord_id, pool_id, title, allowed_models_json,
+            quota_requests, used_requests, model_quotas_json, used_model_quotas_json,
+            rpm_limit, max_concurrency, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, '{}', ?, ?, ?, ?)
         """,
         (
-            token_key,
-            token_name,
-            pool["id"],
+            grant_id,
             discord_id,
+            pool["id"],
+            pool["title"],
             json.dumps(pool["allowed_models"], ensure_ascii=False),
             int(pool["reward_total_requests"]),
             json.dumps(pool["reward_model_quotas"], ensure_ascii=False),
@@ -194,7 +198,7 @@ def _mint_winner_token_in_tx(
             expires_at,
         ),
     )
-    return token_key
+    return personal_key
 
 
 def create_pool(
@@ -235,12 +239,15 @@ def create_pool(
         if not (0.0 < win_probability <= 1.0):
             raise ValueError("win_probability 必须满足 0 < p <= 1")
 
+    raw_ttl = payload.get("reward_key_ttl_hours", 24.0)
+    if raw_ttl is None:
+        raw_ttl = 24.0
     try:
-        ttl_hours = float(payload.get("reward_key_ttl_hours", 24.0))
+        ttl_hours = float(raw_ttl)
     except (TypeError, ValueError) as exc:
-        raise ValueError("reward_key_ttl_hours 必须是正数") from exc
-    if not math.isfinite(ttl_hours) or ttl_hours <= 0:
-        raise ValueError("reward_key_ttl_hours 必须大于 0")
+        raise ValueError("reward_key_ttl_hours 必须是非负数") from exc
+    if not math.isfinite(ttl_hours) or ttl_hours < 0:
+        raise ValueError("reward_key_ttl_hours 不能为负数")
 
     allowed_role_ids = normalize_str_list(payload.get("allowed_role_ids"))
     allowed_models = normalize_str_list(payload.get("allowed_models"), default=["*"])
@@ -379,8 +386,8 @@ def update_pool(
                 and payload["reward_key_ttl_hours"] is not None
                 else current["reward_key_ttl_hours"]
             )
-            if not math.isfinite(ttl_hours) or ttl_hours <= 0:
-                raise ValueError("reward_key_ttl_hours 必须大于 0")
+            if not math.isfinite(ttl_hours) or ttl_hours < 0:
+                raise ValueError("reward_key_ttl_hours 不能为负数")
 
             allowed_role_ids = (
                 normalize_str_list(payload["allowed_role_ids"])
@@ -598,30 +605,46 @@ def list_public_pools(
                 f"SELECT * FROM lottery_entries WHERE discord_id=? AND pool_id IN ({placeholders})",
                 (discord_id, *pids),
             ).fetchall()
-            issued_keys = [
-                str(mr["issued_key"])
-                for mr in m_rows
-                if mr["issued_key"] and str(mr["issued_key"]).strip()
-            ]
-            active_issued_keys: set[str] = set()
-            if issued_keys:
-                key_placeholders = ",".join("?" for _ in issued_keys)
-                active_rows = conn.execute(
-                    f"""
-                    SELECT key FROM managed_tokens
-                    WHERE key IN ({key_placeholders})
-                      AND enabled = 1
-                      AND (expires_at IS NULL OR expires_at > ?)
-                    """,
-                    (*issued_keys, now),
-                ).fetchall()
-                active_issued_keys = {str(kr["key"]) for kr in active_rows}
+            personal_row = conn.execute(
+                "SELECT key, enabled, expires_at FROM managed_tokens WHERE discord_id=? AND source='user'",
+                (discord_id,),
+            ).fetchone()
+            personal_active = bool(
+                personal_row is not None
+                and int(personal_row["enabled"]) == 1
+                and (
+                    personal_row["expires_at"] is None
+                    or float(personal_row["expires_at"]) > now
+                )
+            )
+            g_rows = conn.execute(
+                f"SELECT * FROM token_grants WHERE discord_id=? AND pool_id IN ({placeholders})",
+                (discord_id, *pids),
+            ).fetchall()
+            grants_by_pool = {
+                str(gr["pool_id"]): distribution_store._row_to_grant(gr)
+                for gr in g_rows
+                if gr["pool_id"]
+            }
             for mr in m_rows:
+                pid_str = str(mr["pool_id"])
                 ikey = str(mr["issued_key"]) if mr["issued_key"] else None
-                my_entries[str(mr["pool_id"])] = {
-                    "status": str(mr["status"]),
+                status_str = str(mr["status"])
+                grant = grants_by_pool.get(pid_str)
+                if status_str == "won" and grant is not None:
+                    grant_unexpired = (
+                        grant["expires_at"] is None or float(grant["expires_at"]) > now
+                    )
+                    issued_key_active = bool(personal_active and grant_unexpired)
+                    grant_exhausted = bool(grant["is_exhausted"])
+                else:
+                    issued_key_active = False
+                    grant_exhausted = False
+                my_entries[pid_str] = {
+                    "status": status_str,
                     "issued_key": ikey,
-                    "issued_key_active": bool(ikey and ikey in active_issued_keys),
+                    "issued_key_active": issued_key_active,
+                    "grant_exhausted": grant_exhausted,
                     "joined_at": float(mr["joined_at"]),
                 }
 
@@ -700,16 +723,17 @@ def execute_scheduled_draw(
             winner_ids = {w["discord_id"] for w in winners}
 
             for winner in winners:
-                minted_key = _mint_winner_token_in_tx(
+                personal_key = _grant_winner_reward_in_tx(
                     conn,
                     pool=pool,
                     discord_id=winner["discord_id"],
                     username=winner["username"],
+                    display_name=winner["display_name"],
                     now=now,
                 )
                 conn.execute(
                     "UPDATE lottery_entries SET status='won', issued_key=? WHERE pool_id=? AND discord_id=?",
-                    (minted_key, pid, winner["discord_id"]),
+                    (personal_key, pid, winner["discord_id"]),
                 )
 
             for entry in entries:
@@ -864,11 +888,13 @@ def join_pool(
             won = secrets.SystemRandom().random() < prob
             issued_key: str | None = None
             if won:
-                issued_key = _mint_winner_token_in_tx(
+                issued_key = _grant_winner_reward_in_tx(
                     conn,
                     pool=pool,
                     discord_id=uid,
                     username=user["username"],
+                    display_name=user["display_name"],
+                    roles=user["roles"],
                     now=now,
                 )
                 if won_cnt + 1 >= int(pool["winner_count"]):

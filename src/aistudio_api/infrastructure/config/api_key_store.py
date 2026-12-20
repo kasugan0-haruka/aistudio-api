@@ -82,6 +82,8 @@ def _normalize_api_key_entries(raw_keys: object) -> list[dict[str, Any]]:
                         preserved.pop("group_id", None)
                 if "enabled" in entry and entry["enabled"] is not None:
                     preserved["enabled"] = bool(entry["enabled"])
+                if "unlimited_quota" in entry and entry["unlimited_quota"] is not None:
+                    preserved["unlimited_quota"] = bool(entry["unlimited_quota"])
                 for int_field in ("rpm_limit", "max_concurrency", "quota_requests"):
                     if int_field in entry and entry[int_field] is not None:
                         preserved[int_field] = _normalize_nonneg_int(entry[int_field])
@@ -109,6 +111,7 @@ def _apply_optional_fields(
     allowed_models: object = _UNSET_FIELD,
     group_id: object = _UNSET_FIELD,
     enabled: object = _UNSET_FIELD,
+    unlimited_quota: object = _UNSET_FIELD,
     rpm_limit: object = _UNSET_FIELD,
     max_concurrency: object = _UNSET_FIELD,
     quota_requests: object = _UNSET_FIELD,
@@ -134,6 +137,11 @@ def _apply_optional_fields(
                 target.pop("enabled", None)
         else:
             target["enabled"] = bool(enabled)
+    if unlimited_quota is not _UNSET_FIELD:
+        if unlimited_quota is True:
+            target["unlimited_quota"] = True
+        else:
+            target.pop("unlimited_quota", None)
     for field_name, raw_val in (
         ("rpm_limit", rpm_limit),
         ("max_concurrency", max_concurrency),
@@ -198,6 +206,7 @@ def add_configured_api_key(
     allowed_models: list[str] | None = None,
     group_id: str | None = None,
     enabled: bool | None = None,
+    unlimited_quota: bool | None = None,
     rpm_limit: int | None = None,
     max_concurrency: int | None = None,
     quota_requests: int | None = None,
@@ -231,6 +240,9 @@ def add_configured_api_key(
             else _UNSET_FIELD,
             group_id=group_id if group_id is not None else _UNSET_FIELD,
             enabled=enabled if enabled is not None else _UNSET_FIELD,
+            unlimited_quota=(
+                unlimited_quota if unlimited_quota is not None else _UNSET_FIELD
+            ),
             rpm_limit=rpm_limit if rpm_limit is not None else _UNSET_FIELD,
             max_concurrency=(
                 max_concurrency if max_concurrency is not None else _UNSET_FIELD
@@ -274,6 +286,7 @@ def update_configured_api_key(
     allowed_models: object = _UNSET_FIELD,
     group_id: object = _UNSET_FIELD,
     enabled: object = _UNSET_FIELD,
+    unlimited_quota: object = _UNSET_FIELD,
     rpm_limit: object = _UNSET_FIELD,
     max_concurrency: object = _UNSET_FIELD,
     quota_requests: object = _UNSET_FIELD,
@@ -299,6 +312,7 @@ def update_configured_api_key(
                     allowed_models=allowed_models,
                     group_id=group_id,
                     enabled=enabled,
+                    unlimited_quota=unlimited_quota,
                     rpm_limit=rpm_limit,
                     max_concurrency=max_concurrency,
                     quota_requests=quota_requests,

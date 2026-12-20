@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS managed_tokens (
     discord_id TEXT,
     group_id TEXT NOT NULL DEFAULT 'default',
     allowed_models_json TEXT,
+    unlimited_quota INTEGER NOT NULL DEFAULT 0,
     quota_requests INTEGER NOT NULL DEFAULT 0,
     used_requests INTEGER NOT NULL DEFAULT 0,
     model_quotas_json TEXT NOT NULL DEFAULT '{}',
@@ -67,6 +68,29 @@ CREATE INDEX IF NOT EXISTS idx_managed_tokens_discord
     ON managed_tokens(discord_id);
 CREATE INDEX IF NOT EXISTS idx_managed_tokens_pool
     ON managed_tokens(pool_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_managed_tokens_user_unique
+    ON managed_tokens(discord_id) WHERE source = 'user' AND discord_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS token_grants (
+    id TEXT PRIMARY KEY,
+    discord_id TEXT NOT NULL,
+    pool_id TEXT,
+    title TEXT NOT NULL DEFAULT '',
+    allowed_models_json TEXT NOT NULL DEFAULT '["*"]',
+    quota_requests INTEGER NOT NULL DEFAULT 0,
+    used_requests INTEGER NOT NULL DEFAULT 0,
+    model_quotas_json TEXT NOT NULL DEFAULT '{}',
+    used_model_quotas_json TEXT NOT NULL DEFAULT '{}',
+    rpm_limit INTEGER NOT NULL DEFAULT 0,
+    max_concurrency INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    expires_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_token_grants_discord
+    ON token_grants(discord_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_token_grants_pool_user
+    ON token_grants(pool_id, discord_id) WHERE pool_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS yaml_token_usage (
     key TEXT PRIMARY KEY,
@@ -207,6 +231,151 @@ def normalize_quota_map(raw: object) -> dict[str, int]:
     return out
 
 
+def _is_grant_exhausted(
+    quota_requests: int,
+    used_requests: int,
+    model_quotas: dict[str, int],
+    used_model_quotas: dict[str, int],
+) -> bool:
+    if quota_requests > 0 and used_requests >= quota_requests:
+        return True
+    return bool(
+        model_quotas
+        and (quota_requests == 0 or "*" in model_quotas)
+        and all(
+            int(used_model_quotas.get(pat, 0)) >= int(lim)
+            for pat, lim in model_quotas.items()
+        )
+    )
+
+
+def _format_user_token_name(display_name: str, username: str, discord_id: str) -> str:
+    disp = (display_name or "").strip()
+    uname = (username or "").strip()
+    if disp and uname and disp != uname:
+        return f"{disp} (@{uname})"
+    if uname:
+        return f"@{uname}"
+    if disp:
+        return disp
+    return f"discord:{discord_id}"
+
+
+def _ensure_user_personal_token_row_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    discord_id: str,
+    username: str = "",
+    display_name: str = "",
+    roles: list[str] | None = None,
+    now: float,
+    yaml_keys: set[str] | None = None,
+) -> tuple[sqlite3.Row, bool]:
+    uid = (discord_id or "").strip()
+    if not uid:
+        raise ValueError("discord_id 不能为空")
+
+    # 封禁安全红线：不过滤 enabled=1！若已存在（哪怕 enabled == 0 被封禁）直接返回，严禁新建第二把绕过封禁，严禁改回 enabled=1！
+    existing = conn.execute(
+        "SELECT * FROM managed_tokens WHERE discord_id=? AND source='user'",
+        (uid,),
+    ).fetchone()
+    if existing is not None:
+        return existing, False
+
+    v_row = conn.execute(
+        "SELECT username, display_name, roles_json FROM verified_users WHERE discord_id=?",
+        (uid,),
+    ).fetchone()
+    eff_username = (username or "").strip() or (
+        str(v_row["username"] or "").strip() if v_row is not None else ""
+    )
+    eff_display = (display_name or "").strip() or (
+        str(v_row["display_name"] or "").strip() if v_row is not None else ""
+    )
+    eff_roles = (
+        normalize_str_list(roles)
+        if roles is not None
+        else (_json_list(v_row["roles_json"]) if v_row is not None else [])
+    )
+
+    token_name = _format_user_token_name(eff_display, eff_username, uid)
+
+    group_id = "default"
+    role_set = set(eff_roles)
+    if role_set:
+        g_rows = conn.execute(
+            "SELECT id, discord_role_ids_json FROM identity_groups WHERE enabled=1 AND id != 'default' ORDER BY created_at ASC"
+        ).fetchall()
+        for gr in g_rows:
+            g_roles = _json_list(gr["discord_role_ids_json"])
+            if g_roles and role_set.intersection(g_roles):
+                group_id = str(gr["id"])
+                break
+
+    configured_keys = (
+        yaml_keys
+        if yaml_keys is not None
+        else {str(x["key"]) for x in get_configured_api_key_items()}
+    )
+    token_key = generate_kasu_token()
+    while (
+        token_key in configured_keys
+        or conn.execute(
+            "SELECT 1 FROM managed_tokens WHERE key=?", (token_key,)
+        ).fetchone()
+        is not None
+    ):
+        token_key = generate_kasu_token()
+
+    try:
+        conn.execute(
+            """
+            INSERT INTO managed_tokens (
+                key, name, source, pool_id, discord_id, group_id,
+                allowed_models_json, unlimited_quota, quota_requests, used_requests,
+                model_quotas_json, used_model_quotas_json,
+                rpm_limit, max_concurrency, enabled, created_at, expires_at
+            ) VALUES (?, ?, 'user', NULL, ?, ?, NULL, 0, 0, 0, '{}', '{}', 0, 0, 1, ?, NULL)
+            """,
+            (token_key, token_name, uid, group_id, now),
+        )
+    except sqlite3.IntegrityError:
+        raced = conn.execute(
+            "SELECT * FROM managed_tokens WHERE discord_id=? AND source='user'",
+            (uid,),
+        ).fetchone()
+        if raced is not None:
+            return raced, False
+        raise
+
+    created = conn.execute(
+        "SELECT * FROM managed_tokens WHERE key=?", (token_key,)
+    ).fetchone()
+    assert created is not None
+    return created, True
+
+
+def _ensure_user_personal_token_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    discord_id: str,
+    username: str = "",
+    display_name: str = "",
+    roles: list[str] | None = None,
+    now: float,
+) -> dict[str, Any]:
+    row, _ = _ensure_user_personal_token_row_in_tx(
+        conn,
+        discord_id=discord_id,
+        username=username,
+        display_name=display_name,
+        roles=roles,
+        now=now,
+    )
+    return DistributionStore._hydrate_managed_row_in_conn(conn, row, now=now)
+
+
 def _ensure_secure_db_file(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
@@ -268,6 +437,23 @@ class DistributionStore:
     def _initialize_db(self, conn: sqlite3.Connection) -> None:
         with conn:
             conn.executescript(_SCHEMA_SQL)
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(managed_tokens)").fetchall()
+            }
+            if "unlimited_quota" not in cols:
+                conn.execute(
+                    "ALTER TABLE managed_tokens ADD COLUMN unlimited_quota INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute(
+                    """
+                    UPDATE managed_tokens
+                    SET unlimited_quota = 1
+                    WHERE source IN ('admin', 'lottery')
+                      AND quota_requests = 0
+                      AND (model_quotas_json IS NULL OR model_quotas_json = '' OR model_quotas_json = '{}')
+                    """
+                )
             now = time.time()
             # Auto-seed ONLY the "default" group; NEVER seed any lottery pool!
             conn.execute(
@@ -281,6 +467,7 @@ class DistributionStore:
                 ("default", "默认分组", "默认全局准入分组", now, now),
             )
             self._import_legacy_verified_users(conn)
+            self._provision_personal_tokens_in_conn(conn, now=now)
 
     def _import_legacy_verified_users(self, conn: sqlite3.Connection) -> None:
         """首次初始化时只读迁移旧版 daily_claim.db 中的已验证社区成员（绝不创建任何奖池）。"""
@@ -557,7 +744,7 @@ class DistributionStore:
                 )
             return True
 
-    # ─── Managed & Unified Tokens CRUD ───
+    # ─── Managed & Unified Tokens CRUD + Grants ───
 
     def has_any_managed_tokens(self) -> bool:
         with self.connect(create=False) as conn:
@@ -567,42 +754,314 @@ class DistributionStore:
             return row is not None
 
     @staticmethod
+    def _row_to_grant(row: sqlite3.Row) -> dict[str, Any]:
+        quota_req = int(row["quota_requests"] or 0)
+        used_req = int(row["used_requests"] or 0)
+        mq = _json_int_dict(row["model_quotas_json"])
+        used_mq = _json_int_dict(row["used_model_quotas_json"])
+        expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
+        return {
+            "id": str(row["id"]),
+            "discord_id": str(row["discord_id"]),
+            "pool_id": str(row["pool_id"]) if row["pool_id"] else None,
+            "title": str(row["title"] or ""),
+            "allowed_models": _json_list(row["allowed_models_json"], ["*"]),
+            "quota_requests": quota_req,
+            "used_requests": used_req,
+            "model_quotas": mq,
+            "used_model_quotas": used_mq,
+            "rpm_limit": int(row["rpm_limit"] or 0),
+            "max_concurrency": int(row["max_concurrency"] or 0),
+            "created_at": float(row["created_at"]),
+            "expires_at": expires_at,
+            "is_exhausted": _is_grant_exhausted(quota_req, used_req, mq, used_mq),
+        }
+
+    @staticmethod
+    def _list_active_grants_in_conn(
+        conn: sqlite3.Connection, discord_id: str, now: float
+    ) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT * FROM token_grants
+            WHERE discord_id = ?
+              AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY
+              CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END ASC,
+              expires_at ASC,
+              created_at ASC
+            """,
+            (discord_id, now),
+        ).fetchall()
+        return [DistributionStore._row_to_grant(r) for r in rows]
+
+    def list_active_grants_for_user(
+        self, discord_id: str, *, now_ts: float | None = None
+    ) -> list[dict[str, Any]]:
+        uid = (discord_id or "").strip()
+        if not uid:
+            return []
+        now = time.time() if now_ts is None else now_ts
+        with self.connect(create=False) as conn:
+            if conn is None:
+                return []
+            return self._list_active_grants_in_conn(conn, uid, now)
+
+    def delete_grant(self, grant_id: str) -> bool:
+        gid = (grant_id or "").strip()
+        if not gid:
+            return False
+        with self.connect(create=False) as conn:
+            if conn is None:
+                return False
+            with conn:
+                cur = conn.execute("DELETE FROM token_grants WHERE id=?", (gid,))
+                return cur.rowcount > 0
+
+    @staticmethod
     def _row_to_managed_token(
         row: sqlite3.Row,
         *,
         pool_titles: dict[str, str] | None = None,
+        verified_users_map: dict[str, tuple[str | None, str | None]] | None = None,
+        grants_by_user: dict[str, list[dict[str, Any]]] | None = None,
+        now_ts: float | None = None,
     ) -> dict[str, Any]:
+        now = time.time() if now_ts is None else now_ts
         raw_am = row["allowed_models_json"]
         allowed_models = _json_list(raw_am) if raw_am else None
         if allowed_models == []:
             allowed_models = None
         pool_id = str(row["pool_id"]) if row["pool_id"] else None
+        discord_id = str(row["discord_id"]) if row["discord_id"] else None
         key_val = str(row["key"])
+        source = str(row["source"] or "admin")
+        quota_requests = int(row["quota_requests"] or 0)
+        model_quotas = _json_int_dict(row["model_quotas_json"])
+        raw_unlimited = bool(row["unlimited_quota"])
+        if source == "user":
+            unlimited_quota = raw_unlimited
+        else:
+            unlimited_quota = raw_unlimited or (
+                quota_requests == 0 and not model_quotas
+            )
         expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
+        u_info = (verified_users_map or {}).get(discord_id) if discord_id else None
+        active_grants = (
+            list((grants_by_user or {}).get(discord_id, []))
+            if source == "user" and discord_id
+            else []
+        )
         return {
             "key": key_val,
             "masked_key": mask_api_key(key_val),
             "name": str(row["name"]),
-            "source": str(row["source"] or "admin"),
+            "source": source,
             "storage": "sqlite",
             "pool_id": pool_id,
             "pool_title": (pool_titles or {}).get(pool_id) if pool_id else None,
-            "discord_id": str(row["discord_id"]) if row["discord_id"] else None,
+            "discord_id": discord_id,
+            "discord_username": u_info[0] if u_info else None,
+            "discord_display_name": u_info[1] if u_info else None,
             "group_id": str(row["group_id"] or "default"),
             "allowed_models": allowed_models,
-            "quota_requests": int(row["quota_requests"] or 0),
+            "unlimited_quota": unlimited_quota,
+            "quota_requests": quota_requests,
             "used_requests": int(row["used_requests"] or 0),
-            "model_quotas": _json_int_dict(row["model_quotas_json"]),
+            "model_quotas": model_quotas,
             "used_model_quotas": _json_int_dict(row["used_model_quotas_json"]),
             "rpm_limit": int(row["rpm_limit"] or 0),
             "max_concurrency": int(row["max_concurrency"] or 0),
             "enabled": bool(row["enabled"]),
             "created_at": float(row["created_at"]),
             "expires_at": expires_at,
-            "is_expired": bool(expires_at is not None and expires_at <= time.time()),
+            "is_expired": bool(expires_at is not None and expires_at <= now),
+            "active_grants": active_grants,
         }
 
-    def get_managed_token(self, token_key: str) -> dict[str, Any] | None:
+    @classmethod
+    def _hydrate_managed_row_in_conn(
+        cls,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if now is None else now
+        pool_titles: dict[str, str] = {}
+        if row["pool_id"]:
+            p_row = conn.execute(
+                "SELECT title FROM lottery_pools WHERE id=?",
+                (str(row["pool_id"]),),
+            ).fetchone()
+            if p_row is not None:
+                pool_titles[str(row["pool_id"])] = str(p_row["title"])
+
+        verified_map: dict[str, tuple[str | None, str | None]] = {}
+        grants_map: dict[str, list[dict[str, Any]]] = {}
+        if row["discord_id"]:
+            uid = str(row["discord_id"])
+            v_row = conn.execute(
+                "SELECT username, display_name FROM verified_users WHERE discord_id=?",
+                (uid,),
+            ).fetchone()
+            if v_row is not None:
+                uname = str(v_row["username"] or "").strip() or None
+                dname = str(v_row["display_name"] or "").strip() or None
+                verified_map[uid] = (uname, dname)
+            if str(row["source"] or "") == "user":
+                grants_map[uid] = cls._list_active_grants_in_conn(conn, uid, ts)
+
+        return cls._row_to_managed_token(
+            row,
+            pool_titles=pool_titles,
+            verified_users_map=verified_map,
+            grants_by_user=grants_map,
+            now_ts=ts,
+        )
+
+    def ensure_user_personal_token(
+        self,
+        *,
+        discord_id: str,
+        username: str = "",
+        display_name: str = "",
+        roles: list[str] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        now = time.time() if now_ts is None else now_ts
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            with conn:
+                row, _ = _ensure_user_personal_token_row_in_tx(
+                    conn,
+                    discord_id=discord_id,
+                    username=username,
+                    display_name=display_name,
+                    roles=roles,
+                    now=now,
+                )
+            return self._hydrate_managed_row_in_conn(conn, row, now=now)
+
+    def _provision_personal_tokens_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        updated_since: float | None = None,
+        now: float | None = None,
+    ) -> int:
+        ts = time.time() if now is None else now
+        if updated_since is not None:
+            v_rows = conn.execute(
+                """
+                SELECT v.discord_id, v.username, v.display_name, v.roles_json
+                FROM verified_users v
+                LEFT JOIN managed_tokens m
+                  ON m.discord_id = v.discord_id AND m.source = 'user'
+                WHERE m.key IS NULL AND v.updated_at >= ?
+                ORDER BY v.verified_at ASC
+                """,
+                (float(updated_since),),
+            ).fetchall()
+        else:
+            v_rows = conn.execute(
+                """
+                SELECT v.discord_id, v.username, v.display_name, v.roles_json
+                FROM verified_users v
+                LEFT JOIN managed_tokens m
+                  ON m.discord_id = v.discord_id AND m.source = 'user'
+                WHERE m.key IS NULL
+                ORDER BY v.verified_at ASC
+                """
+            ).fetchall()
+        if not v_rows:
+            return 0
+
+        yaml_keys = {str(x["key"]) for x in get_configured_api_key_items()}
+        created_count = 0
+        with conn:
+            for vr in v_rows:
+                _, created = _ensure_user_personal_token_row_in_tx(
+                    conn,
+                    discord_id=str(vr["discord_id"]),
+                    username=str(vr["username"] or ""),
+                    display_name=str(vr["display_name"] or ""),
+                    roles=_json_list(vr["roles_json"]),
+                    now=ts,
+                    yaml_keys=yaml_keys,
+                )
+                if created:
+                    created_count += 1
+        return created_count
+
+    def provision_personal_tokens_for_verified_users(
+        self, *, updated_since: float | None = None
+    ) -> int:
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            return self._provision_personal_tokens_in_conn(
+                conn, updated_since=updated_since
+            )
+
+    def rotate_managed_token_key(self, token_key: str) -> dict[str, Any] | None:
+        clean_key = (token_key or "").strip()
+        if not clean_key:
+            return None
+
+        yaml_keys = {str(x["key"]) for x in get_configured_api_key_items()}
+        with self.connect(create=False) as conn:
+            existing = (
+                conn.execute(
+                    "SELECT * FROM managed_tokens WHERE key=?", (clean_key,)
+                ).fetchone()
+                if conn is not None
+                else None
+            )
+
+        if existing is None:
+            if clean_key in yaml_keys:
+                raise ValueError("config.yaml 常驻密钥请在配置文件或删除重建中更换")
+            return None
+
+        with self.connect(create=True) as conn:
+            assert conn is not None
+            row = conn.execute(
+                "SELECT * FROM managed_tokens WHERE key=?", (clean_key,)
+            ).fetchone()
+            if row is None:
+                return None
+
+            new_key = generate_kasu_token()
+            while (
+                new_key == clean_key
+                or new_key in yaml_keys
+                or conn.execute(
+                    "SELECT 1 FROM managed_tokens WHERE key=?", (new_key,)
+                ).fetchone()
+                is not None
+            ):
+                new_key = generate_kasu_token()
+
+            uid = str(row["discord_id"]) if row["discord_id"] else None
+            with conn:
+                conn.execute(
+                    "UPDATE managed_tokens SET key=? WHERE key=?",
+                    (new_key, clean_key),
+                )
+                if uid:
+                    conn.execute(
+                        "UPDATE lottery_entries SET issued_key=? WHERE discord_id=? AND issued_key=?",
+                        (new_key, uid, clean_key),
+                    )
+            refreshed = conn.execute(
+                "SELECT * FROM managed_tokens WHERE key=?", (new_key,)
+            ).fetchone()
+            assert refreshed is not None
+            return self._hydrate_managed_row_in_conn(conn, refreshed)
+
+    def get_managed_token(
+        self, token_key: str, *, now_ts: float | None = None
+    ) -> dict[str, Any] | None:
         clean = (token_key or "").strip()
         if not clean:
             return None
@@ -612,7 +1071,9 @@ class DistributionStore:
             row = conn.execute(
                 "SELECT * FROM managed_tokens WHERE key=?", (clean,)
             ).fetchone()
-            return self._row_to_managed_token(row) if row is not None else None
+            if row is None:
+                return None
+            return self._hydrate_managed_row_in_conn(conn, row, now=now_ts)
 
     def get_yaml_token_usage(self, token_key: str) -> tuple[int, dict[str, int]]:
         with self.connect(create=False) as conn:
@@ -646,13 +1107,35 @@ class DistributionStore:
         bucket_pattern: str | None,
         group_id: str,
         date_key: str,
+        grant_id: str | None = None,
+        grant_bucket_pattern: str | None = None,
     ) -> None:
         """仅在请求真实成功时扣减 1 次配额（无故障计费落盘）。"""
         now = time.time()
         with self.connect(create=True) as conn:
             assert conn is not None
             with conn:
-                if is_managed:
+                if grant_id:
+                    g_row = conn.execute(
+                        "SELECT used_requests, used_model_quotas_json FROM token_grants WHERE id=?",
+                        (grant_id,),
+                    ).fetchone()
+                    if g_row is not None:
+                        used_req = int(g_row["used_requests"] or 0) + 1
+                        used_mq = _json_int_dict(g_row["used_model_quotas_json"])
+                        if grant_bucket_pattern:
+                            used_mq[grant_bucket_pattern] = (
+                                used_mq.get(grant_bucket_pattern, 0) + 1
+                            )
+                        conn.execute(
+                            "UPDATE token_grants SET used_requests=?, used_model_quotas_json=? WHERE id=?",
+                            (
+                                used_req,
+                                json.dumps(used_mq, ensure_ascii=False),
+                                grant_id,
+                            ),
+                        )
+                elif is_managed:
                     row = conn.execute(
                         "SELECT used_requests, used_model_quotas_json FROM managed_tokens WHERE key=?",
                         (token_key,),
@@ -718,6 +1201,7 @@ class DistributionStore:
         discord_id: str | None = None,
         group_id: str = "default",
         allowed_models: list[str] | None = None,
+        unlimited_quota: bool | None = None,
         quota_requests: int = 0,
         model_quotas: dict[str, int] | None = None,
         rpm_limit: int = 0,
@@ -735,6 +1219,13 @@ class DistributionStore:
         if norm_am == []:
             norm_am = None
         norm_mq = normalize_quota_map(model_quotas) if model_quotas else {}
+        norm_quota_req = max(0, int(quota_requests))
+        if unlimited_quota is None:
+            eff_unlimited = (
+                False if source == "user" else (norm_quota_req == 0 and not norm_mq)
+            )
+        else:
+            eff_unlimited = bool(unlimited_quota)
 
         if persist_to_config:
             created_yaml = add_configured_api_key(
@@ -743,9 +1234,10 @@ class DistributionStore:
                 allowed_models=norm_am,
                 group_id=gid if gid != "default" else None,
                 enabled=enabled,
+                unlimited_quota=True if unlimited_quota is True else None,
                 rpm_limit=max(0, int(rpm_limit)),
                 max_concurrency=max(0, int(max_concurrency)),
-                quota_requests=max(0, int(quota_requests)),
+                quota_requests=norm_quota_req,
                 model_quotas=norm_mq or None,
             )
             return self._yaml_item_to_unified(created_yaml, 0, {})
@@ -767,10 +1259,10 @@ class DistributionStore:
                     """
                     INSERT INTO managed_tokens (
                         key, name, source, pool_id, discord_id, group_id,
-                        allowed_models_json, quota_requests, used_requests,
+                        allowed_models_json, unlimited_quota, quota_requests, used_requests,
                         model_quotas_json, used_model_quotas_json,
                         rpm_limit, max_concurrency, enabled, created_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '{}', ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '{}', ?, ?, ?, ?, ?)
                     """,
                     (
                         token_key,
@@ -782,7 +1274,8 @@ class DistributionStore:
                         json.dumps(norm_am, ensure_ascii=False)
                         if norm_am is not None
                         else None,
-                        max(0, int(quota_requests)),
+                        1 if eff_unlimited else 0,
+                        norm_quota_req,
                         json.dumps(norm_mq, ensure_ascii=False),
                         max(0, int(rpm_limit)),
                         max(0, int(max_concurrency)),
@@ -795,7 +1288,7 @@ class DistributionStore:
                 "SELECT * FROM managed_tokens WHERE key=?", (token_key,)
             ).fetchone()
             assert row is not None
-            return self._row_to_managed_token(row)
+            return self._hydrate_managed_row_in_conn(conn, row, now=now)
 
     @staticmethod
     def _yaml_item_to_unified(
@@ -814,6 +1307,12 @@ class DistributionStore:
                     .timestamp()
                 )
         am = item.get("allowed_models")
+        q_req = int(item.get("quota_requests") or 0)
+        mq = (
+            dict(item["model_quotas"])
+            if isinstance(item.get("model_quotas"), dict)
+            else {}
+        )
         return {
             "key": key_val,
             "masked_key": mask_api_key(key_val),
@@ -823,13 +1322,15 @@ class DistributionStore:
             "pool_id": None,
             "pool_title": None,
             "discord_id": None,
+            "discord_username": None,
+            "discord_display_name": None,
             "group_id": str(item.get("group_id") or "default"),
             "allowed_models": list(am) if isinstance(am, list) and am else None,
-            "quota_requests": int(item.get("quota_requests") or 0),
+            "unlimited_quota": bool(item.get("unlimited_quota"))
+            or (q_req == 0 and not mq),
+            "quota_requests": q_req,
             "used_requests": used_requests,
-            "model_quotas": dict(item["model_quotas"])
-            if isinstance(item.get("model_quotas"), dict)
-            else {},
+            "model_quotas": mq,
             "used_model_quotas": used_model_quotas,
             "rpm_limit": int(item.get("rpm_limit") or 0),
             "max_concurrency": int(item.get("max_concurrency") or 0),
@@ -838,9 +1339,11 @@ class DistributionStore:
             "created_at_text": created_raw or None,
             "expires_at": None,
             "is_expired": False,
+            "active_grants": [],
         }
 
     def list_unified_tokens(self) -> list[dict[str, Any]]:
+        now = time.time()
         yaml_items = get_configured_api_key_items()
         usage_map: dict[str, tuple[int, dict[str, int]]] = {}
         managed_list: list[dict[str, Any]] = []
@@ -860,11 +1363,41 @@ class DistributionStore:
                         "SELECT id, title FROM lottery_pools"
                     ).fetchall()
                 }
+                verified_map: dict[str, tuple[str | None, str | None]] = {
+                    str(v["discord_id"]): (
+                        str(v["username"] or "").strip() or None,
+                        str(v["display_name"] or "").strip() or None,
+                    )
+                    for v in conn.execute(
+                        "SELECT discord_id, username, display_name FROM verified_users"
+                    ).fetchall()
+                }
+                grants_by_user: dict[str, list[dict[str, Any]]] = {}
+                for g_row in conn.execute(
+                    """
+                    SELECT * FROM token_grants
+                    WHERE expires_at IS NULL OR expires_at > ?
+                    ORDER BY
+                      CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END ASC,
+                      expires_at ASC,
+                      created_at ASC
+                    """,
+                    (now,),
+                ).fetchall():
+                    grants_by_user.setdefault(str(g_row["discord_id"]), []).append(
+                        self._row_to_grant(g_row)
+                    )
                 for m_row in conn.execute(
                     "SELECT * FROM managed_tokens ORDER BY created_at DESC"
                 ).fetchall():
                     managed_list.append(
-                        self._row_to_managed_token(m_row, pool_titles=pool_titles)
+                        self._row_to_managed_token(
+                            m_row,
+                            pool_titles=pool_titles,
+                            verified_users_map=verified_map,
+                            grants_by_user=grants_by_user,
+                            now_ts=now,
+                        )
                     )
 
         unified: list[dict[str, Any]] = []
@@ -932,6 +1465,17 @@ class DistributionStore:
                     if "model_quotas" in updates and updates["model_quotas"] is not None
                     else current["model_quotas"]
                 )
+                if (
+                    "unlimited_quota" in updates
+                    and updates["unlimited_quota"] is not None
+                ):
+                    new_unlimited = bool(updates["unlimited_quota"])
+                elif current["source"] == "user":
+                    new_unlimited = bool(managed_row["unlimited_quota"])
+                elif "quota_requests" in updates or "model_quotas" in updates:
+                    new_unlimited = new_quota == 0 and not new_mq
+                else:
+                    new_unlimited = bool(managed_row["unlimited_quota"])
                 new_rpm = (
                     max(0, int(updates["rpm_limit"]))
                     if "rpm_limit" in updates and updates["rpm_limit"] is not None
@@ -982,7 +1526,7 @@ class DistributionStore:
                         """
                         UPDATE managed_tokens SET
                             name=?, group_id=?, allowed_models_json=?,
-                            quota_requests=?, used_requests=?,
+                            unlimited_quota=?, quota_requests=?, used_requests=?,
                             model_quotas_json=?, used_model_quotas_json=?,
                             rpm_limit=?, max_concurrency=?, enabled=?, expires_at=?
                         WHERE key=?
@@ -993,6 +1537,7 @@ class DistributionStore:
                             json.dumps(norm_am, ensure_ascii=False)
                             if norm_am is not None
                             else None,
+                            1 if new_unlimited else 0,
                             new_quota,
                             used_req,
                             json.dumps(new_mq, ensure_ascii=False),
@@ -1008,7 +1553,7 @@ class DistributionStore:
                     "SELECT * FROM managed_tokens WHERE key=?", (clean_key,)
                 ).fetchone()
                 assert refreshed is not None
-                return self._row_to_managed_token(refreshed)
+                return self._hydrate_managed_row_in_conn(conn, refreshed)
 
         # 2. Otherwise update config.yaml api_keys entry (preserving untouched fields!)
         updated_yaml = update_configured_api_key(
@@ -1021,6 +1566,7 @@ class DistributionStore:
             allowed_models=updates.get("allowed_models", _UNSET_FIELD),
             group_id=updates.get("group_id", _UNSET_FIELD),
             enabled=updates.get("enabled", _UNSET_FIELD),
+            unlimited_quota=updates.get("unlimited_quota", _UNSET_FIELD),
             rpm_limit=updates.get("rpm_limit", _UNSET_FIELD),
             max_concurrency=updates.get("max_concurrency", _UNSET_FIELD),
             quota_requests=updates.get("quota_requests", _UNSET_FIELD),
@@ -1068,21 +1614,15 @@ class DistributionStore:
         with self.connect(create=False) as conn:
             if conn is None:
                 return []
-            pool_titles = {
-                str(p["id"]): str(p["title"])
-                for p in conn.execute("SELECT id, title FROM lottery_pools").fetchall()
-            }
             rows = conn.execute(
                 """
                 SELECT * FROM managed_tokens
                 WHERE discord_id=? AND enabled=1 AND (expires_at IS NULL OR expires_at > ?)
-                ORDER BY created_at DESC
+                ORDER BY CASE WHEN source='user' THEN 0 ELSE 1 END, created_at DESC
                 """,
                 (uid, now),
             ).fetchall()
-            return [
-                self._row_to_managed_token(r, pool_titles=pool_titles) for r in rows
-            ]
+            return [self._hydrate_managed_row_in_conn(conn, r, now=now) for r in rows]
 
     # ─── Verified Discord Users ───
 

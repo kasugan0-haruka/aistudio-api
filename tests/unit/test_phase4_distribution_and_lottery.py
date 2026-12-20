@@ -159,6 +159,15 @@ def test_legacy_daily_claim_verified_users_import_creates_no_pools(
     assert migrated is not None
     assert migrated["username"] == "haruka_user"
     assert migrated["display_name"] == "春日野穹"
+    # Migrated verified user automatically gets 1 permanent 0-quota fixed personal key
+    personal_tok = distribution_store.ensure_user_personal_token(
+        discord_id="88881234", now_ts=now
+    )
+    assert personal_tok["source"] == "user"
+    assert personal_tok["key"].startswith("sk-kasu-")
+    assert personal_tok["unlimited_quota"] is False
+    assert personal_tok["quota_requests"] == 0
+    assert personal_tok["expires_at"] is None
     # ZERO pools created during legacy import!
     assert lottery.list_pools() == []
 
@@ -294,7 +303,7 @@ async def test_custom_multi_pool_scheduled_lottery_oauth_role_gating_and_timed_d
         assert p2_res.status_code == 200
         pool_2 = p2_res.json()
 
-        # 4. Player A checks /claim/status: eligible for pool_1, NOT eligible for pool_2
+        # 4. Player A checks /claim/status: immediately owns fixed personal key (even before any lottery win!), eligible for pool_1, NOT eligible for pool_2
         st_a = (
             await client.get(
                 "/claim/status",
@@ -302,6 +311,11 @@ async def test_custom_multi_pool_scheduled_lottery_oauth_role_gating_and_timed_d
             )
         ).json()
         assert st_a["verified"] is True
+        assert st_a["key_disabled"] is False
+        player_a_fixed_key = st_a["primary_key"]
+        assert isinstance(player_a_fixed_key, str) and player_a_fixed_key.startswith(
+            "sk-kasu-"
+        )
         pools_by_id = {p["id"]: p for p in st_a["pools"]}
         assert pools_by_id[pool_1["id"]]["eligible"] is True
         assert pools_by_id[pool_2["id"]]["eligible"] is False
@@ -362,33 +376,42 @@ async def test_custom_multi_pool_scheduled_lottery_oauth_role_gating_and_timed_d
         for winner in detail_1["winners"]:
             issued_key = winner["issued_key"]
             assert isinstance(issued_key, str) and issued_key.startswith("sk-kasu-")
-            tok_meta = distribution_store.get_managed_token(issued_key)
+            tok_meta = distribution_store.get_managed_token(
+                issued_key, now_ts=draw_ts + 1.0
+            )
             assert tok_meta is not None
-            assert tok_meta["source"] == "lottery"
-            assert tok_meta["pool_id"] == pool_1["id"]
-            assert tok_meta["allowed_models"] == [
+            assert tok_meta["source"] == "user"
+            assert tok_meta["expires_at"] is None
+            assert tok_meta["unlimited_quota"] is False
+            assert tok_meta["quota_requests"] == 0
+            grants = distribution_store.list_active_grants_for_user(
+                winner["discord_id"], now_ts=draw_ts + 1.0
+            )
+            p1_grant = next(g for g in grants if g["pool_id"] == pool_1["id"])
+            assert p1_grant["allowed_models"] == [
                 "gemini-4-carbon*",
                 "gemini-3.7-flash*",
             ]
-            assert tok_meta["model_quotas"] == {"*carbon*": 5, "*": 50}
-            assert tok_meta["rpm_limit"] == 3
-            assert tok_meta["max_concurrency"] == 2
-            assert tok_meta["expires_at"] == pytest.approx(
+            assert p1_grant["model_quotas"] == {"*carbon*": 5, "*": 50}
+            assert p1_grant["rpm_limit"] == 3
+            assert p1_grant["max_concurrency"] == 2
+            assert p1_grant["expires_at"] == pytest.approx(
                 (draw_ts + 1.0) + 12.0 * 3600.0
             )
 
-        # VIP C won pool_2 -> /claim/status shows active_keys and primary_key
+        # VIP C won pool_2 -> /claim/status shows permanent primary_key and active_grants
         st_c = (
             await client.get(
                 "/claim/status",
                 headers={"Cookie": f"claim_session={vip_c_cookie}"},
             )
         ).json()
-        assert len(st_c["active_keys"]) >= 1
+        assert len(st_c["active_keys"]) == 1
         assert st_c["primary_key"] is not None
         assert st_c["primary_key"].startswith("sk-kasu-")
+        assert len(st_c["active_keys"][0]["active_grants"]) >= 1
 
-        # 6. Also test instant mode pool + admin draw-now / delete
+        # 6. Also test instant mode pool (winning NEVER changes Player A's fixed key!) + admin draw-now / delete
         p_inst = (
             await client.post(
                 "/api/distribution/pools",
@@ -410,7 +433,8 @@ async def test_custom_multi_pool_scheduled_lottery_oauth_role_gating_and_timed_d
         )
         assert inst_join.status_code == 200
         assert inst_join.json()["entry"]["status"] == "won"
-        assert inst_join.json()["entry"]["issued_key"].startswith("sk-kasu-")
+        assert inst_join.json()["entry"]["issued_key"] == player_a_fixed_key
+        assert inst_join.json()["status"]["primary_key"] == player_a_fixed_key
         inst_detail = (
             await client.get(
                 f"/api/distribution/pools/{p_inst['id']}", headers=admin_headers
@@ -1450,7 +1474,7 @@ def test_batch4c_p1_1_and_p1_6_frontend_number_step_and_portal_expired_note():
     )
     assert 'step="0.5"' not in lottery_vue
     assert 'step="0.5"' not in dist_vue
-    assert 'min="0.1"' in lottery_vue and 'step="any"' in lottery_vue
+    assert 'min="0"' in lottery_vue and 'step="any"' in lottery_vue
     assert 'min="0.1"' in dist_vue and 'step="any"' in dist_vue
     assert "isModeLocked" in lottery_vue
 
@@ -1458,16 +1482,20 @@ def test_batch4c_p1_1_and_p1_6_frontend_number_step_and_portal_expired_note():
     lottery_chunks = list(assets_dir.glob("LotteryPoolsView-*.js"))
     dist_chunks = list(assets_dir.glob("DistributionView-*.js"))
     assert lottery_chunks and dist_chunks
-    for chunk_file in [*lottery_chunks, *dist_chunks]:
+    for chunk_file in lottery_chunks:
+        chunk_js = chunk_file.read_text(encoding="utf-8")
+        assert 'min:"0.1",step:"0.5"' not in chunk_js
+        assert 'min:"0",step:"any"' in chunk_js
+    for chunk_file in dist_chunks:
         chunk_js = chunk_file.read_text(encoding="utf-8")
         assert 'min:"0.1",step:"0.5"' not in chunk_js
         assert 'min:"0.1",step:"any"' in chunk_js
 
-    portal_html = (
-        repo_root / "src/aistudio_api/static/portal/index.html"
-    ).read_text(encoding="utf-8")
+    portal_html = (repo_root / "src/aistudio_api/static/portal/index.html").read_text(
+        encoding="utf-8"
+    )
     assert "issued_key_active" in portal_html
-    assert "该轮密钥已到期" in portal_html
+    assert "本轮限时奖励已到期" in portal_html
 
 
 @pytest.mark.asyncio
@@ -1849,9 +1877,7 @@ async def test_batch4c_p1_4_and_p1_5_interactions_imagen_empty_and_video_long_ru
             assert r_vid_fail.status_code == 200
             op_fail_name = r_vid_fail.json()["name"]
             await asyncio.gather(*list(media_operations.operation_store._tasks))
-            op_fail_res = await client.get(
-                f"/v1beta/{op_fail_name}", headers=headers
-            )
+            op_fail_res = await client.get(f"/v1beta/{op_fail_name}", headers=headers)
             assert op_fail_res.json()["done"] is True
             assert "error" in op_fail_res.json()
             assert enforcer.active_concurrency_for_key(tok) == 0
@@ -1970,7 +1996,10 @@ async def test_batch4c_p1_6_and_p2_4_pool_mode_lock_after_signup_and_immediate_c
 
         fake_req = MagicMock()
         fake_req.cookies = {"claim_session": session_cookie}
-        fake_req.headers = {"x-forwarded-proto": "https", "host": "pg.kasugano-haruka.com"}
+        fake_req.headers = {
+            "x-forwarded-proto": "https",
+            "host": "pg.kasugano-haruka.com",
+        }
         fake_req.url.scheme = "https"
         fake_req.url.netloc = "pg.kasugano-haruka.com"
 
@@ -1984,10 +2013,12 @@ async def test_batch4c_p1_6_and_p2_4_pool_mode_lock_after_signup_and_immediate_c
         assert st_at_draw["primary_key"] == issued_key
         assert [k["key"] for k in st_at_draw["active_keys"]] == [issued_key]
 
-        # 4. After 1h TTL expires (but still within 48h drawn window): issued_key_active becomes False & primary_key is None!
+        # 4. After 1h TTL expires (within 48h drawn window): pool grant expires (issued_key_active=False), while permanent personal key stays alive!
         st_after_expiry = build_claim_status(fake_req, now_ts=now + 121.0 + 3605.0)
-        assert st_after_expiry["primary_key"] is None
-        assert st_after_expiry["active_keys"] == []
+        assert st_after_expiry["primary_key"] == issued_key
+        assert st_after_expiry["key_disabled"] is False
+        assert [k["key"] for k in st_after_expiry["active_keys"]] == [issued_key]
+        assert st_after_expiry["active_keys"][0]["active_grants"] == []
         expired_pool = next(p for p in st_after_expiry["pools"] if p["id"] == pool_id)
         assert expired_pool["my_entry"]["status"] == "won"
         assert expired_pool["my_entry"]["issued_key_active"] is False
@@ -2015,7 +2046,9 @@ async def test_batch4c_p2_1_and_p2_2_ge_sync_statuses_and_line_aligned_sse_heart
 
         # GE enabled, config file missing -> skipped=True, synced=0
         monkeypatch.setenv("AISTUDIO_GE_BASE_URL", "http://ge.local")
-        r_missing = await client.post("/api/distribution/ge/sync", headers=admin_headers)
+        r_missing = await client.post(
+            "/api/distribution/ge/sync", headers=admin_headers
+        )
         assert r_missing.json()["ok"] is True
         assert r_missing.json()["skipped"] is True
         assert r_missing.json()["synced"] == 0
@@ -2095,3 +2128,840 @@ async def test_batch4c_p2_1_and_p2_2_ge_sync_statuses_and_line_aligned_sse_heart
         assert data_payloads[0]["choices"][0]["delta"]["content"] == "Hello GE!"
         meta = distribution_store.get_managed_token(tok)
         assert meta is not None and meta["used_requests"] == 1
+
+
+# ─── One User, One Fixed Key + Stacked Grants & Quota Management Tests ───
+
+
+@pytest.mark.asyncio
+async def test_one_user_one_fixed_key_zero_default_quota_and_ban_safety(
+    tmp_path, monkeypatch, mock_discovered_models
+):
+    """Verify OAuth & verified users get 1 permanent 0-quota fixed key: /v1/models=200, generation=429, ban=401 & no bypass."""
+    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(tmp_path / "fixed_key_data"))
+    monkeypatch.setattr(settings, "web_password", "admin-fixed")
+    admin_headers = {"Authorization": "Bearer admin-fixed"}
+    now = time.time()
+
+    # Bind VIP Discord role to an identity group to verify initial group auto-matching
+    distribution_store.create_group(
+        group_id="vip_member",
+        name="赞助组",
+        discord_role_ids=["role_sponsor"],
+        allowed_models=["*"],
+    )
+
+    distribution_store.upsert_verified_user(
+        discord_id="300001",
+        username="newbie_tavern",
+        display_name="酒馆萌新",
+        roles=["role_verified"],
+        now_ts=now,
+    )
+    distribution_store.upsert_verified_user(
+        discord_id="300002",
+        username="sponsor_user",
+        display_name="sponsor_user",
+        roles=["role_verified", "role_sponsor"],
+        now_ts=now,
+    )
+    cookie_1 = sign_claim_cookie("claim_session", "300001", now)
+    cookie_2 = sign_claim_cookie("claim_session", "300002", now)
+
+    mock_cli = MagicMock()
+    mock_cli.session = MagicMock(is_ready=False)
+    gen_mock = AsyncMock()
+    monkeypatch.setitem(app.dependency_overrides, get_client, lambda: mock_cli)
+    monkeypatch.setattr("aistudio_api.api.routes_openai._do_generate_content", gen_mock)
+
+    try:
+        async with _client() as client:
+            # 1. Existing verified users visiting /claim/status immediately receive 1 fixed sk-kasu-* key
+            st_1 = (
+                await client.get(
+                    "/claim/status", headers={"Cookie": f"claim_session={cookie_1}"}
+                )
+            ).json()
+            assert st_1["verified"] is True
+            assert st_1["key_disabled"] is False
+            fixed_key_1 = st_1["primary_key"]
+            assert isinstance(fixed_key_1, str) and fixed_key_1.startswith("sk-kasu-")
+
+            # Repeated /claim/status calls are strictly idempotent (exact same key!)
+            st_1_again = (
+                await client.get(
+                    "/claim/status", headers={"Cookie": f"claim_session={cookie_1}"}
+                )
+            ).json()
+            assert st_1_again["primary_key"] == fixed_key_1
+
+            tok_1 = distribution_store.get_managed_token(fixed_key_1)
+            assert tok_1 is not None
+            assert tok_1["source"] == "user"
+            assert tok_1["name"] == "酒馆萌新 (@newbie_tavern)"
+            assert tok_1["group_id"] == "default"
+            assert tok_1["unlimited_quota"] is False
+            assert tok_1["quota_requests"] == 0
+            assert tok_1["model_quotas"] == {}
+            assert tok_1["expires_at"] is None
+
+            st_2 = (
+                await client.get(
+                    "/claim/status", headers={"Cookie": f"claim_session={cookie_2}"}
+                )
+            ).json()
+            tok_2 = distribution_store.get_managed_token(st_2["primary_key"])
+            assert tok_2 is not None
+            assert tok_2["name"] == "@sponsor_user"
+            assert tok_2["group_id"] == "vip_member"
+
+            # 2. Default 0-quota player: /v1/models returns 200 (Tavern connection test green!), generation returns 429!
+            r_models = await client.get(
+                "/v1/models", headers={"Authorization": f"Bearer {fixed_key_1}"}
+            )
+            assert r_models.status_code == 200
+            assert len(r_models.json()["data"]) >= 2
+
+            r_chat_429 = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {fixed_key_1}"},
+                json={
+                    "model": "gemini-3.7-flash",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+            assert r_chat_429.status_code == 429
+            assert r_chat_429.json()["error"]["code"] == "token_quota_exhausted"
+            assert "领卡中心" in r_chat_429.json()["error"]["message"]
+            assert not gen_mock.called
+
+            r_gem_429 = await client.post(
+                "/v1beta/models/gemini-3.7-flash:generateContent",
+                headers={"x-goog-api-key": fixed_key_1},
+                json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            )
+            assert r_gem_429.status_code == 429
+            assert r_gem_429.json()["error"]["reason"] == "token_quota_exhausted"
+            assert not gen_mock.called
+
+            # 3. Ban safety redline: disabling player's key blocks API with 401 and /claim/status NEVER mints a 2nd key!
+            ban_res = await client.put(
+                f"/api/distribution/tokens/{fixed_key_1}",
+                headers=admin_headers,
+                json={"enabled": False},
+            )
+            assert ban_res.status_code == 200 and ban_res.json()["enabled"] is False
+
+            st_banned = (
+                await client.get(
+                    "/claim/status", headers={"Cookie": f"claim_session={cookie_1}"}
+                )
+            ).json()
+            assert st_banned["primary_key"] is None
+            assert st_banned["key_disabled"] is True
+            assert st_banned["active_keys"] == []
+
+            r_models_401 = await client.get(
+                "/v1/models", headers={"Authorization": f"Bearer {fixed_key_1}"}
+            )
+            assert r_models_401.status_code == 401
+
+            # Verify still only 1 user token row in DB for discord_id 300001 and enabled is still False
+            all_tokens = (
+                await client.get("/api/distribution/tokens", headers=admin_headers)
+            ).json()["items"]
+            u1_tokens = [t for t in all_tokens if t["discord_id"] == "300001"]
+            assert len(u1_tokens) == 1
+            assert u1_tokens[0]["key"] == fixed_key_1
+            assert u1_tokens[0]["enabled"] is False
+    finally:
+        app.dependency_overrides.pop(get_client, None)
+
+
+@pytest.mark.asyncio
+async def test_stacked_multi_pool_grants_earliest_expiry_priority_base_quota_protection_and_rotate(
+    tmp_path, monkeypatch, mock_discovered_models
+):
+    """Verify multi-pool stacked grants (PG + GE, timed + permanent ttl=0), earliest-expiry billing, base quota preservation, grant deletion, and key rotation."""
+    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(tmp_path / "stacked_grants_data"))
+    monkeypatch.setattr(settings, "web_password", "admin-stack")
+    monkeypatch.setenv("AISTUDIO_GE_BASE_URL", "http://ge.mock")
+    admin_headers = {"Authorization": "Bearer admin-stack"}
+    now = time.time()
+
+    # Narrow default group to gemini-3.7-flash* so special models (carbon, ge/*) come purely from grants!
+    distribution_store.update_group(
+        "default", {"allowed_models": ["gemini-3.7-flash*"]}
+    )
+
+    distribution_store.upsert_verified_user(
+        discord_id="400001",
+        username="lucky_player",
+        display_name="欧皇坛友",
+        roles=["role_verified"],
+        now_ts=now,
+    )
+    player_cookie = sign_claim_cookie("claim_session", "400001", now)
+
+    orig_async_client = httpx.AsyncClient
+
+    def _mock_ge_upstream(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/models":
+            return httpx.Response(
+                200, json={"data": [{"id": "gemini-2.5-pro", "object": "model"}]}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "ge-ok",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "GE grant ok!"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 3,
+                    "completion_tokens": 3,
+                    "total_tokens": 6,
+                },
+            },
+        )
+
+    monkeypatch.setattr(
+        "aistudio_api.distribution.ge_channel.httpx.AsyncClient",
+        lambda **kw: (
+            orig_async_client(**kw)
+            if "transport" in kw
+            else orig_async_client(transport=httpx.MockTransport(_mock_ge_upstream))
+        ),
+    )
+
+    from aistudio_api.api.response_models import (
+        GeminiCandidateResponse,
+        GeminiContentResponse,
+        GeminiGenerateContentResponse,
+        GeminiPartResponse,
+    )
+
+    valid_pg_resp = GeminiGenerateContentResponse(
+        candidates=[
+            GeminiCandidateResponse(
+                content=GeminiContentResponse(
+                    role="model",
+                    parts=[GeminiPartResponse(text="PG grant ok!")],
+                ),
+                finishReason="STOP",
+                index=0,
+            )
+        ]
+    )
+    mock_cli = MagicMock()
+    mock_cli.session = MagicMock(is_ready=False)
+    monkeypatch.setitem(app.dependency_overrides, get_client, lambda: mock_cli)
+    monkeypatch.setattr(
+        "aistudio_api.api.routes_openai._do_generate_content",
+        AsyncMock(return_value=valid_pg_resp),
+    )
+
+    try:
+        async with _client() as client:
+            st_init = (
+                await client.get(
+                    "/claim/status",
+                    headers={"Cookie": f"claim_session={player_cookie}"},
+                )
+            ).json()
+            fixed_key = st_init["primary_key"]
+            assert isinstance(fixed_key, str) and fixed_key.startswith("sk-kasu-")
+
+            # Admin manually grants 3 permanent base requests on player's fixed key
+            upd_base = await client.put(
+                f"/api/distribution/tokens/{fixed_key}",
+                headers=admin_headers,
+                json={"quota_requests": 3, "unlimited_quota": False},
+            )
+            assert (
+                upd_base.status_code == 200 and upd_base.json()["quota_requests"] == 3
+            )
+
+            # Pool A: Scheduled PG Carbon+Flash pool, 2 requests, expires in 1h
+            pool_a = (
+                await client.post(
+                    "/api/distribution/pools",
+                    headers=admin_headers,
+                    json={
+                        "title": "限时高阶 PG 池",
+                        "mode": "scheduled",
+                        "draw_at": now + 60.0,
+                        "winner_count": 1,
+                        "allowed_models": ["gemini-4-carbon*", "gemini-3.7-flash*"],
+                        "reward_total_requests": 2,
+                        "reward_key_ttl_hours": 1.0,
+                    },
+                )
+            ).json()
+            await client.post(
+                f"/claim/pools/{pool_a['id']}/join",
+                headers={"Cookie": f"claim_session={player_cookie}"},
+            )
+            await client.post(
+                f"/api/distribution/pools/{pool_a['id']}/draw-now",
+                headers=admin_headers,
+            )
+
+            # Pool B: Instant GE+Flash pool, 2 requests, permanent grant (reward_key_ttl_hours=0!)
+            pool_b = (
+                await client.post(
+                    "/api/distribution/pools",
+                    headers=admin_headers,
+                    json={
+                        "title": "永久 GE 叠加池",
+                        "mode": "instant",
+                        "draw_at": now + 600.0,
+                        "winner_count": 1,
+                        "win_probability": 1.0,
+                        "allowed_models": ["ge/*", "gemini-3.7-flash*"],
+                        "reward_total_requests": 2,
+                        "reward_key_ttl_hours": 0,
+                    },
+                )
+            ).json()
+            assert pool_b["reward_key_ttl_hours"] == 0.0
+            join_b = await client.post(
+                f"/claim/pools/{pool_b['id']}/join",
+                headers={"Cookie": f"claim_session={player_cookie}"},
+            )
+            assert join_b.status_code == 200
+            assert join_b.json()["entry"]["issued_key"] == fixed_key
+
+            # Verify key NEVER changed and both grants are active (Pool A first because it expires sooner; Pool B has expires_at=None)
+            tok_snap = distribution_store.get_managed_token(fixed_key)
+            assert tok_snap is not None
+            grants = tok_snap["active_grants"]
+            assert [g["pool_id"] for g in grants] == [pool_a["id"], pool_b["id"]]
+            assert grants[0]["expires_at"] is not None
+            assert grants[1]["expires_at"] is None
+
+            # 1. /v1/models shows union of base (flash) + Pool A (carbon) + Pool B (ge/*)!
+            models_res = await client.get(
+                "/v1/models", headers={"Authorization": f"Bearer {fixed_key}"}
+            )
+            model_ids = [m["id"] for m in models_res.json()["data"]]
+            assert any("flash" in m for m in model_ids)
+            assert any("carbon" in m for m in model_ids)
+            assert "ge/gemini-2.5-pro（不支持工具调用）" in model_ids
+
+            # 2. Calling flash (matched by Pool A, Pool B, AND base) MUST deduct from earliest-expiring Pool A first, touching 0 base quota!
+            r_flash = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {fixed_key}"},
+                json={
+                    "model": "gemini-3.7-flash",
+                    "messages": [{"role": "user", "content": "use earliest grant"}],
+                },
+            )
+            assert r_flash.status_code == 200
+
+            # Calling GE (matched only by Pool B) deducts from Pool B, touching 0 base quota!
+            r_ge = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {fixed_key}"},
+                json={
+                    "model": "ge/gemini-2.5-pro",
+                    "messages": [{"role": "user", "content": "use ge grant"}],
+                },
+            )
+            assert r_ge.status_code == 200
+
+            tok_after_2 = distribution_store.get_managed_token(fixed_key)
+            assert tok_after_2 is not None
+            assert tok_after_2["used_requests"] == 0  # Base quota untouched!
+            g_by_pool = {g["pool_id"]: g for g in tok_after_2["active_grants"]}
+            assert g_by_pool[pool_a["id"]]["used_requests"] == 1
+            assert g_by_pool[pool_b["id"]]["used_requests"] == 1
+
+            # 3. Rotate player's fixed key -> old key returns 401, new key inherits base quota + all grants + lottery_entries!
+            rot_res = await client.post(
+                f"/api/distribution/tokens/{fixed_key}/rotate",
+                headers=admin_headers,
+            )
+            assert rot_res.status_code == 200
+            new_key = rot_res.json()["key"]
+            assert new_key != fixed_key and new_key.startswith("sk-kasu-")
+            assert rot_res.json()["quota_requests"] == 3
+            assert len(rot_res.json()["active_grants"]) == 2
+
+            # Old key is immediately 401
+            assert (
+                await client.get(
+                    "/v1/models", headers={"Authorization": f"Bearer {fixed_key}"}
+                )
+            ).status_code == 401
+
+            # /claim/status and pool entries now return new_key
+            st_rotated = (
+                await client.get(
+                    "/claim/status",
+                    headers={"Cookie": f"claim_session={player_cookie}"},
+                )
+            ).json()
+            assert st_rotated["primary_key"] == new_key
+            assert all(
+                p["my_entry"]["issued_key"] == new_key for p in st_rotated["pools"]
+            )
+
+            # 4. Simulate Pool A expiry (1h + 10s later): key does NOT become 401! Carbon loses access (403), GE & base flash still work!
+            future_ts = time.time() + 3700.0
+            dummy_req = MagicMock()
+            dummy_req.query_params = {}
+            dummy_req.headers = {"authorization": f"Bearer {new_key}"}
+            dummy_req.state = MagicMock(token_policy=None)
+            with pytest.raises(Exception) as exc_carbon:
+                enforcer.acquire_token_lease(
+                    dummy_req, "gemini-4-carbon", now_ts=future_ts
+                )
+            assert getattr(exc_carbon.value, "status_code", None) == 403
+
+            # Exhaust remaining 1 request on Pool B via GE, then next GE call hits 429 while flash falls back to base quota!
+            r_ge_2 = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {new_key}"},
+                json={
+                    "model": "ge/gemini-2.5-pro",
+                    "messages": [{"role": "user", "content": "last ge unit"}],
+                },
+            )
+            assert r_ge_2.status_code == 200
+
+            r_ge_exhausted = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {new_key}"},
+                json={
+                    "model": "ge/gemini-2.5-pro",
+                    "messages": [{"role": "user", "content": "ge exhausted"}],
+                },
+            )
+            assert r_ge_exhausted.status_code == 429
+            assert r_ge_exhausted.json()["error"]["code"] == "token_quota_exhausted"
+
+            # Remove Pool A grant via admin DELETE /api/distribution/grants/{grant_id}, then flash uses base quota!
+            grant_a_id = g_by_pool[pool_a["id"]]["id"]
+            del_grant_res = await client.delete(
+                f"/api/distribution/grants/{grant_a_id}", headers=admin_headers
+            )
+            assert del_grant_res.status_code == 200
+
+            r_base_flash = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {new_key}"},
+                json={
+                    "model": "gemini-3.7-flash",
+                    "messages": [{"role": "user", "content": "use base quota"}],
+                },
+            )
+            assert r_base_flash.status_code == 200
+            tok_final = distribution_store.get_managed_token(new_key)
+            assert tok_final is not None
+            assert tok_final["used_requests"] == 1
+    finally:
+        app.dependency_overrides.pop(get_client, None)
+
+
+def test_ge_sync_excludes_zero_quota_idle_users_and_refreshes_quota_total_zero_on_second_win(
+    tmp_path, monkeypatch
+):
+    """Verify ge-vps/config.json skips 0-quota idle users and writes quota_total=0 (refreshing stale PG entries on 2nd win)."""
+    data_dir = tmp_path / "ge_user_sync_data"
+    ge_cfg_path = tmp_path / "ge-config.json"
+    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("AISTUDIO_GE_BASE_URL", "http://ge.local")
+    monkeypatch.setenv("AISTUDIO_GE_CONFIG_PATH", str(ge_cfg_path))
+
+    now = time.time()
+    # Create 2 idle 0-quota verified players (default group allows "*", so allows_any_ge_model is True, but 0 quota!)
+    for uid, uname in (("500001", "idle_a"), ("500002", "idle_b")):
+        distribution_store.upsert_verified_user(
+            discord_id=uid, username=uname, display_name=uname, now_ts=now
+        )
+        distribution_store.ensure_user_personal_token(
+            discord_id=uid, username=uname, display_name=uname, now_ts=now
+        )
+
+    # Create 1 active player who wins a GE pool
+    distribution_store.upsert_verified_user(
+        discord_id="500003", username="ge_winner", display_name="GE中签者", now_ts=now
+    )
+    winner_tok = distribution_store.ensure_user_personal_token(
+        discord_id="500003", username="ge_winner", display_name="GE中签者", now_ts=now
+    )
+    winner_key = winner_tok["key"]
+
+    # Seed ge-vps/config.json with a stale old entry for winner_key having quota_total=2 and enabled=False
+    ge_cfg_path.write_text(
+        json.dumps(
+            {
+                "port": 8800,
+                "keys": [
+                    {
+                        "name": "GE中签者 (@ge_winner)",
+                        "key": winner_key,
+                        "enabled": False,
+                        "rpm": 1,
+                        "max_concurrency": 1,
+                        "quota_daily": 0,
+                        "quota_total": 2,
+                        "managed_by": "pg",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Before winning any GE grant: 0-quota winner_key is NOT eligible -> removed from ge-vps/config.json!
+    res_idle = ge_channel.sync_keys_to_ge()
+    assert res_idle["ok"] is True and res_idle["synced"] == 0
+    assert json.loads(ge_cfg_path.read_text(encoding="utf-8"))["keys"] == []
+
+    # Re-seed stale quota_total=2 entry, then player wins GE lottery pool -> synced with enabled=True, quota_total=0!
+    ge_cfg_path.write_text(
+        json.dumps(
+            {
+                "port": 8800,
+                "keys": [
+                    {
+                        "name": "stale",
+                        "key": winner_key,
+                        "enabled": False,
+                        "rpm": 1,
+                        "max_concurrency": 1,
+                        "quota_daily": 0,
+                        "quota_total": 2,
+                        "managed_by": "pg",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ge_pool = lottery.create_pool(
+        {
+            "title": "GE 二次中签池",
+            "mode": "instant",
+            "draw_at": now + 600.0,
+            "winner_count": 1,
+            "win_probability": 1.0,
+            "allowed_models": ["ge/*"],
+            "reward_total_requests": 15,
+            "reward_key_ttl_hours": 12.0,
+            "reward_rpm": 4,
+            "reward_max_concurrency": 2,
+        },
+        now_ts=now,
+    )
+    entry = lottery.join_pool(ge_pool["id"], "500003", now_ts=now)
+    assert entry["status"] == "won" and entry["issued_key"] == winner_key
+
+    conf_after = json.loads(ge_cfg_path.read_text(encoding="utf-8"))
+    by_key = {k["key"]: k for k in conf_after["keys"]}
+    assert list(by_key.keys()) == [winner_key]
+    assert by_key[winner_key]["enabled"] is True
+    assert by_key[winner_key]["quota_total"] == 0
+    assert by_key[winner_key]["rpm"] == 4
+    assert by_key[winner_key]["max_concurrency"] == 2
+
+
+@pytest.mark.asyncio
+async def test_db_migration_grant_cases_abcd_concurrency_and_unlimited_toggle(
+    tmp_path, monkeypatch
+):
+    """Verify legacy DB ALTER TABLE migration, grant cases A/B/C/D, concurrent anti-overspend on grants, config.yaml rotate rejection, and unlimited_quota toggle."""
+    data_dir = tmp_path / "migration_and_cases_data"
+    data_dir.mkdir(parents=True)
+    cfg_path = tmp_path / "cfg_rotate.yaml"
+    cfg_path.write_text(
+        yaml.dump(
+            {
+                "api_keys": [
+                    {
+                        "name": "yaml-const",
+                        "key": "sk-yaml-const-001",
+                        "created_at": "2026-01-01 00:00:00",
+                    }
+                ]
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setattr(settings, "web_password", "admin-mig")
+    invalidate_config_cache()
+    distribution_store.reset_cache()
+
+    now = time.time()
+    # 1. Create an OLD-SCHEMA distribution.db (without unlimited_quota column and without token_grants table!)
+    db_file = data_dir / "distribution.db"
+    with sqlite3.connect(db_file) as raw_conn:
+        raw_conn.executescript(
+            """
+            CREATE TABLE identity_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                discord_role_ids_json TEXT NOT NULL DEFAULT '[]',
+                allowed_models_json TEXT NOT NULL DEFAULT '["*"]',
+                rpm_limit INTEGER NOT NULL DEFAULT 0,
+                max_concurrency INTEGER NOT NULL DEFAULT 0,
+                daily_request_limit INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE managed_tokens (
+                key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'admin',
+                pool_id TEXT,
+                discord_id TEXT,
+                group_id TEXT NOT NULL DEFAULT 'default',
+                allowed_models_json TEXT,
+                quota_requests INTEGER NOT NULL DEFAULT 0,
+                used_requests INTEGER NOT NULL DEFAULT 0,
+                model_quotas_json TEXT NOT NULL DEFAULT '{}',
+                used_model_quotas_json TEXT NOT NULL DEFAULT '{}',
+                rpm_limit INTEGER NOT NULL DEFAULT 0,
+                max_concurrency INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                expires_at REAL
+            );
+            CREATE TABLE verified_users (
+                discord_id TEXT PRIMARY KEY,
+                username TEXT,
+                display_name TEXT,
+                roles_json TEXT NOT NULL DEFAULT '[]',
+                verified_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            """
+        )
+        raw_conn.execute(
+            "INSERT INTO managed_tokens VALUES ('sk-kasu-oldadminunlimited001', 'old-admin-unlim', 'admin', NULL, NULL, 'default', NULL, 0, 0, '{}', '{}', 0, 0, 1, ?, NULL)",
+            (now,),
+        )
+        raw_conn.execute(
+            "INSERT INTO managed_tokens VALUES ('sk-kasu-oldadminbucket00002', 'old-admin-bucket', 'admin', NULL, NULL, 'default', NULL, 0, 0, '{\"*carbon*\": 1}', '{}', 0, 0, 1, ?, NULL)",
+            (now,),
+        )
+        raw_conn.execute(
+            "INSERT INTO verified_users VALUES ('600001', 'old_verified', '老认证坛友', '[\"role_verified\"]', ?, ?)",
+            (now, now),
+        )
+        raw_conn.commit()
+
+    # Trigger _initialize_db smooth migration
+    old_unlim = distribution_store.get_managed_token("sk-kasu-oldadminunlimited001")
+    old_bucket = distribution_store.get_managed_token("sk-kasu-oldadminbucket00002")
+    assert old_unlim is not None and old_unlim["unlimited_quota"] is True
+    assert old_bucket is not None and old_bucket["unlimited_quota"] is False
+
+    # Existing verified_users row got auto-provisioned a 0-quota fixed personal key
+    u_tok = distribution_store.ensure_user_personal_token(
+        discord_id="600001", now_ts=now
+    )
+    u_key = u_tok["key"]
+    assert u_tok["unlimited_quota"] is False and u_tok["quota_requests"] == 0
+
+    from aistudio_api.api.response_models import (
+        GeminiCandidateResponse,
+        GeminiContentResponse,
+        GeminiGenerateContentResponse,
+        GeminiPartResponse,
+    )
+
+    valid_resp = GeminiGenerateContentResponse(
+        candidates=[
+            GeminiCandidateResponse(
+                content=GeminiContentResponse(
+                    role="model",
+                    parts=[GeminiPartResponse(text="OK")],
+                ),
+                finishReason="STOP",
+                index=0,
+            )
+        ]
+    )
+    mock_cli = MagicMock()
+    mock_cli.session = MagicMock(is_ready=False)
+    monkeypatch.setitem(app.dependency_overrides, get_client, lambda: mock_cli)
+    monkeypatch.setattr(
+        "aistudio_api.api.routes_openai._do_generate_content",
+        AsyncMock(return_value=valid_resp),
+    )
+
+    admin_headers = {"Authorization": "Bearer admin-mig"}
+    try:
+        async with _client() as client:
+            # 2. Rotating a config.yaml key must be rejected with HTTP 400
+            rot_yaml = await client.post(
+                "/api/distribution/tokens/sk-yaml-const-001/rotate",
+                headers=admin_headers,
+            )
+            assert rot_yaml.status_code == 400
+            assert "config.yaml" in str(rot_yaml.json())
+
+            # 3. Grant Case C (quota_requests=0, model_quotas={"*carbon*": 1}): unmatched flash MUST NOT get free unlimited ride!
+            p_case_c = lottery.create_pool(
+                {
+                    "title": "仅分桶奖励池(Case C)",
+                    "mode": "instant",
+                    "draw_at": now + 600.0,
+                    "winner_count": 1,
+                    "win_probability": 1.0,
+                    "allowed_models": ["*"],
+                    "reward_total_requests": 0,
+                    "reward_model_quotas": {"*carbon*": 1},
+                    "reward_key_ttl_hours": 2.0,
+                },
+                now_ts=now,
+            )
+            lottery.join_pool(p_case_c["id"], "600001", now_ts=now)
+
+            # Flash has no bucket in Case C grant and user has 0 base quota -> 429!
+            r_flash_c = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {u_key}"},
+                json={
+                    "model": "gemini-3.7-flash",
+                    "messages": [{"role": "user", "content": "no free ride"}],
+                },
+            )
+            assert r_flash_c.status_code == 429
+
+            # Carbon matches "*carbon*": 1 -> 1st call 200, 2nd call 429!
+            r_carb_1 = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {u_key}"},
+                json={
+                    "model": "gemini-4-carbon",
+                    "messages": [{"role": "user", "content": "carbon 1"}],
+                },
+            )
+            assert r_carb_1.status_code == 200
+            r_carb_2 = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {u_key}"},
+                json={
+                    "model": "gemini-4-carbon",
+                    "messages": [{"role": "user", "content": "carbon 2"}],
+                },
+            )
+            assert r_carb_2.status_code == 429
+
+            # 4. Concurrent anti-overspend on a 1-request grant (Case B): 2 concurrent requests -> exactly 1 succeeds, 1 gets 429!
+            p_conc = lottery.create_pool(
+                {
+                    "title": "并发防超扣测试池",
+                    "mode": "instant",
+                    "draw_at": now + 600.0,
+                    "winner_count": 1,
+                    "win_probability": 1.0,
+                    "allowed_models": ["gemini-3.7-flash*"],
+                    "reward_total_requests": 1,
+                    "reward_key_ttl_hours": 1.0,
+                },
+                now_ts=now,
+            )
+            lottery.join_pool(p_conc["id"], "600001", now_ts=now)
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _slow_pg(*_a, **_kw):
+                entered.set()
+                await release.wait()
+                return valid_resp
+
+            monkeypatch.setattr(
+                "aistudio_api.api.routes_openai._do_generate_content", _slow_pg
+            )
+            t1 = asyncio.create_task(
+                client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {u_key}"},
+                    json={
+                        "model": "gemini-3.7-flash",
+                        "messages": [{"role": "user", "content": "req 1"}],
+                    },
+                )
+            )
+            await entered.wait()
+            r2 = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {u_key}"},
+                json={
+                    "model": "gemini-3.7-flash",
+                    "messages": [{"role": "user", "content": "req 2 concurrent"}],
+                },
+            )
+            assert r2.status_code == 429
+            assert r2.json()["error"]["code"] == "token_quota_exhausted"
+            release.set()
+            r1 = await t1
+            assert r1.status_code == 200
+
+            # 5. Admin toggles unlimited_quota=True (with model_quotas={"*carbon*": 1}) on player key -> flash unlimited, carbon capped at 1!
+            monkeypatch.setattr(
+                "aistudio_api.api.routes_openai._do_generate_content",
+                AsyncMock(return_value=valid_resp),
+            )
+            upd_unlim = await client.put(
+                f"/api/distribution/tokens/{u_key}",
+                headers=admin_headers,
+                json={
+                    "unlimited_quota": True,
+                    "quota_requests": 0,
+                    "model_quotas": {"*carbon*": 1},
+                },
+            )
+            assert (
+                upd_unlim.status_code == 200
+                and upd_unlim.json()["unlimited_quota"] is True
+            )
+
+            for _ in range(3):
+                rf = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {u_key}"},
+                    json={
+                        "model": "gemini-3.7-flash",
+                        "messages": [{"role": "user", "content": "unlim flash"}],
+                    },
+                )
+                assert rf.status_code == 200
+
+            rc_ok = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {u_key}"},
+                json={
+                    "model": "gemini-4-carbon",
+                    "messages": [{"role": "user", "content": "base carbon 1"}],
+                },
+            )
+            assert rc_ok.status_code == 200
+            rc_cap = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {u_key}"},
+                json={
+                    "model": "gemini-4-carbon",
+                    "messages": [{"role": "user", "content": "base carbon 2"}],
+                },
+            )
+            assert rc_cap.status_code == 429
+    finally:
+        app.dependency_overrides.pop(get_client, None)

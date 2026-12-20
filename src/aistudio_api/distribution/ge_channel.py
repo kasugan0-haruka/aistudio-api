@@ -32,7 +32,13 @@ from .diagnostics import (
     record_error_entry,
     record_failure_slot,
 )
-from .enforcer import LeaseGuard, TokenLease, allows_any_ge_model, extract_token
+from .enforcer import (
+    LeaseGuard,
+    TokenLease,
+    _combine_positive_limit,
+    allows_any_ge_model,
+    extract_token,
+)
 from .store import distribution_store
 
 logger = get_logger("distribution.ge_channel")
@@ -64,8 +70,77 @@ def strip_ge_model(model: str) -> str:
     return raw.removesuffix(GE_NO_TOOL_LABEL).removesuffix("(不支持工具调用)").strip()
 
 
+def _has_available_ge_quota(
+    *,
+    unlimited_quota: bool,
+    quota_requests: int,
+    used_requests: int,
+    model_quotas: dict[str, int],
+    used_model_quotas: dict[str, int],
+) -> bool:
+    if unlimited_quota:
+        if "ge/*" in model_quotas and int(used_model_quotas.get("ge/*", 0)) >= int(
+            model_quotas["ge/*"]
+        ):
+            return any(
+                p.strip().lower().startswith("ge/")
+                and p.strip().lower() != "ge/*"
+                and int(used_model_quotas.get(p, 0)) < int(lim)
+                for p, lim in model_quotas.items()
+            )
+        if "*" in model_quotas and int(used_model_quotas.get("*", 0)) >= int(
+            model_quotas["*"]
+        ):
+            return any(
+                p.strip().lower().startswith("ge/")
+                and int(used_model_quotas.get(p, 0)) < int(lim)
+                for p, lim in model_quotas.items()
+            )
+        return True
+
+    if quota_requests > 0 and not model_quotas:
+        return used_requests < quota_requests
+
+    if quota_requests == 0 and model_quotas:
+        return any(
+            allows_any_ge_model([str(p)])
+            and int(used_model_quotas.get(p, 0)) < int(lim)
+            for p, lim in model_quotas.items()
+        )
+
+    if quota_requests > 0 and model_quotas:
+        if used_requests >= quota_requests:
+            return False
+        if "ge/*" in model_quotas and int(used_model_quotas.get("ge/*", 0)) >= int(
+            model_quotas["ge/*"]
+        ):
+            return any(
+                p.strip().lower().startswith("ge/")
+                and p.strip().lower() != "ge/*"
+                and int(used_model_quotas.get(p, 0)) < int(lim)
+                for p, lim in model_quotas.items()
+            )
+        if "*" in model_quotas and int(used_model_quotas.get("*", 0)) >= int(
+            model_quotas["*"]
+        ):
+            return any(
+                p.strip().lower().startswith("ge/")
+                and int(used_model_quotas.get(p, 0)) < int(lim)
+                for p, lim in model_quotas.items()
+            )
+        return True
+
+    return False
+
+
+def _merge_funding_limits(limits: list[int]) -> int:
+    if not limits or any(v <= 0 for v in limits):
+        return 0
+    return max(limits)
+
+
 def _collect_ge_eligible_keys(now_ts: float | None = None) -> list[dict[str, Any]]:
-    """Collect active permanent `api_keys` and non-expired `managed_tokens` allowed to use `ge/*`."""
+    """Collect active permanent `api_keys` and GE-authorized `managed_tokens` allowed to use `ge/*`."""
     now = time.time() if now_ts is None else now_ts
     eligible: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -89,9 +164,12 @@ def _collect_ge_eligible_keys(now_ts: float | None = None) -> list[dict[str, Any
                 {
                     "key": key_val,
                     "name": str(item.get("name") or "API Key"),
-                    "rpm": int(item.get("rpm_limit") or grp["rpm_limit"] or 0),
-                    "max_concurrency": int(
-                        item.get("max_concurrency") or grp["max_concurrency"] or 0
+                    "rpm": _combine_positive_limit(
+                        int(item.get("rpm_limit") or 0), int(grp["rpm_limit"] or 0)
+                    ),
+                    "max_concurrency": _combine_positive_limit(
+                        int(item.get("max_concurrency") or 0),
+                        int(grp["max_concurrency"] or 0),
                     ),
                     "quota_total": int(item.get("quota_requests") or 0),
                 }
@@ -111,22 +189,79 @@ def _collect_ge_eligible_keys(now_ts: float | None = None) -> list[dict[str, Any
             if not grp["enabled"]:
                 continue
             tok_am = tok.get("allowed_models")
-            effective_am = (
+            base_am = (
                 list(tok_am)
                 if isinstance(tok_am, list) and tok_am
                 else list(grp["allowed_models"])
             )
-            if allows_any_ge_model(effective_am):
+            base_rpm = _combine_positive_limit(
+                int(tok.get("rpm_limit") or 0), int(grp["rpm_limit"] or 0)
+            )
+            base_conc = _combine_positive_limit(
+                int(tok.get("max_concurrency") or 0), int(grp["max_concurrency"] or 0)
+            )
+
+            if tok.get("source") == "user":
+                base_ge_ok = allows_any_ge_model(base_am) and _has_available_ge_quota(
+                    unlimited_quota=bool(tok.get("unlimited_quota")),
+                    quota_requests=int(tok.get("quota_requests") or 0),
+                    used_requests=int(tok.get("used_requests") or 0),
+                    model_quotas=dict(tok.get("model_quotas") or {}),
+                    used_model_quotas=dict(tok.get("used_model_quotas") or {}),
+                )
+                ge_grants = [
+                    g
+                    for g in (tok.get("active_grants") or [])
+                    if (g.get("expires_at") is None or float(g["expires_at"]) > now)
+                    and not g.get("is_exhausted")
+                    and allows_any_ge_model(g.get("allowed_models"))
+                    and _has_available_ge_quota(
+                        unlimited_quota=(
+                            int(g.get("quota_requests") or 0) == 0
+                            and not bool(g.get("model_quotas"))
+                        ),
+                        quota_requests=int(g.get("quota_requests") or 0),
+                        used_requests=int(g.get("used_requests") or 0),
+                        model_quotas=dict(g.get("model_quotas") or {}),
+                        used_model_quotas=dict(g.get("used_model_quotas") or {}),
+                    )
+                ]
+                if not base_ge_ok and not ge_grants:
+                    continue
+
+                rpm_candidates: list[int] = []
+                conc_candidates: list[int] = []
+                if base_ge_ok:
+                    rpm_candidates.append(base_rpm)
+                    conc_candidates.append(base_conc)
+                for g in ge_grants:
+                    rpm_candidates.append(
+                        _combine_positive_limit(base_rpm, int(g.get("rpm_limit") or 0))
+                    )
+                    conc_candidates.append(
+                        _combine_positive_limit(
+                            base_conc, int(g.get("max_concurrency") or 0)
+                        )
+                    )
+                seen.add(key_val)
+                eligible.append(
+                    {
+                        "key": key_val,
+                        "name": str(tok.get("name") or "Player Key"),
+                        "rpm": _merge_funding_limits(rpm_candidates),
+                        "max_concurrency": _merge_funding_limits(conc_candidates),
+                        "quota_total": 0,
+                    }
+                )
+            elif allows_any_ge_model(base_am):
                 seen.add(key_val)
                 eligible.append(
                     {
                         "key": key_val,
                         "name": str(tok.get("name") or "Managed Key"),
-                        "rpm": int(tok.get("rpm_limit") or grp["rpm_limit"] or 0),
-                        "max_concurrency": int(
-                            tok.get("max_concurrency") or grp["max_concurrency"] or 0
-                        ),
-                        "quota_total": int(tok.get("quota_requests") or 0),
+                        "rpm": base_rpm,
+                        "max_concurrency": base_conc,
+                        "quota_total": 0,
                     }
                 )
 
@@ -199,9 +334,9 @@ def sync_keys_to_ge() -> dict[str, Any]:
                 if isinstance(raw_keys, list)
                 else []
             )
-            # Keep unmanaged GE keys + still-active PG-managed keys
+            # Keep unmanaged GE keys + still-active PG-managed keys (copy dicts so in-place updates don't alias existing_list!)
             kept_keys = [
-                k
+                dict(k)
                 for k in existing_list
                 if k.get("managed_by") != "pg" or str(k.get("key") or "") in pg_map
             ]
@@ -238,6 +373,11 @@ def sync_keys_to_ge() -> dict[str, Any]:
                     }
                     kept_keys.append(entry)
                     by_secret[secret] = entry
+                else:
+                    entry["enabled"] = True
+                    entry["rpm"] = int(meta.get("rpm") or 0)
+                    entry["max_concurrency"] = int(meta.get("max_concurrency") or 0)
+                    entry["quota_total"] = int(meta.get("quota_total") or 0)
                 entry["name"] = candidate_name
                 entry["managed_by"] = "pg"
 

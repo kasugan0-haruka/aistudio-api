@@ -26,8 +26,25 @@ export interface CreateGroupPayload {
 
 export type UpdateGroupPayload = Partial<Omit<CreateGroupPayload, 'id'>>
 
-export type TokenSource = 'config' | 'admin' | 'lottery'
+export type TokenSource = 'user' | 'config' | 'admin' | 'lottery'
 export type TokenStorage = 'config_yaml' | 'sqlite'
+
+export interface TokenGrant {
+  id: string
+  discord_id: string
+  pool_id: string | null
+  title: string
+  allowed_models: string[]
+  quota_requests: number
+  used_requests: number
+  model_quotas: Record<string, number>
+  used_model_quotas: Record<string, number>
+  rpm_limit: number
+  max_concurrency: number
+  created_at: number
+  expires_at: number | null
+  is_exhausted: boolean
+}
 
 export interface UnifiedToken {
   key: string
@@ -38,8 +55,11 @@ export interface UnifiedToken {
   pool_id: string | null
   pool_title: string | null
   discord_id: string | null
+  discord_username?: string | null
+  discord_display_name?: string | null
   group_id: string
   allowed_models: string[] | null
+  unlimited_quota: boolean
   quota_requests: number
   used_requests: number
   model_quotas: Record<string, number>
@@ -51,6 +71,7 @@ export interface UnifiedToken {
   created_at_text?: string | null
   expires_at: number | null
   is_expired: boolean
+  active_grants?: TokenGrant[]
 }
 
 export interface CreateTokenPayload {
@@ -58,6 +79,7 @@ export interface CreateTokenPayload {
   key?: string | null
   group_id?: string
   allowed_models?: string[] | null
+  unlimited_quota?: boolean
   quota_requests?: number
   model_quotas?: Record<string, number>
   rpm_limit?: number
@@ -72,6 +94,7 @@ export interface UpdateTokenPayload {
   name?: string
   group_id?: string
   allowed_models?: string[] | null
+  unlimited_quota?: boolean
   quota_requests?: number
   model_quotas?: Record<string, number>
   rpm_limit?: number

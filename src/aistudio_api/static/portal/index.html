@@ -458,6 +458,7 @@ let appStatus = {
   needs_reverify: false,
   base_url: `${location.origin}/v1`,
   primary_key: null,
+  key_disabled: false,
   active_keys: [],
   pools: [],
 };
@@ -509,9 +510,15 @@ function formatRewardSummary(pool) {
     if (Number(lim) > 0) quotaParts.push(`${pat} ${lim} 次`);
   }
   const quotaText = quotaParts.length ? quotaParts.join(' / ') : '不限次数';
-  const ttlHours = Number(pool.reward_key_ttl_hours) || 24;
-  const ttlText = Number.isInteger(ttlHours) ? `${ttlHours}h` : `${ttlHours.toFixed(1)}h`;
-  return `奖励：${modelText} · ${quotaText} · 有效 ${ttlText}`;
+  const hasZeroTtl = pool.reward_key_ttl_hours !== null
+    && pool.reward_key_ttl_hours !== undefined
+    && pool.reward_key_ttl_hours !== ''
+    && Number(pool.reward_key_ttl_hours) === 0;
+  const ttlHours = hasZeroTtl ? 0 : (Number(pool.reward_key_ttl_hours) || 24);
+  const ttlText = ttlHours === 0
+    ? '永久有效'
+    : `有效 ${Number.isInteger(ttlHours) ? `${ttlHours}h` : `${ttlHours.toFixed(1)}h`}`;
+  return `奖励：${modelText} · ${quotaText} · ${ttlText}`;
 }
 
 // ================= 首页 =================
@@ -536,6 +543,10 @@ function renderHome() {
     keyEl.textContent = '点此通过 Discord 验证身份';
     delete keyEl.dataset.value;
     keyEl.dataset.action = 'login';
+  } else if (appStatus.key_disabled) {
+    keyEl.textContent = '当前专属密钥已被停用';
+    delete keyEl.dataset.value;
+    delete keyEl.dataset.action;
   } else if (appStatus.primary_key) {
     // 显示打码后的 Key（防截图/直播泄露），复制的是完整值
     keyEl.textContent = maskKey(appStatus.primary_key);
@@ -789,8 +800,8 @@ function renderEmptyDetail() {
 
 function renderWonResult(pool, freshReveal = false) {
   const entry = pool.my_entry || {};
-  const keyActive = entry.issued_key_active !== false && Boolean(entry.issued_key);
-  const issuedKey = keyActive ? entry.issued_key : '';
+  const keyActive = entry.issued_key_active !== false && Boolean(appStatus.primary_key || entry.issued_key);
+  const issuedKey = keyActive ? (appStatus.primary_key || entry.issued_key) : '';
   drawState.hidden = true;
   result.hidden = false;
   result.replaceChildren();
@@ -800,22 +811,22 @@ function renderWonResult(pool, freshReveal = false) {
   const p = document.createElement('p');
 
   if (!keyActive) {
-    h2.textContent = '本轮曾中签 · 该轮密钥已到期';
-    p.textContent = `该轮密钥已到期，感谢参与，请留意后续开放的新奖池~（${formatRewardSummary(pool)}）`;
+    h2.textContent = '本轮曾中签 · 本轮限时奖励已到期';
+    p.textContent = `本轮限时奖励已到期（你的专属密钥长期有效无需更换），请留意后续开放的新奖池~（${formatRewardSummary(pool)}）`;
     textWrap.append(h2, p);
 
     const expiredBox = document.createElement('div');
     expiredBox.className = 'won-key';
     expiredBox.id = 'won-key';
     expiredBox.style.color = 'var(--ink-3)';
-    expiredBox.textContent = '该轮密钥已到期';
+    expiredBox.textContent = '本轮限时奖励已到期';
 
     result.append(textWrap, expiredBox);
     return;
   }
 
-  h2.textContent = '恭喜中签 ✦';
-  p.textContent = `密钥已同步到首页，可直接一键复制使用。（${formatRewardSummary(pool)}）`;
+  h2.textContent = entry.grant_exhausted ? '恭喜中签 · 本轮奖励额度已用完' : '恭喜中签 ✦';
+  p.textContent = `本轮奖励额度与模型权限已充入你的专属密钥，酒馆无需更换密钥即可直接使用。（${formatRewardSummary(pool)}）`;
   textWrap.append(h2, p);
 
   const keyBox = document.createElement('div');

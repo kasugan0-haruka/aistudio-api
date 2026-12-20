@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
 from aistudio_api.config import settings
-from aistudio_api.distribution import lottery
+from aistudio_api.distribution import enforcer, ge_channel, lottery
 from aistudio_api.distribution.store import distribution_store
 
 router = APIRouter(prefix="/claim", tags=["claim"])
@@ -238,28 +238,11 @@ def _derive_public_v1_base_url(request: Request) -> str:
     return f"{proto}://{host}/v1"
 
 
-def _has_remaining_quota(tok: dict[str, Any]) -> bool:
-    q_req = int(tok.get("quota_requests") or 0)
-    u_req = int(tok.get("used_requests") or 0)
-    if q_req > 0 and u_req >= q_req:
-        return False
-    mq = tok.get("model_quotas")
-    umq = tok.get("used_model_quotas")
-    if isinstance(mq, dict) and mq:
-        used_map = umq if isinstance(umq, dict) else {}
-        positive_buckets = [(pat, int(lim)) for pat, lim in mq.items() if int(lim) > 0]
-        if positive_buckets and all(
-            int(used_map.get(pat) or 0) >= lim for pat, lim in positive_buckets
-        ):
-            return False
-    return True
-
-
 def build_claim_status(
     request: Request, *, now_ts: float | None = None
 ) -> dict[str, Any]:
     now = time.time() if now_ts is None else now_ts
-    # Advance due scheduled draws FIRST so `active_keys` and `primary_key` immediately include newly minted keys!
+    # Advance due scheduled draws FIRST so `active_keys`, `primary_key`, and `pools` reflect due draws immediately!
     lottery.tick_lottery_scheduler(now_ts=now)
     uid = get_session_discord_id(request)
     has_cookie = _COOKIE_SESSION in request.cookies
@@ -276,6 +259,7 @@ def build_claim_status(
 
     active_keys: list[dict[str, Any]] = []
     primary_key: str | None = None
+    key_disabled = False
     user_info: dict[str, str] | None = None
     user_roles: list[str] = []
 
@@ -286,32 +270,42 @@ def build_claim_status(
             "display_name": user_record["display_name"],
         }
         user_roles = list(user_record["roles"])
-        raw_keys = distribution_store.list_user_active_keys(uid, now_ts=now)
-        for item in raw_keys:
-            active_keys.append(
-                {
-                    "key": item["key"],
-                    "masked_key": item["masked_key"],
-                    "name": item["name"],
-                    "pool_id": item["pool_id"],
-                    "pool_title": item["pool_title"],
-                    "allowed_models": item["allowed_models"] or ["*"],
-                    "quota_requests": item["quota_requests"],
-                    "used_requests": item["used_requests"],
-                    "model_quotas": item["model_quotas"],
-                    "used_model_quotas": item["used_model_quotas"],
-                    "rpm_limit": item["rpm_limit"],
-                    "max_concurrency": item["max_concurrency"],
-                    "created_at": item["created_at"],
-                    "expires_at": item["expires_at"],
-                }
-            )
-        for item in raw_keys:
-            if _has_remaining_quota(item):
-                primary_key = str(item["key"])
-                break
-        if primary_key is None and raw_keys:
-            primary_key = str(raw_keys[0]["key"])
+        personal_tok = distribution_store.ensure_user_personal_token(
+            discord_id=uid,
+            username=user_record["username"],
+            display_name=user_record["display_name"],
+            roles=user_roles,
+            now_ts=now,
+        )
+        if personal_tok["enabled"] and not personal_tok["is_expired"]:
+            primary_key = str(personal_tok["key"])
+            key_disabled = False
+            raw_keys = distribution_store.list_user_active_keys(uid, now_ts=now)
+            for item in raw_keys:
+                active_keys.append(
+                    {
+                        "key": item["key"],
+                        "masked_key": item["masked_key"],
+                        "name": item["name"],
+                        "source": item["source"],
+                        "pool_id": item["pool_id"],
+                        "pool_title": item["pool_title"],
+                        "allowed_models": item["allowed_models"] or ["*"],
+                        "unlimited_quota": item["unlimited_quota"],
+                        "quota_requests": item["quota_requests"],
+                        "used_requests": item["used_requests"],
+                        "model_quotas": item["model_quotas"],
+                        "used_model_quotas": item["used_model_quotas"],
+                        "rpm_limit": item["rpm_limit"],
+                        "max_concurrency": item["max_concurrency"],
+                        "created_at": item["created_at"],
+                        "expires_at": item["expires_at"],
+                        "active_grants": item["active_grants"],
+                    }
+                )
+        else:
+            primary_key = None
+            key_disabled = True
 
     pools = lottery.list_public_pools(
         discord_id=uid if verified else None,
@@ -330,6 +324,7 @@ def build_claim_status(
         "base_url": _derive_public_v1_base_url(request),
         "active_keys": active_keys,
         "primary_key": primary_key,
+        "key_disabled": key_disabled,
         "pools": pools,
     }
 
@@ -463,6 +458,16 @@ async def claim_discord_callback(
         display_name=display_name,
         roles=roles_list,
     )
+    personal_tok = distribution_store.ensure_user_personal_token(
+        discord_id=uid,
+        username=username,
+        display_name=display_name,
+        roles=roles_list,
+    )
+    grp = distribution_store.get_group(str(personal_tok.get("group_id") or "default"))
+    eff_am = personal_tok.get("allowed_models") or grp["allowed_models"]
+    if enforcer.allows_any_ge_model(eff_am):
+        ge_channel.sync_keys_to_ge()
     redirect = RedirectResponse("/claim", status_code=302)
     redirect.delete_cookie(_COOKIE_STATE, path="/claim")
     _set_claim_cookie(redirect, request, _COOKIE_SESSION, uid, _SESSION_TTL_SECONDS)
