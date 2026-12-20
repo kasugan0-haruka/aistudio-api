@@ -345,7 +345,7 @@ async def test_first_byte_deadline_includes_headers_and_closes_stream(monkeypatc
             closed.set()
 
     monkeypatch.delenv("AISTUDIO_FIRST_BYTE_TIMEOUT", raising=False)
-    assert _first_byte_timeout("classic") == 90
+    assert _first_byte_timeout("classic") == 900
     monkeypatch.setenv("AISTUDIO_FIRST_BYTE_TIMEOUT", "0.02")
     gateway = StreamingGateway(MagicMock(send_streaming_request=stall))
     with pytest.raises(TransportError, match="first byte"):

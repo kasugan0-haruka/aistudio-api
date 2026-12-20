@@ -67,11 +67,11 @@ def _first_byte_timeout(model: str) -> float | None:
     ):
         return None
     try:
-        seconds = float(os.getenv("AISTUDIO_FIRST_BYTE_TIMEOUT", "90"))
+        seconds = float(os.getenv("AISTUDIO_FIRST_BYTE_TIMEOUT", "900"))
     except ValueError:
-        return 90.0
+        return 900.0
     if not math.isfinite(seconds) or seconds < 0:
-        return 90.0
+        return 900.0
     return seconds or None
 
 
