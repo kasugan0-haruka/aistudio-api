@@ -8,11 +8,15 @@ from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 from anyio import CancelScope
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from aistudio_api.api.responses import to_gemini_parts, to_gemini_usage_metadata
-from aistudio_api.application.error_classifier import classify_gemini_error_payload
+from aistudio_api.application.error_classifier import (
+    EMPTY_OUTPUT_TYPE,
+    classify_gemini_error_payload,
+    is_empty_output_error,
+)
 from aistudio_api.domain.models import CandidatePart, GeneratedImage
 
 if TYPE_CHECKING:
@@ -58,6 +62,34 @@ class RequestStreamingResponse(StreamingResponse):
         )
         self._iterator = content
         self._generation_task = generation_task
+
+    async def stream_response(self, send: Send) -> None:
+        # Starlette normally sends 200 before it even requests the first event.
+        # Prefetch inside the disconnect-aware ASGI lifecycle, including heartbeats.
+        if self.media_type == "text/event-stream":
+            first = await anext(self._iterator, None)
+            if isinstance(first, str) and first.startswith('data: {"error":'):
+                payload = json.loads(first.removeprefix("data: "))
+                if payload["error"].get("type") == EMPTY_OUTPUT_TYPE:
+                    response = JSONResponse(payload, status_code=502)
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": 502,
+                            "headers": response.raw_headers,
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": response.body})
+                    return
+
+            async def frames() -> AsyncGenerator[str | bytes, None]:
+                if first is not None:
+                    yield first
+                async for chunk in self._iterator:
+                    yield chunk
+
+            self.body_iterator = frames()
+        await super().stream_response(send)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
@@ -213,19 +245,10 @@ def format_sse_usage(
 def format_sse_error(exc: Exception) -> str:
     """Format exception into standard Gemini SSE error chunk."""
     code, msg, status_str = classify_gemini_error_payload(exc)
-    return (
-        "data: "
-        + format_sse_json(
-            {
-                "error": {
-                    "code": code,
-                    "message": msg,
-                    "status": status_str,
-                }
-            },
-        )
-        + "\n\n"
-    )
+    error: dict[str, object] = {"code": code, "message": msg, "status": status_str}
+    if is_empty_output_error(exc):
+        error["type"] = EMPTY_OUTPUT_TYPE
+    return "data: " + format_sse_json({"error": error}) + "\n\n"
 
 
 _Event = TypeVar("_Event")

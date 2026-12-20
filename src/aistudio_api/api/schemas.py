@@ -205,6 +205,14 @@ class GeminiVideoConfig(BaseModel):
 
 
 class GeminiGenerationConfig(BaseModel):
+    # Preserve these inputs for channel preflight without changing ordinary wire requests.
+    candidateCount: object = Field(
+        default=None, validation_alias=AliasChoices("candidateCount", "candidate_count")
+    )
+    responseJsonSchema: object = Field(
+        default=None,
+        validation_alias=AliasChoices("responseJsonSchema", "response_json_schema"),
+    )
     stopSequences: list[str] | None = Field(
         default=None, validation_alias=AliasChoices("stopSequences", "stop_sequences")
     )
@@ -273,7 +281,8 @@ class GeminiSafetySetting(BaseModel):
 
 
 class GeminiGenerateContentRequest(BaseModel):
-    contents: list[GeminiContent]
+    type: object = None
+    contents: list[GeminiContent] = Field(default_factory=list)
     systemInstruction: GeminiContent | None = Field(
         default=None,
         validation_alias=AliasChoices("systemInstruction", "system_instruction"),

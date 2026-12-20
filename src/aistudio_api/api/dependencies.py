@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from starlette.requests import HTTPConnection
 
 from aistudio_api.config import settings
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
+from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 from .state import runtime_state
@@ -128,6 +130,23 @@ def get_client() -> AIStudioClient:
             detail={"message": "Client not initialized", "type": "service_unavailable"},
         )
     return runtime_state.client
+
+
+async def get_generation_client(
+    client: AIStudioClient = Depends(get_client),
+) -> AIStudioClient:
+    """Disambiguate real model suffixes on cold start without delaying offline clients."""
+    session = getattr(client, "session", None)
+    if (
+        getattr(session, "is_ready", False) is True
+        and not model_discovery.cached_model_ids()
+    ):
+        try:
+            async with asyncio.timeout(1):
+                await model_discovery.get_models(session=session)
+        except Exception as exc:
+            logger.debug("模型发现暂不可用，按模型名解析: %s", exc)
+    return client
 
 
 def get_account_service():

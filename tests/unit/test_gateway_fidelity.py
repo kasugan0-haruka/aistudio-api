@@ -36,9 +36,16 @@ from aistudio_api.infrastructure.waa.daemon import LocalSignerProcess
 
 
 def chunk(
-    text="", reason=None, *, token=None, usage=None, metadata=None, signature=None
+    text="",
+    reason=None,
+    *,
+    token=None,
+    usage=None,
+    metadata=None,
+    signature=None,
+    thought=None,
 ):
-    part = [None, text, *([None] * 12), signature]
+    part = [thought, text, *([None] * 12), signature]
     candidate = [
         [[part], "model"],
         reason,
@@ -367,7 +374,7 @@ async def test_catalog_and_cached_capabilities(monkeypatch, paid):
     models = svc._parse_raw_models(
         [[row, dual, embedding, ["invalid"], ["models/"], ["models/unknown"]]]
     )
-    assert [m["id"] for m in models] == ["novel", "dual", "unknown"]
+    assert [m["id"] for m in models] == ["novel", "dual", "vector", "unknown"]
     item = models[0]
     assert item["thinkingLevels"] == ["LOW", "MEDIUM", "HIGH", "MINIMAL", "XHIGH"]
     assert item["thinkingLevelCodes"] == [1, 2, 3, 4, 5, 99]
@@ -382,8 +389,7 @@ async def test_catalog_and_cached_capabilities(monkeypatch, paid):
     item["capabilityCodes"] = [25]
     item["thinkingLevels"] = []
     assert not supports_long_output_capability("gemini-4-neon")
-    with pytest.raises(ValueError, match="Unsupported"):
-        parse_thinking_level("LOW", model="novel")
+    assert parse_thinking_level("LOW", model="novel") is None
     monkeypatch.setattr(
         svc, "_fetch_via_http", AsyncMock(side_effect=[models, RuntimeError("offline")])
     )

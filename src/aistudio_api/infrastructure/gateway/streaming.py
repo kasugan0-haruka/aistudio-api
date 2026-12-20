@@ -11,7 +11,6 @@ from contextlib import aclosing
 
 from aistudio_api.domain.errors import (
     EmptyOutputError,
-    RequestError,
     SessionExpiredError,
     TransportError,
     classify_error,
@@ -102,6 +101,8 @@ class StreamingGateway:
             utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             latest_usage: dict[str, object] | None = None
             latest_finish_reason: int | None = None
+            prompt_feedback: dict[str, object] | None = None
+            blocked = False
             latest_continuation_token: str = ""
             latest_response_id: str | None = None
             raw_parts: list[str] = []
@@ -123,6 +124,8 @@ class StreamingGateway:
                 nonlocal \
                     latest_usage, \
                     latest_finish_reason, \
+                    prompt_feedback, \
+                    blocked, \
                     latest_continuation_token, \
                     latest_response_id, \
                     accumulated_text_len, \
@@ -140,8 +143,9 @@ class StreamingGateway:
                     latest_response_id = str(parsed_chunk[WIRE_RESPONSE_ID_INDEX])
                     events.append(("response_id", latest_response_id))
                 candidate = parse_response_chunk(parsed_chunk, grounding=grounding)
+                blocked = blocked or candidate.blocked
                 if candidate.prompt_feedback:
-                    events.append(("prompt_feedback", candidate.prompt_feedback))
+                    prompt_feedback = candidate.prompt_feedback
                 if candidate.continuation_token:
                     latest_continuation_token = candidate.continuation_token
                 if (
@@ -204,8 +208,8 @@ class StreamingGateway:
                             policy_prefix_checked = False
                         if not policy_prefix_checked:
                             if is_upstream_policy_block_text("".join(_acc_parts)):
-                                raise RequestError(
-                                    400, "Upstream prompt blocked by Google policy"
+                                raise EmptyOutputError(
+                                    "Upstream prompt blocked by Google policy"
                                 )
                             if accumulated_text_len >= 512:
                                 policy_prefix_checked = True
@@ -267,12 +271,20 @@ class StreamingGateway:
                     except StopAsyncIteration:
                         break
                     except TimeoutError as exc:
+                        if blocked:
+                            break
                         raise TransportError(
                             "Upstream first byte timeout"
                             if deadline
                             else "Upstream stream timeout"
                         ) from exc
+                    except (TransportError, OSError):
+                        if blocked:
+                            break
+                        raise
                     if event_type == "error":
+                        if blocked:
+                            break
                         err_msg = (
                             str(payload).strip()
                             if payload
@@ -339,9 +351,12 @@ class StreamingGateway:
                         "upstream returned HTML error page on HTTP 200"
                     )
 
+            cumulative_usage = merge_continuation_usage(cumulative_usage, latest_usage)
+            # A parsed refusal is terminal even if the outer array was cut short.
+            if blocked:
+                break
             if not parser.complete:
                 raise TransportError("Truncated or malformed Wire JSON envelope")
-            cumulative_usage = merge_continuation_usage(cumulative_usage, latest_usage)
             next_body = continuation.advance(
                 latest_finish_reason, latest_continuation_token
             )
@@ -355,6 +370,10 @@ class StreamingGateway:
 
         for event in emit_parsed_chunk([], final=True):
             yield event
+        if blocked and not parser.complete:
+            yield ("_blocked_truncation", None)
+        if prompt_feedback:
+            yield ("prompt_feedback", prompt_feedback)
         if metadata := grounding.render():
             yield ("grounding_metadata", metadata)
         yield ("finish_reason", latest_finish_reason)

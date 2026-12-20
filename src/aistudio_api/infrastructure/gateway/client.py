@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from aistudio_api.config import DEFAULT_TEXT_MODEL
 from aistudio_api.domain.errors import (
     EmptyOutputError,
-    RequestError,
     SessionExpiredError,
     TransportError,
     classify_error,
@@ -272,10 +271,12 @@ class AIStudioClient:
                 raise TransportError("upstream returned HTML error page on HTTP 200")
             output = parse_text_output(raw_text, grounding=grounding)
             if is_upstream_policy_block_text(output.text):
-                raise RequestError(400, "Upstream prompt blocked by Google policy")
+                raise EmptyOutputError("Upstream prompt blocked by Google policy")
             merged_output = merge_candidate_output(merged_output, output)
 
             cand = output.candidates[0] if output.candidates else None
+            if cand and cand.blocked:
+                break
             next_body = continuation.advance(
                 cand.raw_finish_reason if cand else None, output.continuation_token
             )

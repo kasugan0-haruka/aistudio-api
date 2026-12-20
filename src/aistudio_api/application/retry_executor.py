@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from aistudio_api.api.state import runtime_state
 from aistudio_api.application import account_orchestrator
 from aistudio_api.application.error_classifier import (
+    EMPTY_OUTPUT_TYPE,
     SHORT_RATE_LIMIT_COOLDOWN_SECONDS,
     active_account_cooldown_remaining,
     clean_upstream_error_message,
@@ -646,7 +647,7 @@ async def handle_attempt_exception(
             exc,
             model=target_model,
             http_status=502,
-            error_type="upstream_error",
+            error_type=EMPTY_OUTPUT_TYPE,
             request_ctx=request_ctx,
             endpoint=endpoint,
             stream=stream,

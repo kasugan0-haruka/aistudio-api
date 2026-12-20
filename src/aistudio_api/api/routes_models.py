@@ -12,6 +12,7 @@ from aistudio_api.api.response_models import (
     GeminiModelListResponse,
     GeminiModelResponse,
 )
+from aistudio_api.application.model_catalog import ModelCatalog
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("routes.models")
@@ -26,7 +27,8 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
     clean_id = raw_id.removeprefix("models/")
     name = f"models/{clean_id}"
     version = str(model_data.get("version") or "001")
-    display_name = str(model_data.get("displayName") or clean_id)
+    base_id = str(model_data.get("baseModelId") or clean_id).removeprefix("models/")
+    display_name = str(model_data.get("displayName") or base_id)
     description = str(model_data.get("description") or f"Google {display_name} model")
     input_tokens = int(str(model_data.get("inputTokenLimit") or 1048576))
     output_tokens = int(
@@ -36,7 +38,9 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
             or 8192
         )
     )
-    raw_methods = model_data.get("supportedGenerationMethods")
+    raw_methods = model_data.get(
+        "supportedGenerationMethods", model_data.get("supported_generation_methods")
+    )
     methods = (
         [str(x) for x in raw_methods]
         if isinstance(raw_methods, list) and raw_methods
@@ -66,6 +70,7 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
     )
     return GeminiModelResponse(
         name=name,
+        baseModelId=base_id,
         version=version,
         displayName=display_name,
         description=description,
@@ -86,7 +91,7 @@ async def list_models(
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     discovered = await model_discovery.get_models(session=session)
-    models = [_to_gemini_model(item) for item in discovered]
+    models = [_to_gemini_model(item) for item in ModelCatalog(discovered)]
     logger.debug("返回模型列表: count=%d", len(models))
     return GeminiModelListResponse(models=models)
 
@@ -99,7 +104,9 @@ async def get_model(
     session = runtime_state.client.session if runtime_state.client else None
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
-    model_info = await model_discovery.get_model_by_id(model_id, session=session)
+    model_info = ModelCatalog(await model_discovery.get_models(session=session)).lookup(
+        model_id
+    )
     if model_info is not None:
         logger.debug("返回模型详情: model=%s", model_id)
         return _to_gemini_model(model_info)

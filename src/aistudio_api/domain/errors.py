@@ -183,6 +183,31 @@ def is_region_restricted_payload(text: str) -> bool:
     )
 
 
+def is_policy_blocked_payload(text: str) -> bool:
+    lower = text.lower().replace("’", "'")
+    if (
+        "verify-account" in lower
+        or is_account_restricted_payload(lower)
+        or is_account_verification_required_payload(lower)
+    ):
+        return False
+    return any(
+        marker in lower
+        for marker in (
+            "prompt blocked",
+            "blocked by google policy",
+            "blocked by our safety",
+            "safety system",
+            "violates our policy",
+            "blocked due to safety",
+            "prohibited use policy",
+            "prompt could not be submitted",
+            "violates google's",
+            "content policy",
+        )
+    )
+
+
 def classify_error(
     status: int,
     body: str,
@@ -193,11 +218,10 @@ def classify_error(
         return SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
     grpc_code, msg = parse_upstream_grpc_error(body)
     clean_msg = msg or body[:200]
-    if (
-        "prompt blocked" in clean_msg.lower()
-        or "blocked by google policy" in clean_msg.lower()
-    ):
-        return RequestError(400, clean_msg)
+    if is_policy_blocked_payload(body if body == clean_msg else f"{clean_msg}\n{body}"):
+        return EmptyOutputError(
+            f"Upstream policy blocked prompt (HTTP {status}): {clean_msg}"
+        )
     if is_region_restricted_payload(clean_msg) or is_region_restricted_payload(body):
         return RegionNotSupportedError(
             f"当前出口节点地区受限 (HTTP {status}): {clean_msg}"
@@ -280,6 +304,7 @@ __all__ = [
     "is_account_verification_required_payload",
     "is_html_payload",
     "is_login_redirect_payload",
+    "is_policy_blocked_payload",
     "is_region_restricted_payload",
     "is_transient_rpc_error",
     "is_transport_error",

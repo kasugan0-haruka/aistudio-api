@@ -10,6 +10,39 @@ from aistudio_api.application.chat_service import normalize_gemini_request
 from aistudio_api.infrastructure.gateway.wire_types import AistudioImageOutputMode
 
 
+@pytest.mark.parametrize("role", ["system", "developer"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        None,
+        {"text": "internal", "thought": True, "thought_signature": "sig"},
+        {"text": "signed", "thoughtSignature": "sig"},
+        {"inlineData": {"mimeType": "image/png", "data": "YQ=="}},
+        {"functionCall": {"name": "get", "args": {}}},
+    ],
+)
+def test_leading_roles_are_promoted_only_when_lossless(role, extra):
+    parts = [{"text": "original"}]
+    contents = [{"role": role, "parts": parts}]
+    if extra:
+        parts.append(extra)
+        contents.append({"role": "user", "parts": [{"text": "query"}]})
+    req = GeminiGenerateContentRequest.model_validate({"contents": contents})
+    result = normalize_gemini_request(req, "gemini-3.8-flash")
+    assert result.system_instruction is None
+    [turn] = result.contents
+    assert turn.role == "user" and turn.parts[0].text == "original"
+    if extra:
+        assert len(turn.parts) == 3 and turn.parts[-1].text == "query"
+        if "text" in extra:
+            assert turn.parts[1].thought_signature == "sig"
+            assert turn.parts[1].thought == bool(extra.get("thought"))
+        elif "functionCall" in extra:
+            assert turn.parts[1].function_call == ("get", {})
+        else:
+            assert turn.parts[1].inline_data
+
+
 def test_normalize_gemini_request_exposes_generation_config_overrides():
     req = GeminiGenerateContentRequest(
         contents=[GeminiContent(role="user", parts=[GeminiPart(text="hello")])],
@@ -233,9 +266,14 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort():
             }
         )
         norm_tc = normalize_gemini_request(req_tc, "models/gemini-3.8-flash")
-        assert norm_tc.generation_config_overrides is None
+        if "thinkingLevel" in empty_tc or "thinkingBudget" in empty_tc:
+            assert norm_tc.generation_config_overrides == {
+                "thinking_config": [1, None, None, 4]
+            }
+        else:
+            assert norm_tc.generation_config_overrides is None
 
-    # 3. Positive or dynamic (-1) thinkingBudget -> [1, budget]
+    # 3. Translate a fixed budget to a level and leave dynamic thinking unset.
     for budget_val in (2048, -1):
         req_budget = GeminiGenerateContentRequest.model_validate(
             {
@@ -244,9 +282,10 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort():
             }
         )
         norm_budget = normalize_gemini_request(req_budget, "models/gemini-3.8-flash")
-        assert norm_budget.generation_config_overrides == {
-            "thinking_config": [1, budget_val]
-        }
+        expected = (
+            {"thinking_config": [1, None, None, 1]} if budget_val == 2048 else None
+        )
+        assert norm_budget.generation_config_overrides == expected
 
     # 4. Top-level reasoning_effort (e.g. "low" -> 1, "xhigh" -> 6)
     req_effort = GeminiGenerateContentRequest.model_validate(

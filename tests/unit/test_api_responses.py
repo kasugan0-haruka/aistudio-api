@@ -12,6 +12,7 @@ from aistudio_api.application.api_service_gemini import (
 )
 from aistudio_api.domain.errors import (
     AuthError,
+    EmptyOutputError,
     RequestError,
     SessionExpiredError,
     TransportError,
@@ -396,7 +397,7 @@ async def test_gemini4_missing_terminal_finish_reason_raises_transport_error(
         async for _ in gateway.stream_chat(request=prep, model="gemini-4-neon"):
             pass
 
-    # 3. StreamingGateway HTTP 200 policy block -> RequestError(400)
+    # 3. StreamingGateway HTTP 200 policy block -> non-retryable empty output
     async def fake_policy_stream(**_kwargs):
         yield ("status", 200)
         chunk = [
@@ -421,12 +422,11 @@ async def test_gemini4_missing_terminal_finish_reason_raises_transport_error(
         )
 
     session.send_streaming_request = fake_policy_stream
-    with pytest.raises(RequestError) as req_exc:
+    with pytest.raises(EmptyOutputError, match="blocked"):
         async for _ in gateway.stream_chat(request=prep, model="gemini-3.8-flash"):
             pass
-    assert req_exc.value.status == 400
 
-    # 4. Non-streaming AIStudioClient HTTP 200 policy block -> RequestError(400)
+    # 4. Non-streaming AIStudioClient HTTP 200 policy block -> non-retryable empty output
     client = AIStudioClient()
     client._session = MagicMock(spec=GatewaySession)
     policy_chunk = [[[[[[None, "The prompt could not be submitted."]], "model"], 1]]]
@@ -436,9 +436,8 @@ async def test_gemini4_missing_terminal_finish_reason_raises_transport_error(
             (")]}'\n" + json.dumps([[policy_chunk]])).encode("utf-8"),
         )
     )
-    with pytest.raises(RequestError) as client_exc:
+    with pytest.raises(EmptyOutputError, match="blocked"):
         await client.generate_content(model="gemini-3.8-flash", prepared=prep)
-    assert client_exc.value.status == 400
 
 
 @pytest.mark.asyncio

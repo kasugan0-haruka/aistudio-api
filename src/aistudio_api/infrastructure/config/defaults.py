@@ -60,6 +60,13 @@ def _minimal_fallback_config() -> dict[str, object]:
                 "rate_limited_drip_extended": 600,
             },
         },
+        "model_catalog": {
+            "expose_base_models": True,
+            "enabled_variants": ["流式", "假流式", "抗截断"],
+            "expose_xhigh": True,
+            "include_models": [],
+            "exclude_models": [],
+        },
         "paid_model_rules": {},
         "tier_quotas": {
             "Free": {"default_limit": 20},
@@ -120,6 +127,7 @@ def get_default_config_sections() -> dict[str, object]:
     """返回内置默认配置的核心可配置区块，供前端重置与表单初始化使用。"""
     defaults = default_config()
     return {
+        "model_catalog": defaults.get("model_catalog", {}),
         "model_defaults": defaults.get("model_defaults", {}),
         "tier_quotas": defaults.get("tier_quotas", {}),
         "paid_model_rules": defaults.get("paid_model_rules", {}),

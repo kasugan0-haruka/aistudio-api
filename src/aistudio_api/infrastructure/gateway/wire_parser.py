@@ -502,6 +502,10 @@ def parse_text_output(
     output = ModelOutput(raw_response=raw)
 
     parts = extract_outer_json(raw)
+    truncated = not parts and raw.rstrip().endswith("]")
+    if truncated:
+        # Only a terminal block can justify accepting a missing outer bracket.
+        parts = extract_outer_json(raw + "]")
     if not parts:
         return output
 
@@ -573,6 +577,9 @@ def parse_text_output(
             merged.safety_ratings = parsed.safety_ratings
         if parsed.continuation_token:
             merged.continuation_token = parsed.continuation_token
+    if truncated and not merged.blocked:
+        return ModelOutput(raw_response=raw)
+    merged.blocked_truncation = truncated
     inline = InlineThought()
     merged.parts = [part for raw_part in merged.parts for part in inline.feed(raw_part)]
     merged.parts.extend(inline.flush())

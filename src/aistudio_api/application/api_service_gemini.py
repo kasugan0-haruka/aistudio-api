@@ -37,12 +37,15 @@ from aistudio_api.application.auth_retry import (
     AUTH_403_MAX_RETRIES,
     Auth403RetryManager,
 )
-from aistudio_api.application.chat_service import normalize_gemini_request
+from aistudio_api.application.chat_service import (
+    NormalizedGeminiRequest,
+    normalize_gemini_request,
+)
 from aistudio_api.application.error_classifier import (
-    BLOCKED_REASONS,
     classify_gemini_error_payload,
     clean_upstream_error_message,
     to_gemini_finish_reason,
+    visible_finish_reason,
 )
 from aistudio_api.application.gemini_count_tokens import (
     handle_gemini_count_tokens as _handle_gemini_count_tokens,
@@ -62,11 +65,14 @@ from aistudio_api.application.retry_context import (
 from aistudio_api.application.retry_executor import (
     handle_attempt_exception as _handle_attempt_exception,
 )
+from aistudio_api.application.structured_antitrunc import (
+    normalize_generation,
+    unwrap_candidate,
+)
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AccountVerificationRequiredError,
     AuthError,
-    EmptyOutputError,
     SessionExpiredError,
     TransportError,
 )
@@ -111,13 +117,27 @@ async def _do_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient,
+    *,
+    preserve_finish_reason: bool = False,
 ) -> GeminiGenerateContentResponse:
+    try:
+        normalized = normalize_generation(req, model_path, normalize_gemini_request)
+    except ValueError as exc:
+        raise HTTPException(400, detail={"message": str(exc)}) from exc
+    return await _generate_normalized(normalized, client, preserve_finish_reason)
+
+
+async def _generate_normalized(
+    normalized: NormalizedGeminiRequest,
+    client: AIStudioClient,
+    preserve_finish_reason: bool,
+) -> GeminiGenerateContentResponse:
+    model_path = normalized.model.removeprefix("models/")
     last_error: Exception | None = None
     auth_manager = Auth403RetryManager()
     max_retries = effective_max_retries()
     total_attempts = max_retries + AUTH_403_MAX_RETRIES
     ordinary_attempt = 0
-    normalized = normalize_gemini_request(req, model_path)
 
     for attempt in range(total_attempts):
         if ordinary_attempt >= max_retries:
@@ -139,7 +159,7 @@ async def _do_generate_content(
             logger.info(
                 "非流式请求: model=%s, 轮数=%d, 尝试=%d/%d",
                 normalized.model,
-                len(req.contents),
+                len(normalized.contents),
                 attempt + 1,
                 total_attempts,
             )
@@ -161,20 +181,21 @@ async def _do_generate_content(
 
             cand = output.candidates[0] if output.candidates else None
             raw_fr = cand.finish_reason if cand else None
-            final_fr = to_gemini_finish_reason(raw_fr)
-            if not cand or (
-                not cand.prompt_feedback
-                and final_fr not in BLOCKED_REASONS
-                and not any(part.visible for part in cand.parts)
-            ):
-                raise EmptyOutputError(
-                    f"Upstream returned no visible output (finish_reason={raw_fr!r})"
-                )
-            if (
-                not cand.prompt_feedback
-                and final_fr not in BLOCKED_REASONS
-                and not is_terminal_wire_finish_reason(raw_fr)
-            ):
+            upstream_fr = to_gemini_finish_reason(raw_fr) if raw_fr is not None else ""
+            feedback = cand.prompt_feedback if cand else None
+            anti = normalized.channel_mode == "anti_truncation"
+            parts = cand.parts if cand else []
+            if normalized.structured_content:
+                parts = unwrap_candidate(parts)
+            final_fr = visible_finish_reason(
+                any(part.visible for part in parts),
+                upstream_fr,
+                feedback,
+                blocked_truncation=bool(cand and cand.blocked_truncation),
+            )
+            assert cand is not None
+            block = (feedback or {}).get("blockReason")
+            if not block and not is_terminal_wire_finish_reason(raw_fr):
                 raise TransportError(
                     f"Non-streaming response ended without a terminal finish_reason (got {raw_fr!r})"
                 )
@@ -189,7 +210,7 @@ async def _do_generate_content(
                 normalized.model,
                 "success",
                 usage=output.usage,
-                finish_reason=final_fr,
+                finish_reason=str(block or upstream_fr),
             )
             record_call_history(
                 endpoint="generateContent",
@@ -200,7 +221,7 @@ async def _do_generate_content(
                 stream=False,
                 duration_ms=(time.perf_counter() - attempt_start) * 1000,
                 usage=output.usage,
-                finish_reason=final_fr,
+                finish_reason=str(block or upstream_fr),
             )
             pt = output.usage.get("prompt_tokens") if output.usage else 0
             ct = output.usage.get("completion_tokens") if output.usage else 0
@@ -212,14 +233,16 @@ async def _do_generate_content(
                 ct,
             )
             return GeminiGenerateContentResponse(
-                promptFeedback=cand.prompt_feedback,
+                promptFeedback=feedback
+                if not anti and (preserve_finish_reason or not block)
+                else None,
                 candidates=[
                     GeminiCandidateResponse(
                         content=GeminiContentResponse(
                             parts=to_gemini_parts(
                                 [
                                     part
-                                    for part in cand.parts
+                                    for part in parts
                                     if normalized.include_thoughts
                                     or not part.is_thought
                                 ],
@@ -227,8 +250,13 @@ async def _do_generate_content(
                                 function_name_map=normalized.function_name_map,
                             ),
                         ),
-                        finishReason=final_fr,
-                        groundingMetadata=cand.grounding_metadata,
+                        finishReason=upstream_fr
+                        if preserve_finish_reason
+                        and not anti
+                        and not cand.blocked_truncation
+                        and upstream_fr
+                        else final_fr,
+                        groundingMetadata=None if anti else cand.grounding_metadata,
                         index=0,
                     )
                 ],
@@ -286,8 +314,11 @@ def _build_gemini_streaming_response(
     client: AIStudioClient,
     req: GeminiGenerateContentRequest,
     model_path: str,
+    preserve_finish_reason: bool = False,
 ) -> StreamingResponse:
     return build_gemini_streaming_response(
+        generate_fn=_generate_normalized,
+        preserve_finish_reason=preserve_finish_reason,
         client=client,
         req=req,
         model_path=model_path,

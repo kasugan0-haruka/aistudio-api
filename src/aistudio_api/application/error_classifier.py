@@ -11,6 +11,7 @@ from aistudio_api.api.state import runtime_state
 from aistudio_api.domain.errors import (
     AistudioError,
     AuthError,
+    EmptyOutputError,
     RegionNotSupportedError,
     RequestError,
     SessionExpiredError,
@@ -20,6 +21,9 @@ from aistudio_api.domain.errors import (
     parse_upstream_grpc_error,
 )
 from aistudio_api.domain.models import BLOCKED_FINISH_CODES
+from aistudio_api.infrastructure.utils.logger import get_logger
+
+logger = get_logger("api.gemini")
 
 SHORT_RATE_LIMIT_COOLDOWN_SECONDS = 600
 
@@ -48,6 +52,52 @@ WIRE_TO_GEMINI_FINISH_REASON: dict[int, str] = {
 BLOCKED_REASONS = frozenset(
     WIRE_TO_GEMINI_FINISH_REASON[code] for code in BLOCKED_FINISH_CODES
 )
+
+
+BLOCKED_FINISH_REASONS = frozenset(
+    {
+        "SAFETY",
+        "PROHIBITED_CONTENT",
+        "BLOCKLIST",
+        "SPII",
+        "RECITATION",
+        "IMAGE_SAFETY",
+    }
+)
+EMPTY_OUTPUT_TYPE = "upstream_empty_or_blocked"
+
+
+def is_empty_output_error(exc: Exception) -> bool:
+    return isinstance(exc, EmptyOutputError) or (
+        isinstance(exc, HTTPException)
+        and isinstance(exc.detail, dict)
+        and exc.detail.get("type") == EMPTY_OUTPUT_TYPE
+    )
+
+
+def visible_finish_reason(
+    has_visible_output: bool,
+    finish_reason: str,
+    feedback: dict[str, object] | None,
+    *,
+    blocked_truncation: bool = False,
+) -> str:
+    """Decide once per completed generation, before emitting any success trailer."""
+    block = (feedback or {}).get("blockReason")
+    if not has_visible_output:
+        reason = (
+            f"blockReason={block}"
+            if block
+            else f"finishReason={finish_reason or 'missing'}"
+        )
+        raise EmptyOutputError(f"Upstream returned no visible output ({reason})")
+    if blocked_truncation or block or finish_reason in BLOCKED_FINISH_REASONS:
+        logger.warning(
+            "Tail blocked after visible output: %s -> converged to STOP",
+            block or finish_reason,
+        )
+        return "STOP"
+    return finish_reason
 
 
 _HTTP_STATUS_MAP = {

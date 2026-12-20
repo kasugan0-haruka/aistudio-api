@@ -227,6 +227,18 @@ class ModelDiscoveryService:
                 return model_info
         return None
 
+    def cached_model_ids(self) -> set[str]:
+        """Return actual IDs and aliases, preserving case for suffix disambiguation."""
+        names: set[str] = set()
+        for row in self._cached_models:
+            names.add(
+                str(row.get("id") or row.get("name") or "").removeprefix("models/")
+            )
+            aliases = row.get("aliases")
+            if isinstance(aliases, list):
+                names.update(str(a).removeprefix("models/") for a in aliases)
+        return names
+
     def get_cached_model_info(self, model_id: str) -> Mapping[str, object] | None:
         """同步查询已缓存的模型元数据（不触发网络请求）。"""
         clean_target = model_id.removeprefix("models/").lower()

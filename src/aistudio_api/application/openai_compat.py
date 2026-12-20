@@ -12,7 +12,13 @@ from typing import Any
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
 from aistudio_api.api.schemas import GeminiGenerateContentRequest
 from aistudio_api.application.chat_content_normalizer import _is_youtube_url
-from aistudio_api.application.error_classifier import BLOCKED_REASONS
+from aistudio_api.application.error_classifier import (
+    BLOCKED_FINISH_REASONS,
+    BLOCKED_REASONS,
+    EMPTY_OUTPUT_TYPE,
+)
+from aistudio_api.application.model_catalog import resolve_generation_target
+from aistudio_api.application.structured_antitrunc import validate_request
 from aistudio_api.infrastructure.gateway.wire_types import (
     MISSING_SIGNATURE,
     decode_wire_base64_bytes,
@@ -114,13 +120,15 @@ def _history_call(call: Obj, names: dict[str, str]) -> Obj:
     }
 
 
-def _history(payload: Obj) -> Obj:
+def _history(payload: Obj, *, preserve_roles: bool = False) -> Obj:
     instructions: list[list[Obj]] = []
     turns: list[Obj] = []
     names: dict[str, str] = {}
     for item in _items(payload.get("messages")):
         msg = _object(item)
         role = msg.get("role")
+        if preserve_roles and role == "model":
+            role = "assistant"
         if role not in ("system", "developer", "user", "assistant", "tool", "function"):
             raise ValueError(f"Unsupported message role: {role}")
         result = role in ("tool", "function")
@@ -156,6 +164,10 @@ def _history(payload: Obj) -> Obj:
             instructions.append(parts)
             continue
         target = "model" if role == "assistant" else "user"
+        if preserve_roles:
+            # Keep the final prefill distinct until request normalization.
+            turns.append({"role": role, "parts": parts})
+            continue
         # Only coalesce like turns. Tool responses need a dedicated user turn.
         if (
             turns
@@ -165,9 +177,9 @@ def _history(payload: Obj) -> Obj:
             turns[-1]["parts"].extend(parts)
         else:
             turns.append({"role": target, "parts": parts})
-    if not turns and instructions:
+    if not turns and instructions and not preserve_roles:
         turns.append({"role": "user", "parts": instructions.pop()})
-    if not turns:
+    if not turns and not preserve_roles:
         raise ValueError("messages must contain at least one non-empty message")
     request: Obj = {"contents": turns}
     if instructions:
@@ -301,6 +313,9 @@ def openai_request_to_gemini(
         **_object(payload.get("google")),
         **payload,
     }
+    anti = resolve_generation_target(model_id).channel_mode == "anti_truncation"
+    if anti:
+        validate_request(options, openai=True)
     generation = _object(
         options.get("generationConfig", options.get("generation_config"))
     ).copy()
@@ -341,8 +356,9 @@ def openai_request_to_gemini(
         generation["thinkingConfig"] = thinking
     return GeminiGenerateContentRequest.model_validate(
         {
-            **_history(payload),
-            **_tools(options),
+            **_history(payload, preserve_roles=anti),
+            **({"type": options.get("type")} if anti else {}),
+            **({} if anti else _tools(options)),
             "generationConfig": generation or None,
             "safetySettings": options.get(
                 "safetySettings", options.get("safety_settings")
@@ -351,7 +367,9 @@ def openai_request_to_gemini(
     )
 
 
-def openai_error(status: int, message: str) -> Obj:
+def openai_error(status: int, message: str, *, empty_output: bool = False) -> Obj:
+    if empty_output:
+        return {"error": {"message": message, "type": EMPTY_OUTPUT_TYPE, "code": 502}}
     kind, code = {
         401: ("authentication_error", "invalid_api_key"),
         403: ("permission_error", "permission_denied"),
@@ -474,7 +492,9 @@ def _usage(metadata: Obj) -> Obj:
 
 
 def _finish(reason: str, calls: int, feedback: Obj) -> str:
-    if reason in BLOCKED_REASONS or feedback.get("blockReason"):
+    if reason in BLOCKED_FINISH_REASONS or feedback.get("blockReason"):
+        return "stop"
+    if reason in BLOCKED_REASONS:
         return "content_filter"
     if reason == "MAX_TOKENS":
         return "length"
@@ -566,7 +586,13 @@ class ChatCompletion:
 
     def convert(self, event: Obj) -> list[Obj]:
         if error := event.get("error"):
-            return [openai_error(error["code"], error["message"])]
+            return [
+                openai_error(
+                    error["code"],
+                    error["message"],
+                    empty_output=error.get("type") == EMPTY_OUTPUT_TYPE,
+                )
+            ]
         candidate = event["candidates"][0]
         parts = _object(candidate.get("content")).get("parts", [])
         message = self._message(parts)

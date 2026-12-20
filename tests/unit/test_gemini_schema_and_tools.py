@@ -4,6 +4,40 @@ from aistudio_api.api.schemas import (
     GeminiGenerateContentRequest,
 )
 from aistudio_api.application.chat_service import normalize_gemini_request
+from aistudio_api.infrastructure.gateway.wire_spec import SchemaIndex
+
+
+def test_tool_preserves_parameter_names_that_are_schema_keywords():
+    names = [
+        "definitions",
+        "$defs",
+        "$schema",
+        "$ref",
+        "title",
+        "default",
+        "properties",
+    ]
+    schema = {
+        "type": "object",
+        "definitions": {"field": {"type": "string"}},
+        "properties": {name: {"$ref": "#/definitions/field"} for name in names},
+        "required": names,
+    }
+    req = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"parts": [{"text": "query"}]}],
+            "tools": [
+                {"functionDeclarations": [{"name": "get", "parameters": schema}]}
+            ],
+        }
+    )
+    result = normalize_gemini_request(req, "gemini-3.8-flash-流式")
+    assert result.tools
+    declarations = result.tools[0][1]
+    assert isinstance(declarations, list)
+    params = declarations[0][2]
+    assert params[SchemaIndex.PROPERTIES] == [[name, [1]] for name in names]
+    assert params[SchemaIndex.REQUIRED] == names
 
 
 def test_normalize_gemini_request_supports_snake_case_function_declarations():
@@ -449,7 +483,7 @@ def test_normalize_gemini_request_enforces_gemini4_thinking_and_cached_content_a
                 "thinking_config"
             ] == [1, None, None, 1]
 
-    # Dynamic thinkingBudget (-1) and XHIGH (wire 6) are allowed on Gemini 4 models
+    # Dynamic budget uses the upstream default on level-only models.
     req_dyn_g4 = GeminiGenerateContentRequest.model_validate(
         {
             "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
@@ -457,7 +491,7 @@ def test_normalize_gemini_request_enforces_gemini4_thinking_and_cached_content_a
         }
     )
     norm_dyn_g4 = normalize_gemini_request(req_dyn_g4, "gemini-4-hydrogen")
-    assert norm_dyn_g4.generation_config_overrides == {"thinking_config": [1, -1]}
+    assert norm_dyn_g4.generation_config_overrides is None
 
     for xhigh_val in ("xhigh", "XHIGH", 6):
         req_xhigh = GeminiGenerateContentRequest.model_validate(

@@ -10,14 +10,14 @@ from fastapi import HTTPException, Response
 
 from aistudio_api.api import routes_openai
 from aistudio_api.api.app import app
-from aistudio_api.application import api_service_gemini as service
+from aistudio_api.application import api_service_gemini as service, gemini_streaming
 from aistudio_api.application.chat_service import normalize_gemini_request
 from aistudio_api.application.openai_compat import (
     openai_annotations,
     openai_request_to_gemini,
 )
 from aistudio_api.config import settings
-from aistudio_api.domain.errors import RequestError, TransportError
+from aistudio_api.domain.errors import EmptyOutputError, RequestError, TransportError
 from aistudio_api.domain.models import (
     Candidate,
     CandidatePart,
@@ -297,7 +297,7 @@ async def test_catalog_alias_auth_and_errors(monkeypatch, api):
     legacy = (await api.get("/models")).json()
     assert (
         legacy["object"] == "list"
-        and len(legacy["data"]) == 1
+        and len(legacy["data"]) == 2
         and len(legacy["models"]) == 2
     )
     monkeypatch.setattr(settings, "api_keys", frozenset({"ok"}))
@@ -526,14 +526,21 @@ async def test_content_filter_preserves_text_without_retries(
     )
     upstream.stream_generate_content = events(("body", body), ("finish_reason", reason))
     res = await api.post(CHAT, json=PAYLOAD)
-    choice = res.json()["choices"][0]
-    assert choice["finish_reason"] == "content_filter" and choice["message"][
-        "content"
-    ] == (body or None)
-    stream = frames(await api.post(CHAT, json={**PAYLOAD, "stream": True}))
-    assert stream[-2]["choices"][0]["finish_reason"] == "content_filter"
+    streamed = await api.post(CHAT, json={**PAYLOAD, "stream": True})
     if body:
+        expected = "content_filter" if reason in (14, 17) else "stop"
+        choice = res.json()["choices"][0]
+        assert (
+            choice["finish_reason"] == expected and choice["message"]["content"] == body
+        )
+        stream = frames(streamed)
+        assert stream[-2]["choices"][0]["finish_reason"] == expected
         assert stream[0]["choices"][0]["delta"]["content"] == body
+    else:
+        for response in (res, streamed):
+            assert response.status_code == 502
+            assert response.json()["error"]["type"] == "upstream_empty_or_blocked"
+            assert response.json()["error"]["code"] == 502
     assert (
         upstream.generate_content.await_count
         == upstream.stream_generate_content.call_count
@@ -549,7 +556,7 @@ async def test_prompt_feedback_without_candidates_and_policy_error(api, upstream
         side_effect=[
             output,
             output,
-            RequestError(400, "Upstream prompt blocked by Google policy"),
+            EmptyOutputError("Upstream prompt blocked by Google policy"),
             HTTPException(429, "throttled", headers={"Retry-After": "9"}),
         ]
     )
@@ -557,15 +564,12 @@ async def test_prompt_feedback_without_candidates_and_policy_error(api, upstream
         "/v1/models/new:generateContent",
         json={"contents": [{"parts": [{"text": "hi"}]}]},
     )
-    assert native.json()["promptFeedback"]["blockReason"] == "PROHIBITED_CONTENT"
-    assert native.json()["candidates"][0]["finishReason"] == "PROHIBITED_CONTENT"
-    assert (await api.post(CHAT, json=PAYLOAD)).json()["choices"][0][
-        "finish_reason"
-    ] == "content_filter"
-    blocked = await api.post(CHAT, json=PAYLOAD)
-    assert (
-        blocked.status_code == 400 and "blocked" in blocked.json()["error"]["message"]
-    )
+    assert native.status_code == 502
+    assert "blockReason=PROHIBITED_CONTENT" in native.json()["error"]["message"]
+    for _ in range(2):
+        blocked = await api.post(CHAT, json=PAYLOAD)
+        assert blocked.status_code == 502
+        assert blocked.json()["error"]["type"] == "upstream_empty_or_blocked"
     limited = await api.post(CHAT, json=PAYLOAD)
     assert (
         limited.status_code == 429
@@ -587,10 +591,20 @@ async def test_empty_or_thinking_only_is_terminal_error(api, upstream, reason):
     )
     res = await api.post(CHAT, json=PAYLOAD)
     assert res.status_code == 502 and "visible" in res.json()["error"]["message"]
-    chunks = frames(await api.post(CHAT, json={**PAYLOAD, "stream": True}))
-    assert "visible" in chunks[-1]["error"]["message"]
+    streamed = await api.post(CHAT, json={**PAYLOAD, "stream": True})
     if reason:
+        assert streamed.status_code == 200
+        chunks = [
+            json.loads(line[6:])
+            for line in streamed.text.splitlines()
+            if line.startswith("data: ")
+        ]
         assert chunks[0]["choices"][0]["delta"]["reasoning_content"] == "draft"
+        assert chunks[-1]["error"]["code"] == 502
+        assert "[DONE]" not in streamed.text
+    else:
+        assert streamed.status_code == 502
+        assert "visible" in streamed.json()["error"]["message"]
     assert (
         upstream.generate_content.await_count
         == upstream.stream_generate_content.call_count
@@ -627,7 +641,10 @@ async def test_204_no_retry_and_late_json_error(monkeypatch, api, upstream):
 
     upstream.generate_content = AsyncMock(side_effect=delayed)
     res = await api.post(CHAT, json=PAYLOAD)
-    assert res.text.startswith("\n") and res.json()["error"]["type"] == "server_error"
+    assert (
+        res.text.startswith("\n")
+        and res.json()["error"]["type"] == "upstream_empty_or_blocked"
+    )
     assert upstream.generate_content.await_count == 1
 
 
@@ -635,7 +652,7 @@ async def test_204_no_retry_and_late_json_error(monkeypatch, api, upstream):
 async def test_asgi_disconnect_closes_generation(monkeypatch, upstream, phase):
     monkeypatch.setattr(routes_openai, "JSON_KEEPALIVE_INTERVAL", 0.01)
     if phase == "heartbeat":
-        monkeypatch.setattr(routes_openai, "SSE_KEEPALIVE_INTERVAL", 0.05)
+        monkeypatch.setattr(gemini_streaming, "SSE_KEEPALIVE_INTERVAL", 0.05)
     closed = asyncio.Event()
     disconnect = asyncio.Event()
 
@@ -718,7 +735,7 @@ async def test_split_inline_thought_trailing_stop_and_unknown_model(api, upstrea
         upstream.generate_content.await_args.kwargs["model"] == "models/future-Orchid"
     )
     choice = res.json()["choices"][0]
-    assert choice["finish_reason"] == "content_filter" and choice["message"] == {
+    assert choice["finish_reason"] == "stop" and choice["message"] == {
         "role": "assistant",
         "content": "answer",
     }

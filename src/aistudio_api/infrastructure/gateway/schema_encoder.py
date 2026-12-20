@@ -7,6 +7,8 @@ import hashlib
 from .wire_spec import JspbArray, SchemaIndex
 
 MAX_PLAYGROUND_FUNCTION_NAME_LEN = 63
+MAX_SCHEMA_DEPTH = 24
+MAX_SCHEMA_NODES = 4096
 
 SCHEMA_TYPE_CODES: dict[str, int] = {
     "string": 1,
@@ -35,47 +37,54 @@ def encode_playground_function_name(
     return short
 
 
-def _resolve_schema_refs(
-    node: object,
-    defs: dict[str, dict[str, object]],
-    seen: frozenset[str] = frozenset(),
-) -> object:
-    """Inline local JSON Schema $ref pointers (#/$defs/... or #/definitions/...)."""
-    if isinstance(node, list):
-        return [_resolve_schema_refs(item, defs, seen) for item in node]
-    if not isinstance(node, dict):
-        return node
-    ref = node.get("$ref")
-    if isinstance(ref, str) and ref.startswith("#/"):
-        parts = ref[2:].split("/")
-        if len(parts) >= 2 and parts[0] in ("$defs", "definitions"):
-            target_key = parts[-1]
-            if target_key in defs and target_key not in seen:
-                merged = dict(defs[target_key])
-                for k, v in node.items():
-                    if k != "$ref":
-                        merged[k] = v
-                return _resolve_schema_refs(merged, defs, seen | {target_key})
-    out: dict[str, object] = {}
-    for k, v in node.items():
-        if k in ("$defs", "definitions"):
-            continue
-        out[k] = _resolve_schema_refs(v, defs, seen)
-    return out
-
-
 def _preprocess_schema(schema: dict[str, object]) -> dict[str, object]:
+    """Bound both ordinary traversal and the expanded tree of local references."""
     defs: dict[str, dict[str, object]] = {}
-    for container_key in ("$defs", "definitions"):
-        raw_defs = schema.get(container_key)
-        if isinstance(raw_defs, dict):
-            for k, v in raw_defs.items():
-                if isinstance(v, dict):
-                    defs[str(k)] = v
-    if not defs:
-        return schema
-    resolved = _resolve_schema_refs(schema, defs)
-    return resolved if isinstance(resolved, dict) else schema
+    for key in ("$defs", "definitions"):
+        raw = schema.get(key)
+        if isinstance(raw, dict):
+            if len(raw) > MAX_SCHEMA_NODES:
+                raise ValueError(f"Schema exceeds {MAX_SCHEMA_NODES} nodes")
+            defs.update({str(k): v for k, v in raw.items() if isinstance(v, dict)})
+
+    nodes = 0
+
+    def visit(
+        node: object, depth: int, seen: frozenset[str], *, properties: bool = False
+    ) -> object:
+        nonlocal nodes
+        nodes += 1
+        if nodes > MAX_SCHEMA_NODES:
+            raise ValueError(f"Schema exceeds {MAX_SCHEMA_NODES} nodes")
+        if depth > MAX_SCHEMA_DEPTH:
+            raise ValueError(f"Schema exceeds maximum depth {MAX_SCHEMA_DEPTH}")
+        if isinstance(node, (list, tuple)):
+            return [visit(item, depth + 1, seen) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if properties:
+            # Every key here is a parameter name, even "$ref" or "definitions".
+            return {k: visit(v, depth + 1, seen) for k, v in node.items()}
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith(("#/$defs/", "#/definitions/")):
+            name = ref.rsplit("/", 1)[-1]
+            if name in defs and name not in seen:
+                if len(defs[name]) > MAX_SCHEMA_NODES or len(node) > MAX_SCHEMA_NODES:
+                    raise ValueError(f"Schema exceeds {MAX_SCHEMA_NODES} nodes")
+                merged = {
+                    **defs[name],
+                    **{k: v for k, v in node.items() if k != "$ref"},
+                }
+                return visit(merged, depth + 1, seen | {name})
+        return {
+            k: visit(v, depth + 1, seen, properties=k == "properties")
+            for k, v in node.items()
+            if k not in ("$defs", "definitions", "$schema")
+        }
+
+    result = visit(schema, 0, frozenset())
+    assert isinstance(result, dict)
+    return result
 
 
 def _resolve_schema_type_code(schema: dict[str, object]) -> tuple[int, str, bool]:
@@ -162,7 +171,7 @@ def _encode_schema_combiners(
     one_of = schema.get("oneOf") or schema.get("one_of")
     if isinstance(one_of, list) and one_of:
         wire[SchemaIndex.ONE_OF] = [
-            encode_schema_to_wire(
+            _encode_schema_to_wire(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
             )
@@ -173,7 +182,7 @@ def _encode_schema_combiners(
     any_of = schema.get("anyOf") or schema.get("any_of")
     if isinstance(any_of, list) and any_of:
         wire[SchemaIndex.ANY_OF] = [
-            encode_schema_to_wire(
+            _encode_schema_to_wire(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
             )
@@ -184,7 +193,7 @@ def _encode_schema_combiners(
     all_of = schema.get("allOf") or schema.get("all_of")
     if isinstance(all_of, list) and all_of:
         wire[SchemaIndex.ALL_OF] = [
-            encode_schema_to_wire(
+            _encode_schema_to_wire(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
             )
@@ -197,7 +206,7 @@ def _encode_schema_combiners(
         if str(not_schema.get("type") or "").strip().lower() == "null":
             wire[SchemaIndex.NULLABLE] = False
         else:
-            wire[SchemaIndex.NOT] = encode_schema_to_wire(
+            wire[SchemaIndex.NOT] = _encode_schema_to_wire(
                 not_schema, include_required=include_required
             )
 
@@ -205,8 +214,14 @@ def _encode_schema_combiners(
 def encode_schema_to_wire(
     schema: dict[str, object], *, include_required: bool = True
 ) -> list[object]:
-    if "$defs" in schema or "definitions" in schema:
-        schema = _preprocess_schema(schema)
+    return _encode_schema_to_wire(
+        _preprocess_schema(schema), include_required=include_required
+    )
+
+
+def _encode_schema_to_wire(
+    schema: dict[str, object], *, include_required: bool
+) -> list[object]:
     type_code, schema_type, is_nullable = _resolve_schema_type_code(schema)
     wire = JspbArray([type_code])
 
@@ -231,12 +246,12 @@ def encode_schema_to_wire(
     items = schema.get("items")
     if schema_type == "array" or items is not None:
         if isinstance(items, dict):
-            wire[SchemaIndex.ITEMS] = encode_schema_to_wire(
+            wire[SchemaIndex.ITEMS] = _encode_schema_to_wire(
                 items,
                 include_required=include_required,
             )
         elif isinstance(items, list) and items and isinstance(items[0], dict):
-            wire[SchemaIndex.ITEMS] = encode_schema_to_wire(
+            wire[SchemaIndex.ITEMS] = _encode_schema_to_wire(
                 items[0],
                 include_required=include_required,
             )
@@ -245,27 +260,26 @@ def encode_schema_to_wire(
 
     raw_properties = schema.get("properties")
     properties_dict: dict[str, object] = (
-        dict(raw_properties) if isinstance(raw_properties, dict) else {}
+        {k: v for k, v in raw_properties.items() if isinstance(v, dict) or v is True}
+        if isinstance(raw_properties, dict)
+        else {}
     )
     required = schema.get("required")
     if include_required and isinstance(required, (list, tuple, set)):
-        req_list = [str(x) for x in required]
-        for req_name in req_list:
-            if req_name not in properties_dict:
-                properties_dict[req_name] = {"type": "string"}
-        wire[SchemaIndex.REQUIRED] = req_list
+        req_list = [k for k in required if isinstance(k, str) and k in properties_dict]
+        if req_list:
+            wire[SchemaIndex.REQUIRED] = req_list
 
     if properties_dict:
         wire[SchemaIndex.PROPERTIES] = [
             [
                 name,
-                encode_schema_to_wire(
+                _encode_schema_to_wire(
                     prop if isinstance(prop, dict) else {},
                     include_required=include_required,
                 ),
             ]
             for name, prop in properties_dict.items()
-            if isinstance(prop, dict) or prop is True
         ]
     min_props = schema.get("minProperties", schema.get("min_properties"))
     if isinstance(min_props, int):

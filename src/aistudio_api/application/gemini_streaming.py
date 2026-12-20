@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from typing import Any
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
+from aistudio_api.api.response_models import GeminiGenerateContentResponse
 from aistudio_api.api.schemas import GeminiGenerateContentRequest
 from aistudio_api.api.sse import (
+    SSE_KEEPALIVE_INTERVAL,
     RequestStreamingResponse,
+    close_generation_task,
     format_sse_error,
     format_sse_event,
+    format_sse_json,
     format_sse_usage,
     iter_events_with_keepalive,
 )
@@ -35,6 +41,7 @@ from aistudio_api.application.chat_service import (
 from aistudio_api.application.error_classifier import (
     BLOCKED_REASONS,
     to_gemini_finish_reason,
+    visible_finish_reason,
 )
 from aistudio_api.application.retry_context import (
     RecordEventFn,
@@ -47,6 +54,10 @@ from aistudio_api.application.retry_context import (
     request_context_snapshot,
 )
 from aistudio_api.application.retry_executor import handle_attempt_exception
+from aistudio_api.application.structured_antitrunc import (
+    normalize_generation,
+    unwrap_events,
+)
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AccountVerificationRequiredError,
@@ -141,6 +152,7 @@ class _ThoughtSignatureBuffer:
 class _StreamAttemptState:
     has_yielded_data: bool = False
     has_visible_output: bool = False
+    blocked_truncation: bool = False
     prompt_feedback: dict[str, object] | None = None
     final_usage: dict[str, object] | None = None
     final_finish_reason: str = ""
@@ -157,12 +169,22 @@ async def _iter_single_stream_attempt(
     state: _StreamAttemptState,
     stream_start_time: float,
 ) -> AsyncGenerator[str, None]:
+    if normalized.structured_content:
+        events = unwrap_events(events)
+    pending_carriers: list[str] = []
     async for event_type, text in events:
         if event_type == "_keepalive":
             yield ": keepalive\n\n"
             continue
+        if event_type == "_blocked_truncation":
+            state.blocked_truncation = True
+            continue
         if event_type == "prompt_feedback" and isinstance(text, dict):
             state.prompt_feedback = text
+            if text.get("blockReason") and not state.has_visible_output:
+                raise EmptyOutputError(
+                    f"Upstream returned no visible output (blockReason={text['blockReason']})"
+                )
             continue
         if not normalized.include_thoughts and (
             event_type in ("thinking", "reasoning_images")
@@ -180,11 +202,32 @@ async def _iter_single_stream_attempt(
             ):
                 state.saw_terminal_finish_reason = True
                 state.final_finish_reason = to_gemini_finish_reason(str(text))
+                if (
+                    state.final_finish_reason in BLOCKED_REASONS
+                    and not state.has_visible_output
+                ):
+                    raise EmptyOutputError(
+                        f"Upstream returned no visible output (finishReason={state.final_finish_reason})"
+                    )
             continue
         if event_type == "response_id":
             state.latest_response_id = str(text)
             continue
         if event_type == "thought_signature":
+            if (
+                not state.has_yielded_data
+                and isinstance(text, ThoughtSignatureEvent)
+                and text.empty_text_carrier
+            ):
+                carrier = format_sse_event(
+                    event_type,
+                    text,
+                    model_version=normalized.model,
+                    response_id=state.latest_response_id,
+                )
+                if carrier:
+                    pending_carriers.append(carrier)
+                continue
             flushed = state.sig_buffer.replace(
                 text,
                 model_version=normalized.model,
@@ -227,7 +270,14 @@ async def _iter_single_stream_attempt(
         if chunk:
             state.sig_buffer.consume()
             if (
-                (event_type == "body" and text)
+                event_type == "body"
+                and not state.has_visible_output
+                and not str(text).strip()
+            ):
+                pending_carriers.append(chunk)
+                continue
+            if (
+                event_type == "body"
                 or (
                     event_type == "tool_calls"
                     and isinstance(text, list)
@@ -255,6 +305,9 @@ async def _iter_single_stream_attempt(
                     state.ttft_ms,
                 )
             state.has_yielded_data = True
+            for carrier in pending_carriers:
+                yield carrier
+            pending_carriers.clear()
             yield chunk
 
     trailing = state.sig_buffer.flush(
@@ -289,7 +342,10 @@ def _record_stream_success(
             normalized.model,
             "success",
             usage=state.final_usage,
-            finish_reason=state.final_finish_reason,
+            finish_reason=str(
+                (state.prompt_feedback or {}).get("blockReason")
+                or state.final_finish_reason
+            ),
         )
         record_call_history(
             endpoint="streamGenerateContent",
@@ -301,7 +357,10 @@ def _record_stream_success(
             duration_ms=elapsed_total_ms,
             ttft_ms=state.ttft_ms,
             usage=state.final_usage,
-            finish_reason=state.final_finish_reason,
+            finish_reason=str(
+                (state.prompt_feedback or {}).get("blockReason")
+                or state.final_finish_reason
+            ),
         )
     pt = state.final_usage.get("prompt_tokens") if state.final_usage else 0
     ct = state.final_usage.get("completion_tokens") if state.final_usage else 0
@@ -316,11 +375,68 @@ def _record_stream_success(
     return target_model
 
 
+def _replay_chunks(response: GeminiGenerateContentResponse) -> Iterator[str]:
+    """Split only textual parts. Keep signatures on the last slice of their carrier."""
+    payload = response.model_dump(mode="json", exclude_none=True)
+    candidate = payload["candidates"][0]
+    parts = candidate["content"].pop("parts")
+    header = {
+        key: payload[key] for key in ("modelVersion", "responseId") if key in payload
+    }
+    step = 24
+    for part in parts:
+        text = part.get("text") or ""
+        for start in range(0, max(1, len(text)), step):
+            delta = part.copy()
+            if text:
+                delta["text"] = text[start : start + step]
+                if start + step < len(text):
+                    delta.pop("thoughtSignature", None)
+            event = {
+                **header,
+                "candidates": [
+                    {"index": 0, "content": {"role": "model", "parts": [delta]}}
+                ],
+            }
+            yield "data: " + format_sse_json(event) + "\n\n"
+    candidate["content"]["parts"] = []
+    yield "data: " + format_sse_json(payload) + "\n\n"
+
+
+GenerateFn = Callable[
+    [NormalizedGeminiRequest, AIStudioClient, bool],
+    Coroutine[Any, Any, GeminiGenerateContentResponse],
+]
+
+
+async def _fake_stream(
+    generate_fn: GenerateFn,
+    normalized: NormalizedGeminiRequest,
+    client: AIStudioClient,
+    preserve_finish_reason: bool,
+) -> AsyncGenerator[str, None]:
+    task = asyncio.create_task(generate_fn(normalized, client, preserve_finish_reason))
+    try:
+        yield ": keepalive\n\n"
+        while not task.done():
+            await asyncio.wait([task], timeout=SSE_KEEPALIVE_INTERVAL)
+            if not task.done():
+                yield ": keepalive\n\n"
+        for frame in _replay_chunks(task.result()):
+            yield frame
+    except Exception as exc:
+        yield format_sse_error(exc)
+    finally:
+        await close_generation_task(task)
+
+
 def build_gemini_streaming_response(
     *,
     client: AIStudioClient,
     req: GeminiGenerateContentRequest,
     model_path: str,
+    generate_fn: GenerateFn,
+    preserve_finish_reason: bool = False,
     ensure_account_fn: Callable[..., object] | None = None,
     switch_account_fn: SwitchAccountFn | None = None,
     record_event_fn: RecordEventFn | None = None,
@@ -337,9 +453,17 @@ def build_gemini_streaming_response(
     handle_exc_fn = handle_exception_fn or handle_attempt_exception
 
     try:
-        normalized = normalize_fn(req, model_path)
+        normalized = normalize_generation(req, model_path, normalize_fn)
     except ValueError as exc:
         raise HTTPException(400, detail={"message": str(exc)}) from exc
+
+    model_path = normalized.model.removeprefix("models/")
+    if normalized.channel_mode == "fake_stream":
+        return RequestStreamingResponse(
+            _fake_stream(generate_fn, normalized, client, preserve_finish_reason),
+            media_type="text/event-stream",
+        )
+    anti = normalized.channel_mode == "anti_truncation"
 
     async def stream_with_retries() -> AsyncGenerator[str, None]:
         request_ctx: SessionContext | None = None
@@ -348,6 +472,7 @@ def build_gemini_streaming_response(
             logger.info("流式请求: model=%s, 轮数=%d", model_path, len(req.contents))
             state = _StreamAttemptState()
             stream_completed = False
+            final_reason = ""
             last_stream_error: Exception | None = None
             auth_manager = Auth403RetryManager()
             max_retries = effective_max_retries()
@@ -387,7 +512,11 @@ def build_gemini_streaming_response(
                         model=normalized.model, prepared=prepared
                     )
                     async with (
-                        aclosing(iter_events_with_keepalive(source)) as events,
+                        aclosing(
+                            iter_events_with_keepalive(
+                                source, interval=SSE_KEEPALIVE_INTERVAL
+                            )
+                        ) as events,
                         aclosing(
                             _iter_single_stream_attempt(
                                 events=events,
@@ -399,15 +528,15 @@ def build_gemini_streaming_response(
                     ):
                         async for chunk in chunks:
                             yield chunk
-                    if (
-                        not state.has_visible_output
-                        and not state.prompt_feedback
-                        and state.final_finish_reason not in BLOCKED_REASONS
-                    ):
-                        raise EmptyOutputError(
-                            f"Upstream returned no visible output (finish_reason={state.final_finish_reason})"
-                        )
-                    if not state.saw_terminal_finish_reason:
+                    final_reason = visible_finish_reason(
+                        state.has_visible_output,
+                        state.final_finish_reason,
+                        state.prompt_feedback,
+                        blocked_truncation=state.blocked_truncation,
+                    )
+                    if not state.saw_terminal_finish_reason and not (
+                        state.prompt_feedback or {}
+                    ).get("blockReason"):
                         raise TransportError(
                             "Stream ended without a terminal finish_reason (incomplete response)"
                         )
@@ -415,8 +544,8 @@ def build_gemini_streaming_response(
                     stream_completed = True
                     break
                 except Exception as exc:
-                    if (
-                        state.prompt_feedback
+                    if not isinstance(exc, EmptyOutputError) and (
+                        (state.prompt_feedback or {}).get("blockReason")
                         or state.final_finish_reason in BLOCKED_REASONS
                     ):
                         raise
@@ -479,8 +608,19 @@ def build_gemini_streaming_response(
             )
             yield format_sse_usage(
                 state.final_usage,
-                finish_reason=state.final_finish_reason,
-                prompt_feedback=state.prompt_feedback,
+                finish_reason=state.final_finish_reason
+                if preserve_finish_reason
+                and not anti
+                and not state.blocked_truncation
+                and state.final_finish_reason
+                else final_reason,
+                prompt_feedback=state.prompt_feedback
+                if not anti
+                and (
+                    preserve_finish_reason
+                    or not (state.prompt_feedback or {}).get("blockReason")
+                )
+                else None,
                 model_version=target_model,
                 response_id=state.latest_response_id,
             )

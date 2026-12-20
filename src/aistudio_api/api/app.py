@@ -21,7 +21,11 @@ from aistudio_api.application.background_tasks import (
     cookie_rotation_loop,
 )
 from aistudio_api.application.call_history import call_history_store
-from aistudio_api.application.error_classifier import classify_gemini_error_payload
+from aistudio_api.application.error_classifier import (
+    EMPTY_OUTPUT_TYPE,
+    classify_gemini_error_payload,
+    is_empty_output_error,
+)
 from aistudio_api.application.openai_compat import openai_error
 from aistudio_api.config import settings
 from aistudio_api.infrastructure.account import account_store as account_store_mod
@@ -169,15 +173,17 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
             _request.url.path,
             msg,
         )
+    empty = is_empty_output_error(exc)
     return JSONResponse(
         status_code=code,
-        content=openai_error(code, msg)
+        content=openai_error(code, msg, empty_output=empty)
         if is_openai_route(_request)
         else {
             "error": {
                 "code": code,
                 "message": msg,
                 "status": status_str,
+                **({"type": EMPTY_OUTPUT_TYPE} if empty else {}),
             }
         },
         headers=getattr(exc, "headers", None),

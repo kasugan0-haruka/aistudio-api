@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from aistudio_api.api.schemas import GeminiGenerationConfig
 from aistudio_api.application.chat_config_normalizer import (
     _normalize_generation_config,
     _normalize_tools_and_config,
@@ -13,8 +14,13 @@ from aistudio_api.application.chat_config_normalizer import (
 from aistudio_api.application.chat_content_normalizer import (
     _is_youtube_url,
     _normalize_contents,
+    _normalize_dialogue,
     _normalize_system_instruction,
     _parse_video_mode,
+)
+from aistudio_api.application.model_catalog import (
+    ChannelMode,
+    resolve_generation_target,
 )
 from aistudio_api.application.request_normalizers import (
     include_thoughts,
@@ -43,8 +49,10 @@ class NormalizedGeminiRequest:
     top_k: int | None = None
     max_tokens: int | None = None
     generation_config_overrides: dict[str, object] | None = None
+    channel_mode: ChannelMode = "default"
     include_thoughts: bool = True
     function_name_map: dict[str, str] = field(default_factory=dict)
+    structured_content: bool = False
 
 
 def normalize_gemini_request(
@@ -53,14 +61,12 @@ def normalize_gemini_request(
     if not req.contents:
         raise ValueError("contents is required")
 
-    model = (
-        requested_model
-        if requested_model.startswith("models/")
-        else f"models/{requested_model}"
-    )
+    target = resolve_generation_target(requested_model)
+    model = f"models/{target.base_model}"
     function_name_map: dict[str, str] = {}
-    contents = _normalize_contents(req.contents, function_name_map)
-    system_instruction = _normalize_system_instruction(req.systemInstruction)
+    contents, system_instruction = _normalize_dialogue(
+        req.contents, req.systemInstruction, function_name_map
+    )
     model_defaults = resolve_model_defaults(model)
 
     cached_content = getattr(req, "cachedContent", None)
@@ -87,6 +93,18 @@ def normalize_gemini_request(
         function_name_map=function_name_map,
     )
     generation_config = req.generationConfig
+    if target.thinking_effort:
+        generation_config = generation_config or GeminiGenerationConfig()
+        current = generation_config.thinkingConfig
+        thinking: dict[str, object] = {"thinkingLevel": target.thinking_effort}
+        if (
+            isinstance(current, dict)
+            and current.get("includeThoughts", current.get("include_thoughts")) is False
+        ):
+            thinking["includeThoughts"] = False
+        generation_config = generation_config.model_copy(
+            update={"thinkingConfig": thinking}
+        )
     generation_config_overrides = _normalize_generation_config(
         generation_config,
         req.reasoningEffort,
@@ -97,11 +115,11 @@ def normalize_gemini_request(
     return NormalizedGeminiRequest(
         model=model,
         contents=contents,
+        channel_mode=target.channel_mode,
         include_thoughts=include_thoughts(
             generation_config.thinkingConfig if generation_config else None,
             (generation_config.reasoningEffort if generation_config else None)
             or req.reasoningEffort,
-            model,
         ),
         system_instruction=system_instruction,
         tools=tools,

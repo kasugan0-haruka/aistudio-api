@@ -11,22 +11,25 @@ from typing import Any, cast
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
-from aistudio_api.api.dependencies import get_client, get_runtime_state
+from aistudio_api.api.dependencies import get_generation_client, get_runtime_state
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
 from aistudio_api.api.routes_models import _to_gemini_model
 from aistudio_api.api.sse import (
-    SSE_KEEPALIVE_INTERVAL,
     RequestStreamingResponse,
     close_generation_task,
     format_sse_json,
-    iter_events_with_keepalive,
 )
 from aistudio_api.api.state import RuntimeState
 from aistudio_api.application.api_service_gemini import (
     _build_gemini_streaming_response,
     _do_generate_content,
 )
-from aistudio_api.application.error_classifier import classify_gemini_error_payload
+from aistudio_api.application.error_classifier import (
+    EMPTY_OUTPUT_TYPE,
+    classify_gemini_error_payload,
+    is_empty_output_error,
+)
+from aistudio_api.application.model_catalog import ModelCatalog
 from aistudio_api.application.openai_compat import (
     ChatCompletion,
     gemini_response_to_openai,
@@ -51,13 +54,6 @@ def is_openai_route(request: Request) -> bool:
     ) or (request.method == "GET" and path.startswith("/v1/models/"))
 
 
-def _supports_chat(item: Mapping[str, Any]) -> bool:
-    methods = item.get("supportedGenerationMethods")
-    return not item.get("interactions_only") and (
-        not methods or "generateContent" in methods
-    )
-
-
 def _model(item: Mapping[str, Any]) -> dict[str, Any]:
     model = _to_gemini_model(item)
     return {
@@ -75,12 +71,13 @@ def _model(item: Mapping[str, Any]) -> dict[str, Any]:
 async def list_models(
     request: Request, state: RuntimeState = Depends(get_runtime_state)
 ):
-    rows = await model_discovery.get_models(
+    discovered = await model_discovery.get_models(
         session=state.client.session if state.client else None
     )
+    rows = list(ModelCatalog(discovered))
     result: dict[str, Any] = {
         "object": "list",
-        "data": [_model(row) for row in rows if _supports_chat(row)],
+        "data": [_model(row) for row in rows],
     }
     if request.url.path == "/models":
         result["models"] = [_to_gemini_model(row) for row in rows]
@@ -89,10 +86,11 @@ async def list_models(
 
 @router.get("/v1/models/{model_id:path}")
 async def get_model(model_id: str, state: RuntimeState = Depends(get_runtime_state)):
-    row = await model_discovery.get_model_by_id(
-        model_id, session=state.client.session if state.client else None
+    rows = await model_discovery.get_models(
+        session=state.client.session if state.client else None
     )
-    if not row or not _supports_chat(row):
+    row = ModelCatalog(rows).lookup(model_id)
+    if not row:
         raise HTTPException(404, "Model not found")
     return _model(row)
 
@@ -100,7 +98,9 @@ async def get_model(model_id: str, state: RuntimeState = Depends(get_runtime_sta
 def _error(exc: Exception) -> JSONResponse:
     code, msg, _ = classify_gemini_error_payload(exc)
     return JSONResponse(
-        openai_error(code, msg), status_code=code, headers=getattr(exc, "headers", None)
+        openai_error(code, msg, empty_output=is_empty_output_error(exc)),
+        status_code=code,
+        headers=getattr(exc, "headers", None),
     )
 
 
@@ -108,21 +108,18 @@ async def _stream(
     source: AsyncGenerator[str, None], model: str, include_usage: bool
 ) -> AsyncGenerator[str, None]:
     converter = ChatCompletion(model, stream=True, include_usage=include_usage)
-    # The internal Gemini formatter yields one complete SSE frame at a time.
-    async with aclosing(
-        iter_events_with_keepalive(source, interval=SSE_KEEPALIVE_INTERVAL)
-    ) as frames:
+    # Both Gemini streaming modes already emit keepalives.
+    async with aclosing(source) as frames:
         try:
             async for frame in frames:
-                if isinstance(frame, tuple):
-                    yield ": keepalive\n\n"
-                    continue
                 if frame.startswith(":"):
                     yield frame
                     continue
                 event = json.loads(frame.removeprefix("data: "))
                 for chunk in converter.convert(event):
                     yield "data: " + format_sse_json(chunk) + "\n\n"
+                if event.get("error", {}).get("type") == EMPTY_OUTPUT_TYPE:
+                    return
         except Exception as exc:
             code, msg, _ = classify_gemini_error_payload(exc)
             yield "data: " + format_sse_json(openai_error(code, msg)) + "\n\n"
@@ -157,7 +154,7 @@ async def _disconnect(request: Request) -> None:
 async def chat_completions(
     request: Request,
     payload: dict[str, Any],
-    client: AIStudioClient = Depends(get_client),
+    client: AIStudioClient = Depends(get_generation_client),
 ) -> Response:
     try:
         model = resolve_model_id(payload.get("model"))
@@ -169,14 +166,16 @@ async def chat_completions(
                 or opts.get("include_usage", True) is not False
             )
             upstream = _build_gemini_streaming_response(
-                client=client, req=req, model_path=model
+                client=client, req=req, model_path=model, preserve_finish_reason=True
             )
             source = cast(AsyncGenerator[str, None], upstream.body_iterator)
             return RequestStreamingResponse(
                 _stream(source, model, usage), media_type="text/event-stream"
             )
 
-        task = asyncio.create_task(_do_generate_content(model, req, client))
+        task = asyncio.create_task(
+            _do_generate_content(model, req, client, preserve_finish_reason=True)
+        )
         watcher = asyncio.create_task(_disconnect(request))
         try:
             done, _ = await asyncio.wait(

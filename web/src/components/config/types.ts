@@ -110,7 +110,16 @@ export interface RotatorConfig {
   cooldowns?: RotatorCooldownsConfig
 }
 
+export interface ModelCatalogConfig {
+  expose_base_models?: boolean
+  enabled_variants?: string[]
+  expose_xhigh?: boolean
+  include_models?: string[]
+  exclude_models?: string[]
+}
+
 export interface SystemConfigDefaults {
+  model_catalog?: ModelCatalogConfig
   model_defaults?: ModelDefaultsConfig
   tier_quotas?: TierQuotasConfig
   paid_model_rules?: PaidModelRulesConfig
@@ -141,6 +150,7 @@ export interface ParsedConfigYaml {
   api_keys?: (ApiKeyConfigItem | string)[]
   logging?: LoggingConfig
   account_presets?: AccountPresetConfigItem[]
+  model_catalog?: ModelCatalogConfig
   model_defaults?: ModelDefaultsConfig
   tier_quotas?: TierQuotasConfig
   paid_model_rules?: PaidModelRulesConfig

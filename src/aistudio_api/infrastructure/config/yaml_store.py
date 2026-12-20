@@ -19,7 +19,7 @@ from .api_key_store import (
     get_configured_api_keys,
     update_configured_api_key_name,
 )
-from .config_validator import validate_config_sections
+from .config_validator import normalize_model_catalog, validate_config_sections
 from .defaults import default_config, get_default_config_sections
 from .tier_quota_resolver import (
     TierQuotaLimits,
@@ -35,6 +35,7 @@ __all__ = [
     "get_configured_api_key_items",
     "get_configured_api_keys",
     "get_configured_logging_settings",
+    "get_configured_model_catalog",
     "get_configured_paid_model_rules",
     "get_configured_presets",
     "get_configured_rotator_settings",
@@ -97,13 +98,14 @@ def load_yaml_config(config_path: Path) -> dict[str, object]:
         def_config = default_config()
         merged: dict[str, object] = dict(def_config)
         merged.update(loaded)
-        for section_key in ("model_defaults", "logging"):
+        for section_key in ("model_defaults", "model_catalog", "logging"):
             def_sec = def_config.get(section_key)
             load_sec = loaded.get(section_key)
             if isinstance(def_sec, dict) and isinstance(load_sec, dict):
                 sec_merged = dict(def_sec)
                 sec_merged.update(load_sec)
                 merged[section_key] = sec_merged
+        merged["model_catalog"] = normalize_model_catalog(merged.get("model_catalog"))
         def_rot = def_config.get("rotator")
         load_rot = loaded.get("rotator")
         if isinstance(def_rot, dict) and isinstance(load_rot, dict):
@@ -255,6 +257,13 @@ def get_configured_rotator_settings(
         return raw_rotator
     def_rotator = default_config().get("rotator")
     return def_rotator if isinstance(def_rotator, dict) else {}
+
+
+def get_configured_model_catalog(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    catalog = load_yaml_config(resolve_config_file(config_path))["model_catalog"]
+    return catalog if isinstance(catalog, dict) else {}
 
 
 def get_configured_paid_model_rules(

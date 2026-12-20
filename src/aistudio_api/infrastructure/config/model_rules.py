@@ -42,18 +42,44 @@ def is_gemini4_model(model: str | None) -> bool:
     return bool(_GEMINI4_MODEL_RE.match(model.strip()))
 
 
-def supports_thinking_level(model: str | None, level: str) -> bool:
+def thinking_capabilities(model: str | None) -> tuple[bool, tuple[str, ...]]:
+    """Return budget support and ordered levels. The two wire modes are exclusive."""
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     info = model_discovery.get_cached_model_info(model) if model else None
+    levels = ("NONE", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
     if info is not None:
-        levels = info.get("thinkingLevels")
-        if isinstance(levels, list) and levels:
-            return level in levels
-        codes = info.get("capabilityCodes")
-        if isinstance(codes, list):
-            return 52 in codes and level in ("LOW", "MEDIUM", "HIGH")
-    return level != "MINIMAL" or not is_gemini4_model(model)
+        codes = info.get("capabilityCodes", info.get("capability_codes"))
+        raw = info.get("thinkingLevels", info.get("thinking_levels"))
+        if isinstance(codes, (list, tuple)) and codes:
+            if 52 not in codes and 35 in codes:
+                return True, ()
+            if not any(code in codes for code in (25, 52)):
+                return False, ()
+        if isinstance(raw, (list, tuple)) and raw:
+            supported = {str(item).upper() for item in raw}
+            return False, tuple(name for name in levels if name in supported)
+        if isinstance(codes, (list, tuple)) and codes:
+            return False, levels[2:5] if 52 in codes else ()
+    name = normalize_model_name(
+        str((info or {}).get("id") or (info or {}).get("name") or model or "")
+    )
+    if name.startswith("gemini-2.5"):
+        return True, ()
+    if name.startswith(("gemma-", "gemini-1.", "gemini-2.0")):
+        return False, ()
+    if _GEMINI4_MODEL_RE.match(name):
+        return False, levels[2:] if is_neon_model(name) or is_hydrogen_model(
+            name
+        ) else levels[2:5]
+    if name.startswith("gemini-3"):
+        return False, levels[2:5] if "pro" in name else levels[1:5]
+    # Unknown model without metadata: keep the existing permissive level mapping.
+    return False, levels
+
+
+def supports_thinking_level(model: str | None, level: str) -> bool:
+    return level.upper() in thinking_capabilities(model)[1]
 
 
 def matches_model_rule(

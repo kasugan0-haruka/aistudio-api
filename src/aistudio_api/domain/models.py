@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-BLOCKED_FINISH_CODES = frozenset({3,4,7,8,9,11,14,17})
+BLOCKED_FINISH_CODES = frozenset({3, 4, 7, 8, 9, 11, 14, 17})
 
 
 @dataclass
@@ -29,7 +29,10 @@ class CandidatePart:
 
     @property
     def is_thought(self) -> bool:
-        return self.thought or self.kind in ("thinking", "reasoning_image")
+        # A callable action is client output even when the upstream part carries a thought flag.
+        return self.kind != "function_call" and (
+            self.thought or self.kind in ("thinking", "reasoning_image")
+        )
 
     @property
     def visible(self) -> bool:
@@ -37,7 +40,7 @@ class CandidatePart:
             return False
         payload = self.payload or {}
         return bool(
-            (self.kind == "text" and self.text)
+            (self.kind == "text" and self.text.strip())
             or (self.kind == "function_call" and valid_function_call(payload))
             or (self.kind == "image" and self.image and self.image.data)
             or (
@@ -102,6 +105,7 @@ class Candidate:
     finish_message: str = ""
     safety_ratings: list[dict[str, object]] = field(default_factory=list)
     continuation_token: str = ""
+    blocked_truncation: bool = False
 
     def __post_init__(self) -> None:
         if self.parts:
@@ -170,6 +174,14 @@ class Candidate:
                     )
                 )
         self.parts = built
+
+    @property
+    def blocked(self) -> bool:
+        return bool(
+            (self.prompt_feedback or {}).get("blockReason")
+            or self.finish_reason in BLOCKED_FINISH_CODES
+            or self.raw_finish_reason in BLOCKED_FINISH_CODES
+        )
 
     @property
     def has_content(self) -> bool:

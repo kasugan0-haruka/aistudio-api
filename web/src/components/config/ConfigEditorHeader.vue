@@ -4,6 +4,7 @@ import type { EditorTab } from './useConfigYaml.ts'
 import Button from '@/components/ui/Button.vue'
 import {
   FileCode,
+  ListChecks,
   SlidersHorizontal,
   Save,
   RotateCcw,
@@ -31,6 +32,7 @@ const TABS: { key: EditorTab; label: string; icon: Component }[] = [
   { key: 'paid', label: '付费准入', icon: ShieldCheck },
   { key: 'rotator', label: '调度策略', icon: Repeat },
   { key: 'models', label: '模型规则', icon: SlidersHorizontal },
+  { key: 'catalog', label: '下发模型目录', icon: ListChecks },
   { key: 'yaml', label: 'YAML 源码', icon: FileCode },
 ]
 </script>

@@ -153,6 +153,7 @@ class StatsResponse(BaseModel):
 
 class GeminiModelResponse(BaseModel):
     name: str
+    baseModelId: str | None = None
     version: str | None = "001"
     displayName: str | None = None
     description: str | None = None

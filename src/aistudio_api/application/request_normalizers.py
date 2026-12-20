@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from aistudio_api.infrastructure.config import is_gemini4_model
-from aistudio_api.infrastructure.config.model_rules import supports_thinking_level
+from aistudio_api.application.model_catalog import resolve_generation_target
+from aistudio_api.infrastructure.config.model_rules import (
+    normalize_model_name,
+    thinking_capabilities,
+)
+from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from aistudio_api.infrastructure.gateway.wire_spec import JspbArray
 from aistudio_api.infrastructure.gateway.wire_types import (
     AistudioImageOutputMode,
@@ -17,13 +21,15 @@ if TYPE_CHECKING:
     from aistudio_api.api.schemas import GeminiTool
 
 
-_REASONING_EFFORT_TO_LEVEL: dict[str, ThinkingLevel] = {
-    "MINIMAL": ThinkingLevel.MINIMAL,
-    "LOW": ThinkingLevel.LOW,
-    "MEDIUM": ThinkingLevel.MEDIUM,
-    "HIGH": ThinkingLevel.HIGH,
-    "XHIGH": ThinkingLevel.XHIGH,
+_LEVEL_BUDGETS = {
+    "NONE": 0,
+    "MINIMAL": 1024,
+    "LOW": 2048,
+    "MEDIUM": 8192,
+    "HIGH": 24576,
+    "XHIGH": 32768,
 }
+_LEVEL_ORDER = tuple(_LEVEL_BUDGETS)
 
 _IMAGE_BACKGROUND_MAP: dict[str, int] = {
     "auto": 1,
@@ -196,75 +202,66 @@ def normalize_gemini_video_config(
 _DISABLED = {"NONE", "OFF", "DISABLE", "DISABLED", "0"}
 
 
-def minimum_thinking_level(model: str | None) -> ThinkingLevel | None:
-    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
-
-    info = model_discovery.get_cached_model_info(model) if model else None
-    levels = (info or {}).get("thinkingLevels")
-    if isinstance(levels, list):
-        for name, level in _REASONING_EFFORT_TO_LEVEL.items():
-            if name in levels:
-                return level
-    return ThinkingLevel.LOW if is_gemini4_model(model) else None
-
-
-def include_thoughts(value: object, effort: object, model: str) -> bool:
+def include_thoughts(value: object, effort: object) -> bool:
     if isinstance(value, list):
-        disabled = value[:1] == [0] or value[1:2] == [0]
-    else:
-        config = value if isinstance(value, dict) else {}
-        if config.get("includeThoughts", config.get("include_thoughts")) is False:
-            return False
-        level = config.get(
-            "thinkingLevel", config.get("thinking_level", config.get("level", effort))
-        )
-        budget = config.get(
-            "thinkingBudget", config.get("thinking_budget", config.get("budget"))
-        )
-        disabled = (
-            (level is not None and str(level).strip().upper() in _DISABLED)
-            or str(budget) == "0"
-            or str(config.get("mode")) == "0"
-        )
-    return not disabled or minimum_thinking_level(model) is None
+        return value[:1] != [0] and value[1:2] != [0]
+    config = value if isinstance(value, dict) else {}
+    if config.get("includeThoughts", config.get("include_thoughts")) is False:
+        return False
+    level = config.get(
+        "thinkingLevel", config.get("thinking_level", config.get("level", effort))
+    )
+    budget = config.get(
+        "thinkingBudget", config.get("thinking_budget", config.get("budget"))
+    )
+    if str(config.get("mode")) == "0":
+        return False
+    if level is not None:
+        return str(level).strip().upper() not in _DISABLED
+    return str(budget) != "0"
+
+
+def _level_name(value: object) -> str:
+    if isinstance(value, bool):
+        raise ValueError(f"Unsupported thinkingLevel: {value!r}")
+    label = str(value).strip().upper()
+    if label in _DISABLED:
+        return "NONE"
+    if isinstance(value, int):
+        return ThinkingLevel(value).name
+    if label not in _LEVEL_BUDGETS:
+        raise ValueError(f"Unsupported thinkingLevel: {value!r}")
+    return label
+
+
+def _nearest_level(label: str, levels: tuple[str, ...]) -> ThinkingLevel | None:
+    rank = _LEVEL_ORDER.index(label)
+    nearest = min(levels, key=lambda name: abs(_LEVEL_ORDER.index(name) - rank))
+    return None if nearest == "NONE" else ThinkingLevel[nearest]
 
 
 def parse_thinking_level(
     raw_level: object, *, model: str | None = None
 ) -> ThinkingLevel | None:
-    if raw_level is None:
+    _, levels = thinking_capabilities(model)
+    if not levels or raw_level is None or not str(raw_level).strip():
         return None
-    if isinstance(raw_level, bool):
-        raise ValueError(f"Unsupported thinkingLevel: {raw_level!r}")
-    label = str(raw_level).strip().upper()
-    if not label:
-        return None
-    if label in _DISABLED:
-        return minimum_thinking_level(model)
-    if isinstance(raw_level, int):
-        level = ThinkingLevel(raw_level)
-    elif label in _REASONING_EFFORT_TO_LEVEL:
-        level = _REASONING_EFFORT_TO_LEVEL[label]
-    else:
-        raise ValueError(f"Unsupported thinkingLevel: {raw_level!r}")
-    if level == ThinkingLevel.MINIMAL and (minimum := minimum_thinking_level(model)):
-        return minimum
-    if not supports_thinking_level(model, level.name):
-        raise ValueError(f"Unsupported thinkingLevel {level.name} for {model}")
-    return level
+    return _nearest_level(_level_name(raw_level), levels)
 
 
 def normalize_gemini_thinking_config(
     value: object, *, model: str | None = None
 ) -> list[object] | None:
-    if isinstance(value, list):
-        if (value[:1] == [0] or value[1:2] == [0] or value[3:4] == [4]) and (
-            minimum := minimum_thinking_level(model)
-        ):
-            return AistudioThinkingConfig(level=minimum).to_wire()
-        return value
     if value is None:
         return None
+    base_model = resolve_generation_target(model or "").base_model
+    uses_budget, levels = thinking_capabilities(base_model)
+    if not uses_budget and not levels:
+        return None
+    if isinstance(value, list):
+        value = dict[str, object](
+            zip(("mode", "budget", "unused", "level"), value, strict=False)
+        )
     if not isinstance(value, dict):
         raise ValueError(
             "generationConfig.thinkingConfig must be an object or wire array"
@@ -277,33 +274,50 @@ def normalize_gemini_thinking_config(
         "thinkingBudget", value.get("thinking_budget", value.get("budget"))
     )
     raw_mode = value.get("mode")
-    if (str(raw_budget) == "0" or str(raw_mode) == "0") and (
-        minimum := minimum_thinking_level(model)
-    ):
-        return AistudioThinkingConfig(level=minimum).to_wire()
-
-    level = parse_thinking_level(raw_level, model=model)
-    if level is None and isinstance(raw_level, str) and raw_level.strip():
-        return None
-    budget: int | None = None
-    if raw_budget is not None and not isinstance(raw_budget, bool):
+    mode = (
+        int(str(raw_mode))
+        if raw_mode is not None and not isinstance(raw_mode, bool)
+        else 1
+    )
+    label = None
+    budget = None
+    if mode == 0:
+        label = "NONE"
+        mode = 1
+    elif raw_level is not None and str(raw_level).strip():
+        label = _level_name(raw_level)
+    elif raw_budget is not None and not isinstance(raw_budget, bool):
         budget = int(str(raw_budget))
         if budget < -1:
             raise ValueError(
                 f"thinkingBudget must be -1 (dynamic) or >= 0, got {budget}"
             )
-        if budget == 0 and level is None and raw_mode is None:
-            return None
-
-    mode: int | None = None
-    if raw_mode is not None and not isinstance(raw_mode, bool):
-        mode = int(str(raw_mode))
-    if level is None and budget is None and raw_mode is None:
+    elif raw_mode is None:
         return None
 
-    return AistudioThinkingConfig(
-        level=level, mode=mode if mode is not None else 1, budget=budget
-    ).to_wire()
+    if uses_budget:
+        if label is not None:
+            budget = _LEVEL_BUDGETS[label]
+        if budget is not None and budget >= 0:
+            info = model_discovery.get_cached_model_info(base_model) or {}
+            name = normalize_model_name(
+                str(info.get("id") or info.get("name") or base_model)
+            )
+            floor = 128 if name.startswith("gemini-2.5-pro") else 0
+            ceiling = 24576 if name.startswith("gemini-2.5-flash") else 32768
+            budget = min(ceiling, max(floor, budget))
+        return AistudioThinkingConfig(mode=mode, budget=budget).to_wire()
+
+    if budget == -1:
+        return None
+    if budget is not None:
+        label = next(
+            (name for name, limit in _LEVEL_BUDGETS.items() if budget <= limit), "XHIGH"
+        )
+    level = _nearest_level(label, levels) if label else None
+    if label and level is None:
+        return None
+    return AistudioThinkingConfig(mode=mode, level=level).to_wire()
 
 
 def normalize_gemini_image_config(

@@ -138,6 +138,7 @@ def merge_candidate_output(
         mc.function_responses.extend(nc.function_responses)
         mc.raw_finish_reason = nc.raw_finish_reason
         mc.finish_reason = nc.finish_reason
+        mc.blocked_truncation = nc.blocked_truncation
         mc.prompt_feedback = nc.prompt_feedback
         mc.finish_message = nc.finish_message
         mc.grounding_metadata = nc.grounding_metadata

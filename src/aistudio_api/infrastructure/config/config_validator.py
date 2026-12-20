@@ -2,9 +2,48 @@
 
 from __future__ import annotations
 
+VARIANT_ALIASES = {
+    "流式": "流式",
+    "stream": "流式",
+    "假流式": "假流式",
+    "fake_stream": "假流式",
+    "fake": "假流式",
+    "抗截断": "抗截断",
+    "anti_truncation": "抗截断",
+    "nt": "抗截断",
+}
+
+
+def normalize_model_catalog(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("model_catalog 必须是字典结构")
+    result = dict(value)
+    for key in ("expose_base_models", "expose_xhigh"):
+        if key in value and not isinstance(value[key], bool):
+            raise ValueError(f"model_catalog.{key} 必须是布尔值")
+    for key in ("enabled_variants", "include_models", "exclude_models"):
+        if key not in value:
+            continue
+        items = value[key]
+        if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
+            raise ValueError(f"model_catalog.{key} 必须是字符串列表")
+        if key == "enabled_variants":
+            try:
+                result[key] = list(
+                    dict.fromkeys(VARIANT_ALIASES[x.lower()] for x in items)
+                )
+            except KeyError as exc:
+                raise ValueError(
+                    f"model_catalog.enabled_variants 不支持 {exc}"
+                ) from exc
+    return result
+
 
 def validate_config_sections(parsed: dict[str, object]) -> None:
     """校验关键配置段结构合法性，防止非法数值或类型写入 config.yaml。"""
+
+    if "model_catalog" in parsed:
+        normalize_model_catalog(parsed["model_catalog"])
 
     def _is_pos_int(v: object) -> bool:
         return isinstance(v, int) and not isinstance(v, bool) and v > 0

@@ -27,11 +27,13 @@ from aistudio_api.application.media_operations import (
     handle_gemini_predict_long_running,
     operation_store,
 )
+from aistudio_api.application.model_catalog import resolve_generation_target
+from aistudio_api.application.structured_antitrunc import validate_request
 from aistudio_api.domain.errors import RequestError
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.utils.logger import get_logger
 
-from .dependencies import get_client
+from .dependencies import get_client, get_generation_client
 from .schemas import (
     GeminiCountTokensRequest,
     GeminiCreateDecisionRequest,
@@ -40,6 +42,21 @@ from .schemas import (
 
 logger = get_logger("routes.gemini")
 router = APIRouter()
+
+
+async def _generation_client(
+    request: Request,
+    model_path: str,
+    client: AIStudioClient = Depends(get_generation_client),
+) -> AIStudioClient:
+    # Check compatibility fields before the native schema discards unknown keys.
+    if resolve_generation_target(model_path).channel_mode == "anti_truncation":
+        try:
+            if isinstance(body := await request.json(), dict):
+                validate_request(body)
+        except ValueError as exc:
+            raise HTTPException(400, detail={"message": str(exc)}) from exc
+    return client
 
 
 def _expand_cached_request(
@@ -67,7 +84,7 @@ async def generate_content(
     request: Request,
     model_path: str,
     req: GeminiGenerateContentRequest,
-    client: AIStudioClient = Depends(get_client),
+    client: AIStudioClient = Depends(_generation_client),
 ):
     logger.debug("收到 generateContent 请求: model=%s", model_path)
     expanded_req, cached_tokens = _expand_cached_request(req)
@@ -89,7 +106,7 @@ async def generate_content(
 async def stream_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
-    client: AIStudioClient = Depends(get_client),
+    client: AIStudioClient = Depends(_generation_client),
 ):
     logger.debug("收到 streamGenerateContent 请求: model=%s", model_path)
     expanded_req, _ = _expand_cached_request(req)

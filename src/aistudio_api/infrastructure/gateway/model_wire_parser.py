@@ -4,14 +4,6 @@ from __future__ import annotations
 
 from .fallback_models import MODEL_CAPABILITY_NAMES
 
-_GENERATIVE_CODES = {1, 19, 20, 21, 22, 26, 37, 53, 59}
-_EMBEDDING_METHODS = {
-    "embedContent",
-    "batchEmbedContents",
-    "embedText",
-    "batchEmbedText",
-}
-
 # ListModels JSPB array slot indices
 _LM_ID = 0
 _LM_VERSION = 2
@@ -284,14 +276,6 @@ def _parse_raw_models(raw_data: object) -> list[dict[str, object]]:
             and interaction_cfg["target"] == 1
             and "generateContent" not in supported_methods
         )
-        methods_set = set(supported_methods)
-        if (
-            methods_set & _EMBEDDING_METHODS
-            and methods_set <= _EMBEDDING_METHODS | {"countTokens"}
-            and _GENERATIVE_CODES.isdisjoint(capability_codes)
-            and not interactions_only
-        ):
-            continue
         voices: list[str] = []
         if len(item) > _LM_VOICES and isinstance(item[_LM_VOICES], list):
             for v_row in item[_LM_VOICES]:

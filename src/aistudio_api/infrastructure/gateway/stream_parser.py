@@ -165,7 +165,7 @@ class InlineThought:
         if self.started or part.kind != "text":
             return [*self.flush(), part] if self.pending else [part]
         self.pending.append(part)
-        self.size += len(part.text.encode("utf-8"))
+        self.size += len(part.text.encode("utf-8", errors="surrogatepass"))
         if self.size > MAX_CHUNK_BYTES:
             raise TransportError("Inline thought exceeds 16 MiB buffer limit")
         if not self.closing:

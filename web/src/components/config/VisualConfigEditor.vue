@@ -4,6 +4,7 @@ import ConfigEditorHeader from './ConfigEditorHeader.vue'
 import TierQuotasEditor from './TierQuotasEditor.vue'
 import PaidModelRulesEditor from './PaidModelRulesEditor.vue'
 import RotatorConfigEditor from './RotatorConfigEditor.vue'
+import ModelCatalogEditor from './ModelCatalogEditor.vue'
 import ModelDefaultsTab from './ModelDefaultsTab.vue'
 import YamlSourceEditor from './YamlSourceEditor.vue'
 import SchemaDictionaryModal from './SchemaDictionaryModal.vue'
@@ -29,6 +30,7 @@ const {
   availableQuotaTiers,
   hasUnsavedChanges,
   switchTab,
+  updateModelCatalog,
   updateModelDefaults,
   updateTierQuotas,
   updatePaidModelRules,
@@ -118,7 +120,13 @@ defineExpose({
       @update:model-defaults="updateModelDefaults"
     />
 
-    <!-- Mode 5: Raw YAML Code Editor -->
+    <ModelCatalogEditor
+      v-else-if="activeTab === 'catalog'"
+      :model-value="parsedConfig.model_catalog || {}"
+      @update:model-value="updateModelCatalog"
+    />
+
+    <!-- Raw YAML Code Editor -->
     <YamlSourceEditor
       v-else
       v-model="rawYaml"

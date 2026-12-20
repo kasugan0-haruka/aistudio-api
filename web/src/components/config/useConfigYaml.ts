@@ -3,6 +3,7 @@ import { onBeforeRouteLeave } from 'vue-router'
 import YAML from 'yaml'
 import type {
   ParsedConfigYaml,
+  ModelCatalogConfig,
   ModelDefaultsConfig,
   TierQuotasConfig,
   PaidModelRulesConfig,
@@ -13,12 +14,13 @@ import { systemApi } from '@/api/system.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useToastStore } from '@/stores/toast.ts'
 
-export type EditorTab = 'quotas' | 'paid' | 'rotator' | 'models' | 'yaml'
+export type EditorTab = 'quotas' | 'paid' | 'rotator' | 'models' | 'catalog' | 'yaml'
 
 const SECTION_LABEL_MAP: Record<EditorTab, string> = {
   quotas: '订阅每日额度 (tier_quotas)',
   paid: '付费准入规则 (paid_model_rules)',
   rotator: '调度策略 (rotator)',
+  catalog: '下发模型目录 (model_catalog)',
   models: '模型默认规则 (model_defaults)',
   yaml: '全部核心配置（保留 API Keys 与 WAA 节点）',
 }
@@ -167,6 +169,10 @@ export function useConfigYaml(
     activeTab.value = tab
   }
 
+  function updateModelCatalog(val: ModelCatalogConfig) {
+    parsedConfig.value = { ...parsedConfig.value, model_catalog: val }
+  }
+
   function updateModelDefaults(val: ModelDefaultsConfig) {
     parsedConfig.value = {
       ...parsedConfig.value,
@@ -222,12 +228,15 @@ export function useConfigYaml(
         nextDoc.paid_model_rules = defaults.paid_model_rules
       } else if (activeTab.value === 'rotator' && defaults.rotator) {
         nextDoc.rotator = defaults.rotator
+      } else if (activeTab.value === 'catalog') {
+        nextDoc.model_catalog = defaults.model_catalog ?? {}
       } else if (activeTab.value === 'models' && defaults.model_defaults) {
         nextDoc.model_defaults = defaults.model_defaults
       } else {
         if (defaults.tier_quotas) nextDoc.tier_quotas = defaults.tier_quotas
         if (defaults.paid_model_rules) nextDoc.paid_model_rules = defaults.paid_model_rules
         if (defaults.rotator) nextDoc.rotator = defaults.rotator
+        if (defaults.model_catalog) nextDoc.model_catalog = defaults.model_catalog
         if (defaults.model_defaults) nextDoc.model_defaults = defaults.model_defaults
       }
       parsedConfig.value = nextDoc
@@ -314,6 +323,7 @@ export function useConfigYaml(
     availableQuotaTiers,
     hasUnsavedChanges,
     switchTab,
+    updateModelCatalog,
     updateModelDefaults,
     updateTierQuotas,
     updatePaidModelRules,

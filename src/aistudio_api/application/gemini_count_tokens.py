@@ -63,7 +63,11 @@ async def handle_gemini_count_tokens(
             },
         )
 
-    normalized = normalize_fn(effective_req, model_path)
+    try:
+        normalized = normalize_fn(effective_req, model_path)
+    except ValueError as exc:
+        raise HTTPException(400, detail={"message": str(exc)}) from exc
+    model_path = normalized.model.removeprefix("models/")
     count_gc: AistudioGenerationConfig | None = None
     if (
         normalized.generation_config_overrides
@@ -77,7 +81,7 @@ async def handle_gemini_count_tokens(
     max_retries = effective_max_retries()
     for attempt in range(max_retries):
         attempt_start = time.perf_counter()
-        ensured_ctx = await ensure_fn(attempt, model=normalized.model)  # type: ignore[misc]
+        ensured_ctx = await ensure_fn(attempt, model=model_path)  # type: ignore[misc]
         request_ctx = (
             ensured_ctx
             if isinstance(ensured_ctx, SessionContext)

@@ -44,16 +44,41 @@ def _parse_video_mode(raw_mode: object) -> int | None:
     return None
 
 
+def _normalize_dialogue(
+    raw_contents: list[GeminiContent],
+    sys_inst: GeminiContent | None,
+    function_name_map: dict[str, str],
+) -> tuple[list[AistudioContent], AistudioContent | None]:
+    system = _normalize_system_instruction(sys_inst)
+    if system is None:
+        split = 0
+        for turn in raw_contents:
+            if (turn.role or "").strip().lower() not in ("system", "developer"):
+                break
+            split += 1
+        if 0 < split < len(raw_contents):
+            leading = [part for turn in raw_contents[:split] for part in turn.parts]
+            if leading and all(
+                part.text is not None
+                and part.model_dump(exclude_none=True).keys() == {"text"}
+                for part in leading
+            ):
+                system = AistudioContent(
+                    role="user", parts=[AistudioPart(text=p.text) for p in leading]
+                )
+                raw_contents = raw_contents[split:]
+    return _normalize_contents(raw_contents, function_name_map), system
+
+
 def _normalize_contents(
     raw_contents: list[GeminiContent],
     function_name_map: dict[str, str],
 ) -> list[AistudioContent]:
     contents: list[AistudioContent] = []
+    previous_responses = False
     for content in raw_contents:
         raw_role = (content.role or "user").strip().lower()
-        role = (
-            "user" if raw_role in ("", "tool", "function") else (content.role or "user")
-        )
+        role = "model" if raw_role in ("assistant", "model") else "user"
         parts: list[AistudioPart] = []
         for part in content.parts:
             sm_dict: dict[str, object] | None = None
@@ -198,7 +223,12 @@ def _normalize_contents(
                         thought=bool(part.thought),
                     )
                 )
-        contents.append(AistudioContent(role=role, parts=parts))
+        responses = any(p.functionResponse is not None for p in content.parts)
+        if contents and contents[-1].role == role and previous_responses == responses:
+            contents[-1].parts.extend(parts)
+        else:
+            contents.append(AistudioContent(role=role, parts=parts))
+        previous_responses = responses
     return contents
 
 
@@ -208,9 +238,11 @@ def _normalize_system_instruction(
     if sys_inst is None:
         return None
     sys_parts = _normalize_contents([sys_inst], {})[0].parts
-    if not sys_parts:
+    if not sys_parts or all(
+        p.text is not None and not p.text.strip() for p in sys_parts
+    ):
         return None
-    return AistudioContent(role=sys_inst.role or "user", parts=sys_parts)
+    return AistudioContent(role="user", parts=sys_parts)
 
 
 __all__ = [

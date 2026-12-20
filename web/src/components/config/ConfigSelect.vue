@@ -1,16 +1,11 @@
 <script setup lang="ts">
-export interface SelectOption {
-  value: string | number | null
-  label: string
-  description?: string
-  badge?: string
-}
+import type { FieldOption } from './schema.ts'
 
 interface Props {
-  modelValue: string | number | null | undefined
+  modelValue: FieldOption['value'] | undefined
   label: string
   description?: string
-  options: SelectOption[]
+  options: FieldOption[]
   disabled?: boolean
 }
 
@@ -20,7 +15,7 @@ const props = withDefaults(defineProps<Props>(), {
 })
 
 const emit = defineEmits<{
-  'update:modelValue': [val: string | number | null]
+  'update:modelValue': [val: FieldOption['value']]
 }>()
 
 function handleChange(e: Event) {

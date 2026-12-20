@@ -117,7 +117,7 @@ def test_long_function_name_encoding_and_restoration() -> None:
     assert parts[0].functionCall.name == long_name
 
 
-def test_schema_defs_ref_resolution_and_required_backfill() -> None:
+def test_schema_defs_ref_resolution_and_required_filter() -> None:
     schema = {
         "type": "object",
         "$defs": {
@@ -149,7 +149,8 @@ def test_schema_defs_ref_resolution_and_required_backfill() -> None:
     item_props = {
         str(entry[0]): entry[1] for entry in raw_item_props if isinstance(entry, list)
     }
-    assert "implicit_field" in item_props
+    assert "implicit_field" not in item_props
+    assert item_wire[7] == ["id"]
     assert props["non_null"][3] is False
 
 

@@ -14,7 +14,6 @@ from aistudio_api.application.request_normalizers import (
     normalize_gemini_thinking_config,
     normalize_gemini_tool_config,
     normalize_gemini_video_config,
-    parse_thinking_level,
 )
 from aistudio_api.infrastructure.gateway.schema_encoder import (
     encode_function_declaration_to_wire,
@@ -23,7 +22,6 @@ from aistudio_api.infrastructure.gateway.schema_encoder import (
 from aistudio_api.infrastructure.gateway.wire_codec import build_tools_from_names
 from aistudio_api.infrastructure.gateway.wire_types import (
     AistudioImageOutputMode,
-    AistudioThinkingConfig,
 )
 
 if TYPE_CHECKING:
@@ -229,18 +227,6 @@ def _normalize_generation_config(
                 if isinstance(generation_config.responseSchema, dict)
                 else generation_config.responseSchema
             )
-        if generation_config.thinkingConfig is not None:
-            normalized_thinking = normalize_gemini_thinking_config(
-                generation_config.thinkingConfig, model=model
-            )
-            if normalized_thinking is not None:
-                overrides["thinking_config"] = normalized_thinking
-            elif "thinking_config" in overrides and not (
-                isinstance(generation_config.thinkingConfig, dict)
-                and generation_config.thinkingConfig.keys()
-                <= {"includeThoughts", "include_thoughts"}
-            ):
-                overrides["thinking_config"] = None
         if generation_config.responseModalities is not None:
             norm_modalities = normalize_gemini_modalities(
                 generation_config.responseModalities,
@@ -282,27 +268,23 @@ def _normalize_generation_config(
         if "speech_config" not in overrides:
             overrides["speech_config"] = [[["Zephyr"]]]
 
-    effective_effort = (
-        generation_config.reasoningEffort if generation_config else None
-    ) or req_reasoning_effort
-    if effective_effort is not None and (
-        generation_config is None
-        or generation_config.thinkingConfig is None
-        or (
-            isinstance(generation_config.thinkingConfig, dict)
-            and generation_config.thinkingConfig.keys()
-            <= {"includeThoughts", "include_thoughts"}
-        )
+    thinking = generation_config.thinkingConfig if generation_config else None
+    default_thinking = (overrides or {}).get("thinking_config")
+    if thinking is None or (
+        isinstance(thinking, dict)
+        and thinking.keys() <= {"includeThoughts", "include_thoughts"}
     ):
-        level = parse_thinking_level(effective_effort, model=model)
-        if level is not None:
+        effort = (
+            generation_config.reasoningEffort if generation_config else None
+        ) or req_reasoning_effort
+        thinking = {"thinkingLevel": effort} if effort else default_thinking
+    if thinking is not None:
+        wire = normalize_gemini_thinking_config(thinking, model=model)
+        # The wire codec applies model defaults first, so explicitly clear incompatible presets.
+        if wire is not None or default_thinking is not None:
             if overrides is None:
                 overrides = {}
-            overrides["thinking_config"] = AistudioThinkingConfig(
-                level=level, mode=1
-            ).to_wire()
-        elif overrides is not None and "thinking_config" in overrides:
-            overrides["thinking_config"] = None
+            overrides["thinking_config"] = wire
 
     if overrides is not None and overrides.get("response_modalities") == [3]:
         # 纯语音生成时，上游 AI Studio 严格禁止携带 thinking_config 与通用 max_output_tokens
