@@ -5,10 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Kasugano · 公益站</title>
 <link rel="preload" href="/claim/assets/fonts/marcellus.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/claim/assets/fonts/alimama-fangyuan-nav.woff2" as="font" type="font/woff2" crossorigin>
 <style>
 /* 品牌字：Marcellus（SIL OFL），带轻微喜口的低反差碑刻体，只有常规字重；
    只子集了 KASUGANO 这几个字母，约 2KB，本地自托管不依赖 Google */
 @font-face { font-family: "KasuganoMark"; src: url("/claim/assets/fonts/marcellus.woff2") format("woff2"); font-weight: 400; font-display: block; }
+/* 底部切换条字体：阿里妈妈方圆体 VF（免费商用），保留 200~700 连续可变字重轴，导航词库子集约 15KB，本地自托管 */
+@font-face { font-family: "KasuganoNav"; src: url("/claim/assets/fonts/alimama-fangyuan-nav.woff2") format("woff2"); font-weight: 200 700; font-display: block; }
 :root {
   color-scheme: dark;
   --ink: #f4f5fb;
@@ -31,8 +34,6 @@
   /* 面板上浮：带一点点回弹的阻尼弹簧（峰值约 1.7% 过冲） */
   --ease-spring: linear(0, .006, .025 2.8%, .101 6.1%, .539 18.9%, .721 25.3%, .849 31.5%,
     .937 38.1%, .968 41.8%, .991 45.7%, 1.006 50.1%, 1.015 55%, 1.017 63.9%, 1.001 85.9%, 1);
-  /* 退场：短促加速离开 */
-  --ease-leave: cubic-bezier(.55, 0, 1, .45);
   --stagger: 80ms;
 
   font-family: "MiSans", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", system-ui, sans-serif;
@@ -48,15 +49,17 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 
 /* ================= 主视觉 ================= */
 .hero { position: fixed; inset: 0; z-index: 0; overflow: hidden; background: #0c0c18; }
-.hero-inner { position: absolute; inset: 0; transition: scale 1s var(--ease-hero), translate 1s var(--ease-hero); }
+.hero-inner { position: absolute; inset: 0; transform: translateX(0%) scale(1); transition: transform 1s var(--ease-hero); }
 .hero .layer { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; object-fit: cover; object-position: 50% 40%; opacity: 0; display: block; }
-/* 左侧电影感压暗：让 UI 躺在安静的暗部上，光影自然过渡到中间的脸 */
-.hero::after { content: ""; position: absolute; inset: 0; opacity: 0; pointer-events: none;
-  background: linear-gradient(90deg, rgb(6 6 14 / .86) 0%, rgb(6 6 14 / .74) 18%, rgb(6 6 14 / .5) 30%, rgb(6 6 14 / .22) 42%, rgb(6 6 14 / .06) 52%, transparent 60%); }
+/* 首页保留原图，开奖时只淡入同一层左侧渐变。 */
+.hero::after { content: ""; position: absolute; inset: 0 auto 0 0; inline-size: 60%; opacity: 0; pointer-events: none;
+  background: linear-gradient(90deg, rgb(6 6 14 / .86) 0%, rgb(6 6 14 / .74) 30%, rgb(6 6 14 / .5) 50%, rgb(6 6 14 / .22) 70%, rgb(6 6 14 / .06) 86.6666667%, transparent 100%); }
 .ready .hero .layer { opacity: 1; }
-.ready .hero::after { opacity: 1; transition: opacity .9s .3s ease-out; }
+body[data-view="draw"] .hero::after { opacity: 1; }
 @media (prefers-reduced-motion: no-preference) {
-  .ready .hero .layer { animation: hero-in 1.3s var(--ease-hero) both; }
+  .hero::after { transition: opacity .45s linear; will-change: opacity; }
+  .hero-inner { will-change: transform; }
+  .ready .hero .layer { animation: hero-in 1.3s var(--ease-hero) backwards; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ready .hero .layer { transition: opacity .6s ease-out; }
@@ -65,13 +68,13 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
   from { opacity: 0; filter: blur(26px) saturate(.5) brightness(1.2); scale: 1.12; }
   to   { opacity: 1; filter: blur(0)    saturate(1)  brightness(1);   scale: 1; }
 }
-body[data-view="draw"] .hero-inner { scale: 1.05; translate: -1.5% 0; }
+body[data-view="draw"] .hero-inner { transform: translateX(-1.5%) scale(1.05); }
 
 /* ================= 左侧纵向品牌字 ================= */
 /* 奶白色高反差衬线字逐字竖排，左边缘与左下角复制胶囊共用一条左轴；
    末尾一条渐隐的发丝线像水珠滑落的痕迹，把视线引向下方的按钮。 */
 .wordmark {
-  --wm-ink: #f2eadb;
+  --wm-ink: #fff;
   --wm-size: min(calc((var(--wm-avail, 78vh) - max(26px, 5vh) - 96px) / 8.7), 15vw, 96px);
   position: fixed;
   z-index: 1;
@@ -88,7 +91,7 @@ body[data-view="draw"] .hero-inner { scale: 1.05; translate: -1.5% 0; }
   text-shadow: 0 0 30px rgb(6 6 14 / .4);
   pointer-events: none;
   user-select: none;
-  transition: opacity .45s ease, translate .6s var(--ease-hero);
+  transition: opacity .45s ease, transform .6s var(--ease-hero);
 }
 .wordmark span { display: block; }
 .wordmark::after {
@@ -106,8 +109,9 @@ body[data-view="draw"] .hero-inner { scale: 1.05; translate: -1.5% 0; }
 .ready .wordmark::after { opacity: .55; }
 @media (prefers-reduced-motion: no-preference) {
   /* 字母从上往下逐个“落”下：微微下沉 + 由虚到实，和主视觉的凝实节奏一致 */
-  .ready .wordmark span { animation: mark-in .9s var(--ease-hero) both; animation-delay: calc(.42s + var(--n) * 65ms); }
-  .ready .wordmark::after { animation: mark-line 1.1s var(--ease-hero) both; animation-delay: .98s; }
+  .wordmark { will-change: transform, opacity; }
+  .ready .wordmark span { animation: mark-in .9s var(--ease-hero) backwards; animation-delay: calc(.42s + var(--n) * 65ms); }
+  .ready .wordmark::after { animation: mark-line 1.1s var(--ease-hero) backwards; animation-delay: .98s; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ready .wordmark span, .ready .wordmark::after { animation: fade .6s ease-out both; }
@@ -115,20 +119,22 @@ body[data-view="draw"] .hero-inner { scale: 1.05; translate: -1.5% 0; }
 @keyframes mark-in { from { opacity: 0; translate: 0 -.16em; filter: blur(8px); } to { opacity: 1; translate: 0 0; filter: blur(0); } }
 @keyframes mark-line { from { opacity: 0; scale: 1 0; } to { opacity: .55; scale: 1 1; } }
 /* 开奖页的卡片在同一列，品牌字暂时让位 */
-body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
+body[data-view="draw"] .wordmark { opacity: 0; transform: translateX(-14px); }
 
 /* ================= 布局 ================= */
-/* 矮窗口只滚动内容区，避免文档滚动条改变固定背景和画布的宽度。 */
+/* 两页各自滚动。停放时保留真实尺寸，让玻璃提前生成贴图，矮屏也不会撑高另一页。 */
+.screens { position: relative; block-size: 100dvh; }
 .stage {
-  position: relative;
+  position: absolute;
+  inset: 0;
   z-index: 1;
-  height: 100dvh;
   padding: 32px clamp(18px, 6vw, 96px) 120px;
   overflow: hidden auto;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-content: safe center;
 }
+.stage[data-parked] { visibility: hidden; pointer-events: none; }
 .view { inline-size: min(clamp(400px, 30vw, 540px), 100%); display: grid; gap: 10px; }
 @media (max-width: 720px) { .stage { align-content: safe end; } }
 
@@ -136,18 +142,26 @@ body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
 .rise { opacity: 0; }
 .ready .view .rise { opacity: 1; }
 @media (prefers-reduced-motion: no-preference) {
-  .ready .view .rise {
-    animation: rise .7s var(--ease-spring) both;
+  .ready .is-entering .rise {
+    animation: rise .7s var(--ease-spring) backwards;
     animation-delay: calc(var(--base, 60ms) + var(--i, 0) * var(--stagger));
   }
-  .view.is-leaving { animation: leave .2s var(--ease-leave) both; }
+  /* 滚动窗口连同裁切边界一起上浮，只有玻璃自身淡入，保持背景可采样。 */
+  .ready .is-entering .pool-list {
+    animation: pool-lift .7s var(--ease-spring) var(--base) backwards,
+               scrollbar-in .7s var(--ease-spring) var(--base) backwards;
+  }
+  .ready .is-entering .draw-card { animation: glass-fade .7s var(--ease-spring) var(--base) backwards; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .ready .view .rise { animation: fade .4s ease-out both; }
+  .ready .is-entering :is(.rise, .draw-card) { animation: glass-fade .4s ease-out backwards; }
+  .ready .is-entering .pool-list { animation: scrollbar-in .4s ease-out backwards; }
 }
 @keyframes rise { from { opacity: 0; translate: 0 var(--rise-y, 36px); } to { opacity: 1; translate: 0 0; } }
 @keyframes fade { from { opacity: 0; } }
-@keyframes leave { to { opacity: 0; translate: var(--leave-x, -24px) 0; } }
+@keyframes pool-lift { from { translate: 0 var(--rise-y, 36px); } to { translate: 0 0; } }
+@keyframes glass-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes scrollbar-in { from { scrollbar-color: rgb(220 228 255 / 0) transparent; } }
 
 /* ================= 上面板 ================= */
 .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -156,13 +170,37 @@ body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
 .icon-btn { min-inline-size: 28px; min-block-size: 28px; border: 0; border-radius: 8px; background: transparent; cursor: pointer; display: grid; place-items: center; color: var(--ink-3); transition: color .2s, background-color .2s; }
 .icon-btn:hover { color: var(--ink); background: rgb(255 255 255 / .08); }
 
-/* 首页 · 等宽细线按钮，文字和描边取自壁纸里的蓝紫色。 */
+/* ================= 统一 Apple iOS 26 物理折射液态玻璃材质 ================= */
+/* 供底部切换条 (.dock-track)、接入胶囊 (.copy-panel)、奖池卡片 (.draw-card) 与详情弹窗 (.draw-detail) 共用：
+   中心 0 模糊全透明 + 边缘曲面物理折射与微色散 + 0.85px 追光镜面高光细边 + 紧致无回弹鼠标折射流。 */
+:is(.dock-track, .copy-panel, .draw-card, .draw-detail) {
+  --mx: 28%; --my: 20%; --ang: 158deg; --glow: 0;
+  --rim-hi: .62; --rim-lo: .36; --lg-tint: transparent; --lg-spot: 120px 56px;
+  overflow: hidden;
+  background:
+    radial-gradient(var(--lg-spot) at var(--mx) var(--my), rgb(255 255 255 / calc(.03 + var(--glow) * .1)), transparent 74%),
+    var(--lg-tint);
+  backdrop-filter: blur(1.5px) saturate(1.12);
+  -webkit-backdrop-filter: blur(1.5px) saturate(1.12);
+  box-shadow:
+    inset 0 .65px .4px rgb(255 255 255 / .4),
+    inset 0 -.6px .4px rgb(195 220 255 / .2),
+    0 8px 24px -8px rgb(4 4 14 / .46),
+    0 1px 2px rgb(4 4 14 / .2);
+}
+:is(.dock-track, .copy-panel, .draw-card, .draw-detail)::before {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; padding: .85px; pointer-events: none; z-index: 2;
+  background: linear-gradient(var(--ang), rgb(255 255 255 / var(--rim-hi)) 0%, rgb(255 255 255 / .13) 38%, rgb(255 255 255 / .05) 62%, rgb(206 226 255 / var(--rim-lo)) 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); mask-composite: exclude;
+}
+
+/* 首页 · 左下角 Base URL / API Key 液态玻璃胶囊 */
 #view-home {
   --inset: max(18px, min(2.3vw, 46px), env(safe-area-inset-left));
   --rise-y: 18px; /* 小于底部最小留白，入场时不会撑出滚动条 */
-  --copy-ink: #cdd3eb;
-  --copy-muted: #a1abcc;
-  --copy-line: rgb(180 192 232 / .42);
+  --copy-ink: #eef1ff;
+  --copy-muted: rgb(224 231 255 / .68);
   position: absolute;
   inset-inline-start: var(--inset);
   inset-block-end: max(24px, min(3.6vh, 48px), calc(env(safe-area-inset-bottom) + 8px));
@@ -170,7 +208,7 @@ body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
   max-inline-size: calc(100% - var(--inset) - 14px);
   grid-template-columns: minmax(0, 1fr);
   justify-items: stretch;
-  gap: 16px;
+  gap: 14px;
 }
 @media (max-width: 880px) {
   #view-home { inset-block-end: max(84px, calc(env(safe-area-inset-bottom) + 64px)); }
@@ -179,37 +217,43 @@ body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
   #view-home { inset-block-end: max(132px, calc(env(safe-area-inset-bottom) + 68px)); }
 }
 .copy-panel {
+  --lg-tint: rgb(8 10 24 / .08);
+  --lg-spot: 140px 64px;
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 2px;
-  padding: 5px 14px 6px;
+  padding: 6px 16px 7px;
   min-inline-size: 0;
-  border: 1px solid var(--copy-line);
+  border: 0;
   border-radius: 20px;
   appearance: none;
-  background: transparent;
   color: var(--copy-ink);
   text-align: center;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition: border-color .18s, color .18s;
+  transition: color .18s, scale .14s cubic-bezier(.22, 1, .36, 1);
 }
-.copy-panel:hover { border-color: var(--copy-muted); color: #e3e6fa; }
-.copy-panel:active { border-color: var(--copy-ink); }
-.copy-panel:focus-visible { outline: 1px solid var(--copy-ink); outline-offset: 3px; }
+.copy-panel:hover { color: #fff; --rim-hi: .78; }
+.copy-panel:active { scale: .988; }
+.copy-panel:focus-visible { outline: none; --rim-hi: .88; --rim-lo: .52; }
+.copy-panel[data-copied] { --rim-hi: .85; }
 .cp-label, .cp-state {
+  position: relative; z-index: 1;
   font: 500 9px/12px system-ui, sans-serif;
   color: var(--copy-muted);
   letter-spacing: .16em;
   text-transform: uppercase;
+  text-shadow: 0 1px 3px rgb(4 4 14 / .62);
 }
 .cp-value {
+  position: relative; z-index: 1;
   font: 400 clamp(12px, 3.6vw, 12.5px)/17px "JetBrains Mono", "Cascadia Code", Consolas, monospace;
   letter-spacing: -.012em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-shadow: 0 1px 4px rgb(4 4 14 / .68);
 }
 @media (orientation: portrait) {
   /* 竖屏裁切会让文字落到高光上，仅为字形补一圈细描边。 */
@@ -244,7 +288,7 @@ body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
 .icon-btn[data-copied] .i-copy { display: none; }
 .icon-btn[data-copied] .i-check { display: block; }
 .icon-btn[data-failed] { color: #ff6b6b; }
-.icon-btn:focus-visible, .tab:focus-visible, .btn:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 2px; }
+.icon-btn:focus-visible, .btn:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 2px; }
 .tip { position: absolute; inset-block-end: calc(100% + 6px); inset-inline-end: 0; padding: 3px 8px; border-radius: 6px; font-size: 12px; white-space: nowrap;
   background: rgb(255 255 255 / .92); color: #14141f; opacity: 0; translate: 0 4px; pointer-events: none; transition: opacity .2s, translate .3s var(--ease-spring); }
 .tip:not(:empty) { opacity: 1; translate: 0 0; }
@@ -298,6 +342,8 @@ body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
   #view-draw { margin-block-end: 20px; --rise-y: 16px; }
 }
 .draw-card {
+  --lg-tint: rgb(10 12 28 / .14);
+  --lg-spot: 200px 130px;
   appearance: none;
   cursor: pointer;
   position: relative;
@@ -305,51 +351,49 @@ body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
   min-inline-size: 0;
   padding: 17px 20px 19px;
   text-align: start;
-  color: #f2f3fc;
-  border: 1px solid rgb(220 228 255 / .19);
+  color: #f4f6ff;
+  border: 0;
   border-radius: 16px;
-  background: rgb(208 219 255 / .065);
-  -webkit-backdrop-filter: blur(14px) saturate(1.08) brightness(var(--draw-light, 1.14));
-  backdrop-filter: blur(14px) saturate(1.08) brightness(var(--draw-light, 1.14));
+  text-shadow: 0 1px 4px rgb(4 4 14 / .55);
 }
+.draw-card > * { position: relative; z-index: 1; }
 .draw-name { padding-inline-end: 24px; font-size: 18px; font-weight: 550; letter-spacing: .035em; line-height: 26px; }
 .draw-arrow { position: absolute; inset-block-start: 20px; inset-inline-end: 20px; inline-size: 20px; block-size: 20px;
   opacity: 0; color: #ffd5e9; transform: translateX(-6px); }
 .count { display: flex; align-items: baseline; gap: 8px; margin-top: 13px; }
 .count b { font-size: 38px; font-weight: 500; line-height: 1; font-variant-numeric: tabular-nums; }
-.count span { font-size: 13px; color: rgb(225 229 250 / .68); }
-.line-bar { margin-top: 12px; block-size: 1px; background: rgb(235 238 255 / .18); }
-.line-bar > i { display: block; block-size: 1px; inline-size: var(--p, 0%); background: var(--accent); }
-/* 竖屏时卡片落在壁纸亮部，只调整卡片内的对比度。 */
+.count span { font-size: 13px; color: rgb(232 236 255 / .76); }
+.line-bar { margin-top: 12px; block-size: 1.5px; border-radius: 999px; background: rgb(235 238 255 / .2); overflow: hidden; contain: layout paint; }
+.line-bar > i { position: absolute; inset-block: 0; inset-inline-start: 0; inline-size: var(--p, 0%); border-radius: 999px; background: var(--accent); box-shadow: 0 0 8px rgb(255 95 168 / .45); }
+/* 竖屏时卡片落在壁纸亮部，轻微加深玻璃底色保证可读性。 */
 @media (orientation: portrait) {
-  .draw-card { --draw-light: .62; }
-  .count span { color: #e3e6fa; }
+  .draw-card { --lg-tint: rgb(10 12 28 / .28); }
+  .count span { color: #eef1ff; }
 }
-.draw-card:focus-visible { outline: 1.5px solid #ffa7ce; outline-offset: 4px; }
-.draw-card:is(:hover,:focus-visible) { border-color: rgb(254 207 230 / .52); background-color: rgb(221 224 255 / .115); }
+.draw-card:focus-visible { outline: none; --rim-hi: .88; --rim-lo: .52; }
+.draw-card:is(:hover,:focus-visible) { --rim-hi: .8; --rim-lo: .46; }
 .draw-card:is(:hover,:focus-visible) .draw-arrow { opacity: 1; transform: none; }
-.draw-card:active { background-color: rgb(224 228 255 / .16); }
+.draw-card:active { scale: .99; }
 @media (prefers-reduced-motion: no-preference) {
-  .draw-card { transition: transform .24s ease, border-color .2s, background-color .2s; }
-  .draw-card:is(:hover,:focus-visible) { transform: scale(1.012); }
-  .draw-card:active { transform: none; }
+  .draw-card { transition: scale .14s cubic-bezier(.22, 1, .36, 1); }
   .draw-arrow { transition: transform .24s var(--ease-hero), opacity .2s; }
-  .line-bar > i { transition: inline-size .9s var(--ease-hero) .15s; }
+  .draw-stage:not([data-parked]) .line-bar > i { transition: inline-size .9s var(--ease-hero) .15s; }
 }
 
-/* 参与操作只在进入活动后显示。 */
+/* 参与操作只在进入活动后显示（同样采用液态玻璃，略补暗底保证多行文案与倒计时清晰）。 */
 .draw-detail {
+  --lg-tint: rgb(12 14 30 / .36);
+  --lg-spot: 230px 160px;
   inline-size: min(340px, calc(100vw - 36px));
   max-block-size: calc(100dvh - 36px);
   padding: 20px;
-  border: 1px solid rgb(223 229 255 / .2);
+  border: 0;
   border-radius: var(--radius);
   color: var(--ink);
-  background: rgb(35 37 56 / .74);
-  -webkit-backdrop-filter: blur(20px);
-  backdrop-filter: blur(20px);
+  text-shadow: 0 1px 4px rgb(4 4 14 / .55);
 }
 .draw-detail::backdrop { background: rgb(4 6 18 / .34); }
+.draw-detail header, .draw-detail .draw-state { position: relative; z-index: 1; }
 .draw-detail header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .draw-detail h1 { margin: 0; font-size: 18px; font-weight: 550; letter-spacing: .035em; }
 .draw-detail .icon-btn { color: var(--ink-2); }
@@ -359,28 +403,32 @@ body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
 .countdown { font-variant-numeric: tabular-nums; font-size: 22px; font-weight: 500; letter-spacing: .06em; color: var(--accent); }
 .won-key { font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace; font-size: 14px; padding: 12px 14px; border-radius: 10px; border: var(--hair); word-break: break-all; }
 
-/* ================= 底部胶囊切换条 ================= */
-/* 主题粉细线勾勒外轮廓；选中项是一块贴满边框的纯粉色块（无描边、无缝隙），文字反白；
-   未选中项用与复制胶囊同系的蓝紫色，和壁纸里的粉 / 蓝蝴蝶呼应。 */
-.dock { --dock-pink: 255 95 168; position: fixed; z-index: 5; inset-inline: 0; inset-block-end: max(20px, env(safe-area-inset-bottom)); display: flex; justify-content: center; pointer-events: none; }
-.dock-track { position: relative; display: flex; padding: 0; border-radius: 999px; pointer-events: auto; overflow: hidden;
-  background: rgb(14 12 30 / .32); border: 1px solid rgb(var(--dock-pink) / .5);
-  backdrop-filter: blur(16px) saturate(.6) brightness(.8); -webkit-backdrop-filter: blur(16px) saturate(.6) brightness(.8); }
-.dock-pill { position: absolute; inset-block: 0; inset-inline-start: 0; inline-size: var(--w, 0px); translate: var(--x, 0px) 0; border-radius: 999px;
-  background: rgb(var(--dock-pink) / .3); }
-@media (prefers-reduced-motion: no-preference) {
-  .dock-pill.animated { transition: translate .5s var(--ease-spring), inline-size .5s var(--ease-spring); }
+/* ================= 底部切换条（Apple iOS 26 物理折射液态玻璃） ================= */
+.dock { --dock-pink: 255 122 180; position: fixed; z-index: 5; inset-inline: 0; inset-block-end: max(20px, env(safe-area-inset-bottom)); display: flex; justify-content: center; pointer-events: none; }
+.dock-track {
+  position: relative; display: flex; align-items: center; gap: 10px; padding: 0 11px; pointer-events: auto;
+  border-radius: 999px; opacity: 0;
+  transition: scale .14s cubic-bezier(.22, 1, .36, 1);
 }
-.tab { position: relative; z-index: 1; min-block-size: 40px; padding: 0 26px; border: 0; border-radius: 999px; background: transparent; cursor: pointer;
-  font-size: 14px; font-weight: 500; letter-spacing: .18em; color: #b4bde3; transition: color .3s; }
-.tab[aria-selected="true"] { color: #ffe4f0; }
-.tab:not([aria-selected="true"]):hover { color: #e6e9fb; }
-.tab:focus-visible { outline: 1.5px solid rgb(var(--dock-pink)); outline-offset: 3px; }
-.dock { opacity: 0; }
-.ready .dock { opacity: 1; }
+.dock-track:active { scale: .986; }
+.dock-track:has(.tab:focus-visible) { --rim-hi: .82; }
+.dock-pill { position: absolute; z-index: 1; inset-block-end: 3.2px; inset-inline-start: 0; block-size: 1.35px; inline-size: 14px; translate: var(--x, 0px) 0; pointer-events: none;
+  border-radius: 999px; background: rgb(var(--dock-pink));
+  box-shadow: 0 0 6px rgb(var(--dock-pink) / .5); }
 @media (prefers-reduced-motion: no-preference) {
-  /* 切换条最先浮起，面板再从下往上跟上 */
-  .ready .dock { animation: rise .7s var(--ease-spring) both; animation-delay: .3s; }
+  .dock-pill.animated { transition: translate .3s cubic-bezier(.22, 1, .36, 1); }
+}
+.tab { position: relative; z-index: 1; padding: 6px 14px 7px; border: 0; border-radius: 999px; background: transparent; cursor: pointer;
+  font-family: "KasuganoNav", "MiSans", "HarmonyOS Sans SC", "PingFang SC", sans-serif;
+  font-size: 12px; line-height: 1; font-weight: 460; letter-spacing: .28em; text-indent: .28em;
+  color: rgb(242 245 255 / .7); text-shadow: 0 1px 4px rgb(4 4 14 / .62); transition: color .25s, font-weight .2s; }
+.tab[aria-selected="true"] { color: #fff; font-weight: 660; text-shadow: 0 1px 5px rgb(4 4 14 / .72); }
+.tab:not([aria-selected="true"]):hover { color: #fff; }
+.tab:focus, .tab:focus-visible { outline: none; }
+.ready .dock-track { opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  /* 切换条最先浮起，面板再从下往上跟上（fill-mode 用 backwards 避免锁死后续弹性 transform） */
+  .ready .dock-track { animation: rise .7s var(--ease-spring) .3s backwards; }
 }
 
 </style>
@@ -393,30 +441,34 @@ body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
 
 <h1 class="wordmark" aria-label="Kasugano"><span style="--n:0" aria-hidden="true">K</span><span style="--n:1" aria-hidden="true">A</span><span style="--n:2" aria-hidden="true">S</span><span style="--n:3" aria-hidden="true">U</span><span style="--n:4" aria-hidden="true">G</span><span style="--n:5" aria-hidden="true">A</span><span style="--n:6" aria-hidden="true">N</span><span style="--n:7" aria-hidden="true">O</span></h1>
 
-<main class="stage">
+<main class="screens">
   <!-- ========== 首页 ========== -->
-  <!-- 左下角接入信息，整块可点击复制 -->
-  <section class="view" id="view-home" role="tabpanel" aria-labelledby="tab-home" style="--base: 380ms">
-    <button class="copy-panel rise" type="button" id="copy-url">
-      <span class="cp-label">Base URL</span>
-      <code class="cp-value" id="base-url"></code>
-      <svg class="cp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="3"/><path d="M5 16a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3h7a3 3 0 0 1 3 2"/></svg>
-      <span class="cp-state" aria-hidden="true">已复制</span>
-    </button>
-    <button class="copy-panel rise" type="button" id="copy-key">
-      <span class="cp-label">API Key</span>
-      <code class="cp-value" id="api-key"></code>
-      <svg class="cp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="3"/><path d="M5 16a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3h7a3 3 0 0 1 3 2"/></svg>
-      <span class="cp-state" aria-hidden="true">已复制</span>
-    </button>
-    <p class="sr-only" id="copy-status" role="status"></p>
-  </section>
+  <div class="stage home-stage is-entering">
+    <!-- 左下角接入信息，整块可点击复制 -->
+    <section class="view" id="view-home" role="tabpanel" aria-labelledby="tab-home" style="--base: 380ms">
+      <button class="copy-panel rise" type="button" id="copy-url">
+        <span class="cp-label">Base URL</span>
+        <code class="cp-value" id="base-url"></code>
+        <svg class="cp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="3"/><path d="M5 16a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3h7a3 3 0 0 1 3 2"/></svg>
+        <span class="cp-state" aria-hidden="true">已复制</span>
+      </button>
+      <button class="copy-panel rise" type="button" id="copy-key">
+        <span class="cp-label">API Key</span>
+        <code class="cp-value" id="api-key"></code>
+        <svg class="cp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="3"/><path d="M5 16a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3h7a3 3 0 0 1 3 2"/></svg>
+        <span class="cp-state" aria-hidden="true">已复制</span>
+      </button>
+      <p class="sr-only" id="copy-status" role="status"></p>
+    </section>
+  </div>
 
   <!-- ========== 开奖页 ========== -->
-  <section class="view" id="view-draw" role="tabpanel" aria-labelledby="tab-draw" hidden style="--base: 60ms">
-    <!-- 多奖池竖向滚动列表，卡片由脚本按 /claim/status 返回的奖池渲染 -->
-    <ul class="pool-list rise" id="pool-list" aria-label="奖池列表"></ul>
-  </section>
+  <div class="stage draw-stage" data-parked inert>
+    <section class="view" id="view-draw" role="tabpanel" aria-labelledby="tab-draw" style="--base: 60ms">
+      <!-- 多奖池竖向滚动列表，卡片由脚本按 /claim/status 返回的奖池渲染 -->
+      <ul class="pool-list" id="pool-list" aria-label="奖池列表"></ul>
+    </section>
+  </div>
 </main>
 
 <dialog id="draw-detail" class="draw-detail" aria-labelledby="detail-title" closedby="any">
@@ -436,6 +488,10 @@ body[data-view="draw"] .wordmark { opacity: 0; translate: -14px 0; }
   </div>
   <div class="draw-state" id="result" hidden role="status" aria-live="polite"></div>
 </dialog>
+
+<svg id="lg-svg-root" width="0" height="0" style="position:fixed;inset:0;pointer-events:none" aria-hidden="true">
+  <defs id="lg-svg-defs"></defs>
+</svg>
 
 <nav class="dock" aria-label="页面切换">
   <div class="dock-track" role="tablist">
@@ -530,37 +586,45 @@ const maskKey = k => {
   return clean.slice(0, 8) + '•'.repeat(10) + clean.slice(-4);
 };
 
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
+}
+
+function setData(el, key, value) {
+  if (el.dataset[key] === value) return;
+  if (value === undefined) delete el.dataset[key];
+  else el.dataset[key] = value;
+}
+
+function setVar(el, name, value) {
+  if (el.style.getPropertyValue(name) !== value) el.style.setProperty(name, value);
+}
+
 function renderHome() {
   const baseUrl = appStatus.base_url || `${location.origin}/v1`;
-  $('#base-url').textContent = baseUrl;
-  $('#base-url').dataset.value = baseUrl;
+  const base = $('#base-url');
+  setText(base, baseUrl);
+  setData(base, 'value', baseUrl);
 
+  let text, value, action;
   if (!statusLoaded) {
-    keyEl.textContent = '正在同步状态…';
-    delete keyEl.dataset.value;
-    delete keyEl.dataset.action;
+    text = '正在同步状态…';
   } else if (!appStatus.authenticated || !appStatus.verified) {
-    keyEl.textContent = '点此通过 Discord 验证身份';
-    delete keyEl.dataset.value;
-    keyEl.dataset.action = 'login';
+    text = '点此通过 Discord 验证身份';
+    action = 'login';
   } else if (appStatus.key_disabled) {
-    keyEl.textContent = '当前专属密钥已被停用';
-    delete keyEl.dataset.value;
-    delete keyEl.dataset.action;
+    text = '当前专属密钥已被停用';
   } else if (appStatus.primary_key) {
     // 显示打码后的 Key（防截图/直播泄露），复制的是完整值
-    keyEl.textContent = maskKey(appStatus.primary_key);
-    keyEl.dataset.value = appStatus.primary_key;
-    delete keyEl.dataset.action;
+    text = maskKey(appStatus.primary_key);
+    value = appStatus.primary_key;
   } else {
-    keyEl.textContent = '暂无可用密钥 · 点此前往开奖';
-    delete keyEl.dataset.value;
-    keyEl.dataset.action = 'draw';
+    text = '暂无可用密钥 · 点此前往开奖';
+    action = 'draw';
   }
-
-  if (document.documentElement.classList.contains('ready')) {
-    fitWordmark();
-  }
+  setText(keyEl, text);
+  setData(keyEl, 'value', value);
+  setData(keyEl, 'action', action);
 }
 
 // ================= 整块复制 =================
@@ -657,116 +721,143 @@ function computePoolMetrics(pool) {
   };
 }
 
-function renderPoolList(resetForEntrance = false) {
-  poolList.replaceChildren();
-  const pools = Array.isArray(appStatus.pools) ? appStatus.pools : [];
+// 奖池 ID 对应稳定的按钮和玻璃表面，null 单独留给空态。
+const cards = new Map();
+let barRaf = 0, drawStart = 0;
 
-  if (pools.length === 0) {
-    const li = document.createElement('li');
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'draw-card';
-    btn.dataset.empty = '1';
-    btn.setAttribute('aria-haspopup', 'dialog');
-    btn.setAttribute('aria-controls', 'draw-detail');
+function createCard(id) {
+  const li = document.createElement('li');
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'draw-card';
+  if (id === null) btn.dataset.empty = '1';
+  else btn.dataset.poolId = id;
+  btn.setAttribute('aria-haspopup', 'dialog');
+  btn.setAttribute('aria-controls', 'draw-detail');
 
-    const nameEl = document.createElement('span');
-    nameEl.className = 'draw-name';
-    nameEl.textContent = '暂无开放奖池';
+  const name = document.createElement('span');
+  name.className = 'draw-name';
+  const desc = document.createElement('span');
+  desc.className = 'draw-desc';
+  const count = document.createElement('span');
+  count.className = 'count';
+  const num = document.createElement('b');
+  const suffix = document.createElement('span');
+  count.append(num, suffix);
 
-    const descEl = document.createElement('span');
-    descEl.className = 'draw-desc';
-    descEl.textContent = '当前暂无正在进行的抽奖池，请留意社区公告~';
+  const bar = document.createElement('span');
+  bar.className = 'line-bar';
+  bar.setAttribute('aria-hidden', 'true');
+  const fill = document.createElement('i');
+  bar.appendChild(fill);
+  btn.append(name, createArrowSvg(), desc, count, bar);
+  li.appendChild(btn);
+  if (id === null) {
+    name.textContent = '暂无开放奖池';
+    desc.textContent = '当前暂无正在进行的抽奖池，请留意社区公告~';
+    num.textContent = '—';
+    suffix.textContent = '等待管理员发布新活动';
+  }
+  return { li, btn, name, desc, num, suffix, fill, countRaf: 0 };
+}
 
-    const countEl = document.createElement('span');
-    countEl.className = 'count';
-    const bEl = document.createElement('b');
-    bEl.textContent = '—';
-    const sEl = document.createElement('span');
-    sEl.textContent = '等待管理员发布新活动';
-    countEl.append(bEl, sEl);
-
-    const barEl = document.createElement('span');
-    barEl.className = 'line-bar';
-    barEl.setAttribute('aria-hidden', 'true');
-    const barFill = document.createElement('i');
-    barFill.style.setProperty('--p', '0%');
-    barEl.appendChild(barFill);
-
-    btn.append(nameEl, createArrowSvg(), descEl, countEl, barEl);
-    li.appendChild(btn);
-    poolList.appendChild(li);
-    return;
+function renderPoolList() {
+  const pools = appStatus.pools.length ? appStatus.pools : [null];
+  const ids = new Set(pools.map(pool => pool ? String(pool.id) : null));
+  const parked = stages.draw.hasAttribute('data-parked');
+  let changed = false;
+  for (const [id, card] of cards) {
+    if (ids.has(id)) continue;
+    cancelAnimationFrame(card.countRaf);
+    card.li.remove();
+    cards.delete(id);
+    changed = true;
   }
 
+  let next = poolList.firstElementChild;
   for (const pool of pools) {
-    const metrics = computePoolMetrics(pool);
-    const li = document.createElement('li');
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'draw-card';
-    btn.dataset.poolId = String(pool.id);
-    btn.setAttribute('aria-haspopup', 'dialog');
-    btn.setAttribute('aria-controls', 'draw-detail');
+    const id = pool ? String(pool.id) : null;
+    let card = cards.get(id);
+    if (!card) {
+      card = createCard(id);
+      // 入场途中到账的新奖池跟随列表的进度，退场途中也一起淡出。
+      if (!parked && stages.draw.classList.contains('is-entering')) {
+        const delay = reduceMotion.matches ? '0ms' : 'var(--base)';
+        card.btn.style.animationDelay = `calc(${delay} - ${performance.now() - drawStart}ms)`;
+      }
+      if (!parked && leaving.length) fadeGlass(card.btn);
+      cards.set(id, card);
+      changed = true;
+    }
+    if (card.li !== next) {
+      if (card.li.parentNode && poolList.moveBefore) {
+        poolList.moveBefore(card.li, next);
+      } else {
+        const focused = document.activeElement === card.btn;
+        poolList.insertBefore(card.li, next);
+        if (focused) card.btn.focus({ preventScroll: true });
+      }
+    }
+    next = card.li.nextElementSibling;
+    if (!pool) continue;
 
-    const nameEl = document.createElement('span');
-    nameEl.className = 'draw-name';
-    nameEl.textContent = String(pool.title || '抽奖活动');
+    const { num, suffix, pct } = computePoolMetrics(pool);
+    setText(card.name, String(pool.title || '抽奖活动'));
+    setText(card.desc, String(pool.description || '').trim() || formatRewardSummary(pool));
+    setText(card.suffix, suffix);
+    // 同值轮询不能打断正在播放的数字和进度条。
+    if (card.num.dataset.count !== String(num)) {
+      cancelAnimationFrame(card.countRaf);
+      card.num.dataset.count = String(num);
+      setText(card.num, parked ? '0' : String(num));
+    }
+    if (card.fill.dataset.pct !== String(pct)) {
+      card.fill.dataset.pct = String(pct);
+      if (!parked && !barRaf) setVar(card.fill, '--p', pct + '%');
+    }
+  }
+  if (changed) liquidGlass.sync();
+}
 
-    const descEl = document.createElement('span');
-    descEl.className = 'draw-desc';
-    descEl.textContent = String(pool.description || '').trim() || formatRewardSummary(pool);
-
-    const countEl = document.createElement('span');
-    countEl.className = 'count';
-    const bEl = document.createElement('b');
-    bEl.dataset.count = String(metrics.num);
-    bEl.textContent = resetForEntrance ? '0' : String(metrics.num);
-    const sEl = document.createElement('span');
-    sEl.textContent = metrics.suffix;
-    countEl.append(bEl, sEl);
-
-    const barEl = document.createElement('span');
-    barEl.className = 'line-bar';
-    barEl.setAttribute('aria-hidden', 'true');
-    const barFill = document.createElement('i');
-    barFill.dataset.pct = String(metrics.pct);
-    barFill.style.setProperty('--p', resetForEntrance ? '0%' : `${metrics.pct}%`);
-    barEl.appendChild(barFill);
-
-    btn.append(nameEl, createArrowSvg(), descEl, countEl, barEl);
-    li.appendChild(btn);
-    poolList.appendChild(li);
+function resetSlots() {
+  cancelAnimationFrame(barRaf);
+  barRaf = 0;
+  for (const [id, card] of cards) {
+    card.btn.style.removeProperty('animation-delay');
+    if (id === null) continue;
+    cancelAnimationFrame(card.countRaf);
+    setText(card.num, '0');
+    setVar(card.fill, '--p', '0%');
   }
 }
 
 function fillSlots() {
-  poolList.querySelectorAll('.draw-card').forEach(card => {
-    const bEl = card.querySelector('b[data-count]');
-    const barFill = card.querySelector('.line-bar > i[data-pct]');
-    if (barFill) {
-      const targetPct = Number(barFill.dataset.pct) || 0;
-      barFill.style.setProperty('--p', '0%');
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        barFill.style.setProperty('--p', `${targetPct}%`);
-      }));
-    }
-    if (bEl) {
-      countUp(bEl, Number(bEl.dataset.count) || 0);
-    }
+  drawStart = performance.now();
+  for (const [id, card] of cards) {
+    if (id !== null) countUp(card, Number(card.num.dataset.count));
+  }
+  // 先让零宽起点生效，两帧后统一读取最新目标，避免轮询期间写回旧值。
+  barRaf = requestAnimationFrame(() => {
+    barRaf = requestAnimationFrame(() => {
+      barRaf = 0;
+      for (const [id, card] of cards) {
+        if (id !== null) setVar(card.fill, '--p', card.fill.dataset.pct + '%');
+      }
+    });
   });
 }
 
-function countUp(el, to, dur = 800) {
-  if (reduceMotion.matches) { el.textContent = String(to); return; }
+function countUp(card, to, dur = 800) {
+  cancelAnimationFrame(card.countRaf);
+  if (reduceMotion.matches || !to) { setText(card.num, String(to)); return; }
   const t0 = performance.now() + 150;
   const ease = t => 1 - Math.pow(1 - t, 4);
   const step = now => {
     const p = Math.min(1, Math.max(0, (now - t0) / dur));
-    el.textContent = String(Math.round(to * ease(p)));
-    if (p < 1) requestAnimationFrame(step);
+    setText(card.num, String(Math.round(to * ease(p))));
+    if (p < 1) card.countRaf = requestAnimationFrame(step);
   };
-  requestAnimationFrame(step);
+  card.countRaf = requestAnimationFrame(step);
 }
 
 // 中签后的“解码”揭晓效果
@@ -1008,7 +1099,7 @@ function renderPoolDetail(pool, { forceFreshWin = false, instantJustLost = false
 
 poolList.addEventListener('click', e => {
   const card = e.target.closest('.draw-card');
-  if (!card || switching || detail.open) return;
+  if (!card || current !== visible || detail.open) return;
   if (card.dataset.empty) {
     renderEmptyDetail();
     detail.showModal();
@@ -1110,7 +1201,7 @@ function applyStatusPayload(data) {
   }
 
   renderHome();
-  renderPoolList(current !== 'draw');
+  renderPoolList();
 
   if (detail.open && activePoolId) {
     const updated = appStatus.pools.find(p => p.id === activePoolId);
@@ -1170,7 +1261,11 @@ function tick() {
 const pill = $('.dock-pill');
 const tabs = [...document.querySelectorAll('.tab')];
 const order = ['home', 'draw'];
-let current = 'home', switching = false;
+const stages = { home: $('.home-stage'), draw: $('.draw-stage') };
+const centers = new Map();
+// current 跟随选中标签，visible 到退场结束才交接。
+let current = 'home', visible = 'home';
+let leaving = [];
 
 // 入场顺序：'bottom' = 下面那块先浮起，'top' = 从上往下
 const STAGGER_FROM = 'bottom';
@@ -1178,32 +1273,92 @@ function indexRise(view) {
   const els = [...view.querySelectorAll('.rise')];
   els.forEach((el, i) => el.style.setProperty('--i', STAGGER_FROM === 'bottom' ? els.length - 1 - i : i));
 }
-function movePill(animate = true) {
-  const active = tabs.find(t => t.dataset.target === current);
-  pill.classList.toggle('animated', animate);
-  pill.style.setProperty('--w', active.offsetWidth + 'px');
-  pill.style.setProperty('--x', active.offsetLeft + 'px');
+function movePill() {
+  const x = centers.get(current);
+  if (x === undefined) return;
+  setVar(pill, '--x', x + 'px');
 }
-async function switchView(name) {
-  if (name === current || switching) return;
+
+function measureTabs() {
+  for (const tab of tabs) {
+    centers.set(tab.dataset.target, tab.offsetLeft + tab.offsetWidth / 2 - 7);
+  }
+  movePill();
+}
+
+const tabObserver = new ResizeObserver(measureTabs);
+tabs.forEach(tab => tabObserver.observe(tab, { box: 'border-box' }));
+
+poolList.addEventListener('animationend', e => {
+  if (e.target === poolList && (e.animationName === 'pool-lift' || e.animationName === 'scrollbar-in')) {
+    stages.draw.classList.remove('is-entering');
+  }
+});
+
+const leaveTiming = { duration: 200, easing: 'cubic-bezier(.55, 0, 1, .45)', fill: 'forwards' };
+
+function fadeGlass(glass) {
+  const slide = leaving[0];
+  const fade = glass.animate([{ offset: 1, opacity: 0 }], leaveTiming);
+  if (slide.startTime !== null) {
+    fade.playbackRate = slide.playbackRate;
+    fade.startTime = slide.startTime;
+  }
+  leaving.push(fade);
+}
+
+function finishSwitch() {
+  for (const animation of leaving) animation.cancel();
+  leaving = [];
+  if (current === visible) return;
+  const from = stages[visible], to = stages[current];
+  from.setAttribute('data-parked', '');
+  from.classList.remove('is-entering');
+  if (visible === 'draw') resetSlots();
+  visible = current;
+  to.removeAttribute('data-parked');
+  to.inert = false;
+  to.classList.add('is-entering');
+  if (visible === 'draw') fillSlots();
+}
+
+function switchView(name) {
+  if (name === current || !order.includes(name)) return;
   if (detail.open) detail.close();
-  switching = true;
-  const from = $(`#view-${current}`), to = $(`#view-${name}`);
-  from.style.setProperty('--leave-x', order.indexOf(name) > order.indexOf(current) ? '-24px' : '24px');
+  const from = stages[visible];
   current = name;
   document.body.dataset.view = name;
-  tabs.forEach(t => {
-    const on = t.dataset.target === name;
-    t.setAttribute('aria-selected', on); t.tabIndex = on ? 0 : -1;
+  tabs.forEach(tab => {
+    const on = tab.dataset.target === current;
+    tab.setAttribute('aria-selected', on);
+    tab.tabIndex = on ? 0 : -1;
+    if (on && from.contains(document.activeElement)) tab.focus({ preventScroll: true });
   });
-  movePill(true);
-  from.classList.add('is-leaving');
-  if (from.getAnimations().length) await new Promise(r => setTimeout(r, 200));
-  from.classList.remove('is-leaving'); from.hidden = true;
-  to.hidden = false; // display:none → 显示，会自动重放 .rise 入场动画
-  if (name === 'draw') fillSlots();
-  else fitWordmark();
-  switching = false;
+  pill.classList.add('animated');
+  movePill();
+  from.inert = current !== visible;
+
+  if (reduceMotion.matches || !document.documentElement.classList.contains('ready')) {
+    finishSwitch();
+    return;
+  }
+  // 交接前反选，沿原时间轴退回。交接后反选，从尚在入场的玻璃透明度继续淡出。
+  if (leaving.length) {
+    if (current === visible && !leaving[0].currentTime) finishSwitch();
+    else for (const animation of leaving) animation.reverse();
+    return;
+  }
+
+  const x = name === 'draw' ? '-24px' : '24px';
+  const slide = $('.view', from).animate([{ offset: 1, translate: x + ' 0' }], leaveTiming);
+  leaving.push(slide);
+  from.querySelectorAll('.copy-panel, .draw-card').forEach(fadeGlass);
+  if (visible === 'draw') {
+    leaving.push(poolList.animate([{ offset: 1, scrollbarColor: 'rgb(220 228 255 / 0) transparent' }], leaveTiming));
+  }
+  slide.onfinish = () => {
+    if (leaving[0] === slide && slide.playState === 'finished') finishSwitch();
+  };
 }
 tabs.forEach(t => t.addEventListener('click', () => switchView(t.dataset.target)));
 $('.dock-track').addEventListener('keydown', e => {
@@ -1213,12 +1368,309 @@ $('.dock-track').addEventListener('keydown', e => {
   e.preventDefault(); switchView(order[n]); tabs[n].focus();
 });
 document.addEventListener('click', e => { const g = e.target.closest('[data-goto]'); if (g) switchView(g.dataset.goto); });
-addEventListener('resize', () => movePill(false));
+addEventListener('resize', () => {
+  pill.classList.remove('animated');
+  measureTabs();
+});
+
+// ================= 统一 Apple Liquid Glass 物理折射与紧致追光引擎 =================
+// 覆盖底部切换条 (.dock-track)、首页 URL/Key (.copy-panel)、奖池卡片 (.draw-card) 与抽奖弹窗 (.draw-detail)：
+// 1. 通用圆角矩形 SDF + iOS 26 圆弧斜面折射 pull = bend * (1 - sqrt((2 - u) * u))，中心平坦区严格 0 位移 0 模糊；
+// 2. RGB 三通道 ±4.5% 真实光学棱镜边 + 向量场亚像素平滑；
+// 3. 过阻尼紧致光学跟随（外框稳固不果冻化，鼠标划过时产生清澈光线折射流与边缘追光）；
+// 4. ResizeObserver 自动适配显隐/尺寸变化，奖池列表重绘时自动回收旧 SVG filter 杜绝泄漏。
+const liquidGlass = (() => {
+  const SELECTOR = '.dock-track, .copy-panel, .draw-card, .draw-detail';
+  const defs = $('#lg-svg-defs');
+  const canRefract = Boolean(defs) && ('chrome' in window) && !/Firefox/i.test(navigator.userAgent);
+  if (!canRefract) return { sync() {} };
+
+  const NS = 'http://www.w3.org/2000/svg';
+  const surfaces = new Map(), lenses = new Map();
+  let uid = 0, useBmp;
+
+  const ro = new ResizeObserver(entries => {
+    // 先读完布局再写滤镜，沿用 offset 尺寸，避免按下缩放或入场位移影响取样。
+    const sizes = entries.map(({ target: el }) => ({
+      surf: surfaces.get(el), w: el.offsetWidth, h: el.offsetHeight,
+      r: parseFloat(getComputedStyle(el).borderTopLeftRadius) || 16,
+    }));
+    for (const { surf, w, h, r } of sizes) surf?.resize(w, h, r);
+  });
+
+  function mkSvg(tag, attrs) {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    return n;
+  }
+
+  // 24 位 BMP 自上而下写 BGR，行尾对齐到 4 字节。只改 R/G，不经过画布回读。
+  function bmpPixels(w, h) {
+    const stride = (w * 3 + 3) & ~3;
+    const data = new Uint8Array(54 + stride * h);
+    const header = new DataView(data.buffer);
+    header.setUint16(0, 0x4d42, true);
+    header.setUint32(2, data.length, true);
+    header.setUint32(10, 54, true);
+    header.setUint32(14, 40, true);
+    header.setInt32(18, w, true);
+    header.setInt32(22, -h, true);
+    header.setUint16(26, 1, true);
+    header.setUint16(28, 24, true);
+    header.setUint32(34, stride * h, true);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0, p = 54 + y * stride; x < w; x++, p += 3) data[p] = 128;
+    }
+    return { data, stride, start: 54, step: 3, red: 2,
+      url: () => 'data:image/bmp;base64,' + data.toBase64() };
+  }
+
+  function pngPixels(w, h) {
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    const image = ctx.createImageData(w, h);
+    const data = image.data;
+    for (let p = 0; p < data.length; p += 4) {
+      data[p + 2] = 128;
+      data[p + 3] = 255;
+    }
+    return { data, stride: w * 4, start: 0, step: 4, red: 0, url() {
+      ctx.putImageData(image, 0, 0);
+      return cv.toDataURL();
+    } };
+  }
+
+  // 启动时只探测一次，特意选带行尾补齐的窄图。探测期间登记的表面也要观察。
+  async function supportsBmp() {
+    if (typeof Uint8Array.prototype.toBase64 !== 'function') return false;
+    try {
+      const probe = new Image();
+      probe.src = bmpPixels(1, 2).url();
+      await probe.decode();
+      return probe.naturalWidth === 1 && probe.naturalHeight === 2;
+    } catch { return false; }
+  }
+  supportsBmp().then(ok => {
+    useBmp = ok;
+    for (const el of surfaces.keys()) ro.observe(el, { box: 'border-box' });
+  });
+
+  // 同尺寸共用几何基底、工作缓冲及静态贴图，各表面独立保存追光状态和已提交的图。
+  function createLens(cssW, cssH, cssR) {
+    const dpi = cssW * cssH <= 16000 ? 2 : Math.min(1, 220 / Math.max(cssW, cssH, 220));
+    const w = Math.max(24, Math.round(cssW * dpi));
+    const h = Math.max(16, Math.round(cssH * dpi));
+    const pixels = useBmp ? bmpPixels(w, h) : pngPixels(w, h);
+    if (!pixels) return null;
+    const { data, stride, start, step, red } = pixels;
+    const buf = new Float32Array(w * h * 2);
+    // 保留 JS 双精度，叠加鼠标折射后才写入 Float32，避免边缘量化偏差。
+    const base = new Float64Array(buf.length);
+    const hx = cssW * .5, hy = cssH * .5, minHalf = Math.min(hx, hy);
+    const r = Math.min(cssR, minHalf);
+    const bx = Math.max(0, hx - r), by = Math.max(0, hy - r);
+    const depth = Math.min(r * .64, 6.8 + Math.min(4.2, Math.max(0, minHalf - 12.5) * .08));
+    const bend = depth * 1.32;
+    const sig2 = 310 + Math.min(1500, Math.max(0, minHalf - 13) * 22);
+    const aspectY = minHalf < 30 ? 1.45 : 1.08;
+    const lensGain = minHalf < 30 ? .24 : .18;
+    const px = Float64Array.from({ length: w }, (_, x) => (x + .5) / dpi - hx);
+    let peak = 1;
+    for (let y = 0, i = 0; y < h; y++) {
+      const py = (y + .5) / dpi - hy;
+      const vy = py - Math.max(-by, Math.min(by, py));
+      for (let x = 0; x < w; x++, i += 2) {
+        const vx = px[x] - Math.max(-bx, Math.min(bx, px[x]));
+        const dist = Math.hypot(vx, vy);
+        const edge = dist - r;
+        if (edge <= -depth || dist <= 1e-4) continue;
+        const u = Math.max(0, Math.min(1, -edge / depth));
+        const pull = bend * (1 - Math.sqrt((2 - u) * u));
+        base[i] = -(vx / dist) * pull;
+        base[i + 1] = -(vy / dist) * pull;
+        peak = Math.max(peak, Math.abs(base[i]), Math.abs(base[i + 1]));
+      }
+    }
+
+    // 只有最终 R/G 字节变化才重编码，色散比例仍按当前帧的峰值计算。
+    let href;
+    function encode(maxD) {
+      const scale = maxD * 2;
+      let changed = !href;
+      for (let y = 0, i = 0; y < h; y++) {
+        for (let x = 0, p = start + y * stride; x < w; x++, i += 2, p += step) {
+          const r = Math.round((buf[i] / scale + .5) * 255);
+          const g = Math.round((buf[i + 1] / scale + .5) * 255);
+          if (data[p + red] !== r || data[p + 1] !== g) {
+            data[p + red] = r;
+            data[p + 1] = g;
+            changed = true;
+          }
+        }
+      }
+      if (changed) href = pixels.url();
+      return { href, scale };
+    }
+
+    buf.set(base);
+    const idle = encode(peak);
+    // 静态图提前请求解码。动态帧同步提交，避免按压和松开时排队。
+    const preview = new Image();
+    preview.src = idle.href;
+    preview.decode?.().catch(() => {});
+    const weights = new Float64Array(w * h);
+    let lastX, lastY;
+    return function map(st) {
+      if (st.amp <= .004) return idle;
+      // 鼠标中心完全相同时复用高斯权重，振幅、速度和峰值仍逐帧计算。
+      const moved = st.mx !== lastX || st.my !== lastY;
+      lastX = st.mx; lastY = st.my;
+      const mxPx = st.mx * cssW - hx, myPx = st.my * cssH - hy;
+      const flowX = st.vx * cssW * .16, flowY = st.vy * cssH * .22;
+      let maxD = 1;
+      for (let y = 0, i = 0; y < h; y++) {
+        const qy = (y + .5) / dpi - hy - myPx;
+        const y2 = (qy * aspectY) * (qy * aspectY);
+        const dyGain = -qy * (lensGain * 1.25) - flowY * .42;
+        for (let x = 0; x < w; x++, i += 2) {
+          const qx = px[x] - mxPx;
+          if (moved) weights[i >> 1] = Math.exp(-(qx * qx + y2) / sig2);
+          const wave = weights[i >> 1] * st.amp;
+          const dx = base[i] + (-qx * lensGain - flowX * .42) * wave;
+          const dy = base[i + 1] + dyGain * wave;
+          buf[i] = dx; buf[i + 1] = dy;
+          maxD = Math.max(maxD, Math.abs(dx), Math.abs(dy));
+        }
+      }
+      return encode(maxD);
+    };
+  }
+
+  function createSurface(el) {
+    const fid = `lg-f-${++uid}`;
+    const filterEl = mkSvg('filter', { id: fid, filterUnits: 'userSpaceOnUse', 'color-interpolation-filters': 'sRGB', x: 0, y: 0, width: 100, height: 40 });
+    const feImg = mkSvg('feImage', { x: 0, y: 0, width: 100, height: 40, preserveAspectRatio: 'none', result: 'raw_map' });
+    const feBlur = mkSvg('feGaussianBlur', { in: 'raw_map', stdDeviation: '0.72', edgeMode: 'duplicate', result: 'map' });
+    const dispR = mkSvg('feDisplacementMap', { in: 'SourceGraphic', in2: 'map', scale: 18, xChannelSelector: 'R', yChannelSelector: 'G', result: 'r_raw' });
+    const matR = mkSvg('feColorMatrix', { in: 'r_raw', type: 'matrix', values: '1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0', result: 'r_ch' });
+    const dispG = mkSvg('feDisplacementMap', { in: 'SourceGraphic', in2: 'map', scale: 18, xChannelSelector: 'R', yChannelSelector: 'G', result: 'g_raw' });
+    const matG = mkSvg('feColorMatrix', { in: 'g_raw', type: 'matrix', values: '0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0', result: 'g_ch' });
+    const dispB = mkSvg('feDisplacementMap', { in: 'SourceGraphic', in2: 'map', scale: 18, xChannelSelector: 'R', yChannelSelector: 'G', result: 'b_raw' });
+    const matB = mkSvg('feColorMatrix', { in: 'b_raw', type: 'matrix', values: '0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0', result: 'b_ch' });
+    const blendRG = mkSvg('feBlend', { in: 'r_ch', in2: 'g_ch', mode: 'screen', result: 'rg' });
+    const blendRGB = mkSvg('feBlend', { in: 'rg', in2: 'b_ch', mode: 'screen' });
+    filterEl.append(feImg, feBlur, dispR, matR, dispG, matG, dispB, matB, blendRG, blendRGB);
+    defs.appendChild(filterEl);
+
+    let cssW = 0, cssH = 0, cssR = 16, raf = 0, lens, lastMap;
+    const st = { mx: .5, my: .5, vx: 0, vy: 0, tx: .5, ty: .5, amp: 0, tAmp: 0, hover: false };
+
+    function resize(nw, nh, nr) {
+      if (nw < 16 || nh < 12) return;
+      if (nw === cssW && nh === cssH && Math.abs(nr - cssR) < .5) return;
+      const key = `${nw}x${nh}:${nr}`;
+      lens = lenses.get(key) || createLens(nw, nh, nr);
+      if (!lens) return;
+      // 窗口连续缩放时，只留最近几种尺寸，仍在用的镜片由各表面持有。
+      lenses.delete(key);
+      lenses.set(key, lens);
+      if (lenses.size > 8) lenses.delete(lenses.keys().next().value);
+      cssW = nw; cssH = nh; cssR = nr;
+      for (const n of [filterEl, feImg]) { n.setAttribute('width', cssW); n.setAttribute('height', cssH); }
+      const bf = `url(#${fid}) saturate(1.14) brightness(1.03)`;
+      el.style.backdropFilter = bf;
+      el.style.webkitBackdropFilter = bf;
+      renderMap();
+    }
+
+    function setScale(node, scale) {
+      const value = scale.toFixed(2);
+      if (node.getAttribute('scale') !== value) node.setAttribute('scale', value);
+    }
+
+    function renderMap() {
+      if (!lens) return;
+      const map = lens(st);
+      if (map.href !== lastMap?.href) feImg.setAttribute('href', map.href);
+      if (map.scale !== lastMap?.scale) {
+        setScale(dispR, map.scale * 1.045);
+        setScale(dispG, map.scale);
+        setScale(dispB, map.scale * .955);
+      }
+      lastMap = map;
+    }
+
+    function step() {
+      raf = 0;
+      const prevX = st.mx, prevY = st.my;
+      st.mx += (st.tx - st.mx) * .4;
+      st.my += (st.ty - st.my) * .4;
+      st.vx = st.mx - prevX;
+      st.vy = st.my - prevY;
+      st.amp += (st.tAmp - st.amp) * (st.hover ? .32 : .24);
+      if (st.amp < .002 && !st.hover) st.amp = 0;
+
+      setVar(el, '--mx', (st.mx * 100).toFixed(1) + '%');
+      setVar(el, '--my', (st.my * 100).toFixed(1) + '%');
+      setVar(el, '--glow', Math.min(1, st.amp).toFixed(3));
+      const ang = Math.atan2(st.my - .5, st.mx - .5) * 180 / Math.PI + 90;
+      if (st.amp > .02) setVar(el, '--ang', ang.toFixed(1) + 'deg');
+
+      renderMap();
+
+      const moving = st.hover
+        ? (Math.hypot(st.tx - st.mx, st.ty - st.my) > .001 || Math.abs(st.tAmp - st.amp) > .003)
+        : st.amp > 0;
+      if (moving) raf = requestAnimationFrame(step);
+    }
+    const kick = () => { if (!raf && !reduceMotion.matches) raf = requestAnimationFrame(step); };
+
+    function point(e) {
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      st.tx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      st.ty = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+      if (e.type === 'pointerenter') { st.mx = st.tx; st.my = st.ty; }
+      st.hover = true; st.tAmp = 1; kick();
+    }
+    el.addEventListener('pointerenter', point);
+    el.addEventListener('pointermove', point);
+    el.addEventListener('pointerdown', () => { st.tAmp = 1.16; kick(); });
+    el.addEventListener('pointerup', () => { if (st.hover) { st.tAmp = 1; kick(); } });
+    el.addEventListener('pointerleave', () => { st.hover = false; st.tAmp = 0; kick(); });
+
+    if (useBmp !== undefined) ro.observe(el, { box: 'border-box' });
+    return {
+      resize,
+      destroy() {
+        if (raf) cancelAnimationFrame(raf);
+        ro.unobserve(el);
+        filterEl.remove();
+      },
+    };
+  }
+
+  function sync() {
+    for (const [el, surf] of surfaces) {
+      if (!el.isConnected) {
+        surf.destroy();
+        surfaces.delete(el);
+      }
+    }
+    document.querySelectorAll(SELECTOR).forEach(el => {
+      if (!surfaces.has(el)) surfaces.set(el, createSurface(el));
+    });
+  }
+
+  return { sync };
+})();
 
 // ================= 启动：图片解码完成后再开始“虚→实” =================
 document.querySelectorAll('.view').forEach(indexRise);
 renderHome();
-renderPoolList(true);
+renderPoolList();
 void refreshStatus();
 setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden && !joiningPoolId) void refreshStatus(); }, 20000);
@@ -1230,17 +1682,18 @@ function revealPage() {
   if (document.documentElement.classList.contains('ready')) return;
   fitWordmark();
   document.documentElement.classList.add('ready');
-  movePill(false);
+  measureTabs();
+  document.fonts?.ready.then(measureTabs);
 }
 // 品牌字的底边跟随复制胶囊的实际位置（各断点下胶囊高度不同），用 offsetTop 不受入场位移影响
 function fitWordmark() {
-  const home = $('#view-home');
-  if (home.hidden) return;
-  const top = home.offsetTop - $('.stage').scrollTop;
-  const root = document.documentElement.style;
-  root.setProperty('--wm-avail', top + 'px');
-  root.setProperty('--wm-bottom', document.documentElement.clientHeight - top + 14 + 'px');
+  const top = $('#view-home').offsetTop - stages.home.scrollTop;
+  const bottom = document.documentElement.clientHeight - top + 14;
+  const mark = $('.wordmark');
+  setVar(mark, '--wm-avail', top + 'px');
+  setVar(mark, '--wm-bottom', bottom + 'px');
 }
+new ResizeObserver(fitWordmark).observe($('#view-home'));
 addEventListener('resize', fitWordmark);
 // 大图慢载时，3 秒后先显示操作区，等原图解码完成再启动雨层。
 const revealTimer = setTimeout(revealPage, 3000);
