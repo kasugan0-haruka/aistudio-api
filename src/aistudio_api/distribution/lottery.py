@@ -23,8 +23,10 @@ from .store import (
     _json_list,
     distribution_store,
     is_player_ip,
+    normalize_client_ip,
     normalize_quota_map,
     normalize_str_list,
+    record_user_device_in_tx,
     record_user_ip_in_tx,
 )
 
@@ -525,16 +527,18 @@ def _admin_entries(
     # 先按全池报名人数计数，最后再筛选中奖名单。公网响应只使用 _row_to_entry。
     placeholders = ",".join("?" for _ in pool_ids)
     rows = conn.execute(
-        f"""SELECT * FROM (
+        f"""SELECT e.*, COALESCE(r.country, '') AS join_country FROM (
                 SELECT *, COUNT(*) OVER (PARTITION BY pool_id, join_ip) - 1 AS peers
                 FROM lottery_entries WHERE pool_id IN ({placeholders})
-            ) WHERE ? = 0 OR status='won' ORDER BY joined_at ASC""",
+            ) e LEFT JOIN user_ip_records r ON r.discord_id=e.discord_id AND r.ip=e.join_ip
+            WHERE ? = 0 OR e.status='won' ORDER BY e.joined_at ASC""",
         (*pool_ids, winners_only),
     )
     return [
         {
             **_row_to_entry(row),
             "join_ip": row["join_ip"],
+            "join_country": row["join_country"],
             "same_ip_in_pool": row["peers"] if is_player_ip(row["join_ip"]) else 0,
         }
         for row in rows
@@ -601,8 +605,7 @@ def list_public_pools(
 ) -> list[dict[str, Any]]:
     """Return non-cancelled pools (`open`, `upcoming`, or `drawn` within 48h) for `/claim/status`."""
     now = time.time() if now_ts is None else now_ts
-    tick_lottery_scheduler(now_ts=now)
-    with distribution_store.connect(create=False) as conn:
+    with distribution_store.portal_reader("lottery_pools") as conn:
         if conn is None:
             return []
         cutoff_48h = now - 48.0 * 3600.0
@@ -804,6 +807,9 @@ def join_pool(
     verify_ttl_days: int = DEFAULT_VERIFY_TTL_DAYS,
     now_ts: float | None = None,
     client_ip: str | None = None,
+    country: str = "",
+    user_agent: str = "",
+    device_id: str = "",
 ) -> dict[str, Any]:
     """Player signup for a `scheduled` pool or single-shot draw for an `instant` pool."""
     now = time.time() if now_ts is None else now_ts
@@ -864,11 +870,33 @@ def join_pool(
                 (pid, uid),
             ).fetchone()
 
+            if existing is not None:
+                # 已报名时仍可能来自新浏览器，原报名 IP 和报名次数保持不变。
+                if device_id:
+                    record_user_device_in_tx(
+                        conn,
+                        uid,
+                        device_id,
+                        normalize_client_ip(client_ip),
+                        country,
+                        user_agent,
+                        "lottery_join",
+                        now,
+                    )
+                conn.commit()
+                return _row_to_entry(existing)
+
             if pool["mode"] == "scheduled":
-                if existing is not None:
-                    conn.commit()
-                    return _row_to_entry(existing)
-                ip = record_user_ip_in_tx(conn, uid, client_ip, "lottery_join", now)
+                ip = record_user_ip_in_tx(
+                    conn,
+                    uid,
+                    client_ip,
+                    "lottery_join",
+                    now,
+                    country=country,
+                    user_agent=user_agent,
+                    device_id=device_id,
+                )
                 conn.execute(
                     """
                     INSERT INTO lottery_entries (
@@ -887,10 +915,6 @@ def join_pool(
                 return result_entry
 
             # Instant draw mode: single attempt per (pool_id, discord_id)
-            if existing is not None:
-                conn.commit()
-                return _row_to_entry(existing)
-
             won_cnt = int(
                 conn.execute(
                     "SELECT COUNT(*) FROM lottery_entries WHERE pool_id=? AND status='won'",
@@ -929,7 +953,16 @@ def join_pool(
                     )
                 need_ge_sync = allows_any_ge_model(pool["allowed_models"])
 
-            ip = record_user_ip_in_tx(conn, uid, client_ip, "lottery_join", now)
+            ip = record_user_ip_in_tx(
+                conn,
+                uid,
+                client_ip,
+                "lottery_join",
+                now,
+                country=country,
+                user_agent=user_agent,
+                device_id=device_id,
+            )
             conn.execute(
                 """
                 INSERT INTO lottery_entries (

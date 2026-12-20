@@ -51,7 +51,7 @@ from .middlewares import (
     spa_navigation_middleware as _spa_navigation_middleware,
 )
 from .routes_accounts import router as accounts_router
-from .routes_claim import router as claim_router
+from .routes_claim import router as claim_router, set_claim_error_cookies
 from .routes_distribution import router as distribution_router
 from .routes_gemini import router as gemini_router
 from .routes_live import router as live_router
@@ -184,7 +184,7 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
         )
     empty = is_empty_output_error(exc)
     custom_type, custom_code = extract_custom_error_meta(exc)
-    return JSONResponse(
+    response = JSONResponse(
         status_code=code,
         content=openai_error(
             code,
@@ -209,6 +209,8 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
         },
         headers=getattr(exc, "headers", None),
     )
+    set_claim_error_cookies(_request, response)
+    return response
 
 
 @app.exception_handler(RequestValidationError)
@@ -221,7 +223,7 @@ async def validation_exception_handler(
     logger.warning(
         "请求参数校验失败: path=%s, error=%s", safe_log_path(_request.url.path), msg
     )
-    return JSONResponse(
+    response = JSONResponse(
         status_code=code,
         content=openai_error(code, msg)
         if is_openai_route(_request)
@@ -233,6 +235,8 @@ async def validation_exception_handler(
             }
         },
     )
+    set_claim_error_cookies(_request, response)
+    return response
 
 
 app.add_middleware(call_journal.JournalMiddleware)
@@ -285,14 +289,17 @@ def main():
     import uvicorn
     from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-    # /claim 必须依据原始连接对端决定是否信任转发头，不能预先被 XFF 改写。
+    # 门户和个人 Key 足迹必须依据原始连接对端判断转发头，不能先被 XFF 改写。
     forwarded = ProxyHeadersMiddleware(
         app,  # type: ignore[arg-type]  # Uvicorn 和 Starlette 对 ASGI scope 的类型声明不同。
         trusted_hosts=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1,::1"),
     )
 
     async def serve(scope, receive, send):
-        if scope["type"] == "http" and scope["path"].startswith("/claim/"):
+        if scope["type"] in ("http", "websocket") and (
+            scope["path"] in ("/claim", "/models", "/chat/completions")
+            or scope["path"].startswith(("/claim/", "/v1/", "/v1beta/", "/ws/"))
+        ):
             await app(scope, receive, send)
         else:
             await forwarded(scope, receive, send)

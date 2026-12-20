@@ -156,9 +156,25 @@ CREATE TABLE IF NOT EXISTS user_ip_records (
     last_seen_at REAL NOT NULL,
     hit_count INTEGER NOT NULL DEFAULT 1,
     last_source TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT '',
+    last_ua TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (discord_id, ip)
 );
 CREATE INDEX IF NOT EXISTS idx_user_ip_records_ip ON user_ip_records(ip);
+
+CREATE TABLE IF NOT EXISTS user_device_records (
+    discord_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    first_seen_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    last_ip TEXT NOT NULL DEFAULT '',
+    last_country TEXT NOT NULL DEFAULT '',
+    last_ua TEXT NOT NULL DEFAULT '',
+    last_source TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (discord_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_device_records_did ON user_device_records(device_id);
 
 CREATE TABLE IF NOT EXISTS lottery_pools (
     id TEXT PRIMARY KEY,
@@ -220,34 +236,79 @@ def is_player_ip(value: str | None) -> bool:
     return not (addr.is_loopback or addr.is_unspecified or addr.is_multicast)
 
 
+def record_user_device_in_tx(
+    conn: sqlite3.Connection,
+    uid: str,
+    device_id: str,
+    ip: str,
+    country: str,
+    user_agent: str,
+    source: str,
+    now: float,
+) -> None:
+    conn.execute(
+        """INSERT INTO user_device_records
+               (discord_id, device_id, first_seen_at, last_seen_at, last_ip, last_country, last_ua, last_source)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(discord_id, device_id) DO UPDATE SET
+                   last_seen_at=excluded.last_seen_at, hit_count=hit_count+1,
+                   last_ip=excluded.last_ip, last_country=excluded.last_country,
+                   last_ua=excluded.last_ua, last_source=excluded.last_source
+               WHERE excluded.last_source <> 'claim_status'
+                  OR excluded.last_seen_at >= last_seen_at + 3600""",
+        (uid, device_id, now, now, ip, country, user_agent, source),
+    )
+
+
 def record_user_ip_in_tx(
-    conn: sqlite3.Connection, uid: str, client_ip: str | None, source: str, now: float
+    conn: sqlite3.Connection,
+    uid: str,
+    client_ip: str | None,
+    source: str,
+    now: float,
+    *,
+    country: str = "",
+    user_agent: str = "",
+    device_id: str = "",
 ) -> str | None:
     if client_ip is None:
         return None
     ip = normalize_client_ip(client_ip)
+    # 浏览器与 IP 分开节流，同 IP 下首次出现的浏览器也要记录。
+    if device_id:
+        record_user_device_in_tx(
+            conn, uid, device_id, ip, country, user_agent, source, now
+        )
     if source == "claim_status":
         if not is_player_ip(ip):
             return None
         recent = conn.execute(
             """SELECT 1 FROM verified_users u JOIN user_ip_records r
                ON r.discord_id=u.discord_id AND r.ip=u.last_ip
-               WHERE u.discord_id=? AND r.ip=? AND r.last_seen_at>?""",
-            (uid, ip, now - 3600),
+               WHERE u.discord_id=? AND r.ip=? AND r.last_seen_at>?
+                 AND (r.country<>'' OR ?='') AND (r.last_ua<>'' OR ?='')""",
+            (uid, ip, now - 3600, country, user_agent),
         ).fetchone()
         if recent:
             return ip
     conn.execute(
-        "UPDATE verified_users SET last_ip=?, last_ip_at=? WHERE discord_id=?",
-        (ip, now, uid),
+        """UPDATE verified_users SET last_ip=?, last_ip_at=?
+           WHERE discord_id=? AND (last_ip_at IS NULL OR last_ip_at<=?)""",
+        (ip, now, uid, now),
     )
     conn.execute(
-        """INSERT INTO user_ip_records (discord_id, ip, first_seen_at, last_seen_at, last_source)
-           VALUES (?, ?, ?, ?, ?)
+        """INSERT INTO user_ip_records
+           (discord_id, ip, first_seen_at, last_seen_at, last_source, country, last_ua)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(discord_id, ip) DO UPDATE SET
-               last_seen_at=excluded.last_seen_at, hit_count=hit_count+1,
-               last_source=excluded.last_source""",
-        (uid, ip, now, now, source),
+               first_seen_at=MIN(first_seen_at, excluded.first_seen_at),
+               last_seen_at=MAX(last_seen_at, excluded.last_seen_at),
+               hit_count=hit_count+1,
+               last_source=CASE WHEN excluded.last_seen_at>=last_seen_at
+                                THEN excluded.last_source ELSE last_source END,
+               country=COALESCE(NULLIF(excluded.country, ''), country),
+               last_ua=COALESCE(NULLIF(excluded.last_ua, ''), last_ua)""",
+        (uid, ip, now, now, source, country, user_agent),
     )
     return ip
 
@@ -513,6 +574,28 @@ class DistributionStore:
         path = self.db_path()
         return path.is_file() or self.legacy_db_path().is_file()
 
+    @contextmanager
+    def portal_reader(self, table: str) -> Iterator[sqlite3.Connection | None]:
+        """匿名门户查询不建库、不迁移，也不切换 journal_mode。"""
+        path = self.db_path()
+        with self._lock:
+            if not path.is_file():
+                yield None
+                return
+            uri = path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                if (
+                    path not in self._initialized_paths
+                    and not conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (table,),
+                    ).fetchone()
+                ):
+                    yield None
+                    return
+                yield conn
+
     @overload
     @contextmanager
     def connect(
@@ -550,6 +633,10 @@ class DistributionStore:
             conn.executescript(_SCHEMA_SQL)
             for table, columns in {
                 "verified_users": {"last_ip": "TEXT", "last_ip_at": "REAL"},
+                "user_ip_records": {
+                    "country": "TEXT NOT NULL DEFAULT ''",
+                    "last_ua": "TEXT NOT NULL DEFAULT ''",
+                },
                 "lottery_entries": {"join_ip": "TEXT"},
                 "redeem_claims": {"claim_ip": "TEXT", "claimed_at": "REAL"},
             }.items():
@@ -1071,7 +1158,10 @@ class DistributionStore:
         display_name: str = "",
         roles: list[str] | None = None,
         now_ts: float | None = None,
-        status_ip: str | None = None,
+        client_ip: str | None = None,
+        country: str = "",
+        user_agent: str = "",
+        device_id: str = "",
     ) -> dict[str, Any]:
         now = time.time() if now_ts is None else now_ts
         with self.connect(create=True) as conn:
@@ -1085,10 +1175,16 @@ class DistributionStore:
                     roles=roles,
                     now=now,
                 )
-                if status_ip is not None:
-                    record_user_ip_in_tx(
-                        conn, discord_id, status_ip, "claim_status", now
-                    )
+                record_user_ip_in_tx(
+                    conn,
+                    discord_id,
+                    client_ip,
+                    "claim_status",
+                    now,
+                    country=country,
+                    user_agent=user_agent,
+                    device_id=device_id,
+                )
             return self._hydrate_managed_row_in_conn(conn, row, now=now)
 
     def _provision_personal_tokens_in_conn(
@@ -1783,6 +1879,9 @@ class DistributionStore:
         roles: list[str] | None = None,
         now_ts: float | None = None,
         client_ip: str | None = None,
+        country: str = "",
+        user_agent: str = "",
+        device_id: str = "",
     ) -> dict[str, Any]:
         uid = (discord_id or "").strip()
         if not uid:
@@ -1813,7 +1912,16 @@ class DistributionStore:
                         now,
                     ),
                 )
-                record_user_ip_in_tx(conn, uid, client_ip, "oauth_callback", now)
+                record_user_ip_in_tx(
+                    conn,
+                    uid,
+                    client_ip,
+                    "oauth_callback",
+                    now,
+                    country=country,
+                    user_agent=user_agent,
+                    device_id=device_id,
+                )
         return {
             "discord_id": uid,
             "username": (username or "").strip(),
@@ -1840,14 +1948,21 @@ class DistributionStore:
         *,
         verify_ttl_days: int = 14,
         now_ts: float | None = None,
+        read_only: bool = False,
     ) -> dict[str, Any] | None:
         uid = (discord_id or "").strip()
         if not uid:
             return None
         now = time.time() if now_ts is None else now_ts
         cutoff = now - verify_ttl_days * 86400.0
-        with self.connect(create=True) as conn:
-            assert conn is not None
+        reader = (
+            self.portal_reader("verified_users")
+            if read_only
+            else self.connect(create=False)
+        )
+        with reader as conn:
+            if conn is None:
+                return None
             row = conn.execute(
                 "SELECT * FROM verified_users WHERE discord_id=? AND verified_at > ?",
                 (uid, cutoff),

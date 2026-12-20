@@ -142,6 +142,7 @@ export interface LotteryEntry {
   display_name: string
   joined_at: number
   join_ip: string | null
+  join_country: string
   same_ip_in_pool: number
   status: LotteryEntryStatus
   issued_key: string | null
@@ -604,8 +605,14 @@ export interface PlayerListItem {
   discord_username: string
   last_ip: string | null
   last_ip_at: number | null
+  last_ip_country: string
+  last_ip_source: string
+  last_ua_summary: string
   distinct_ip_count: number
   shared_ip_user_count: number
+  device_count: number
+  shared_device_user_count: number
+  related_user_count: number
   group_id: string
   group_name: string
   token_key: string
@@ -670,21 +677,36 @@ export interface PlayerRpSampleDetail extends PlayerRpSampleSummary {
   request_payload: Record<string, unknown> | unknown
 }
 
+interface PlayerObservation {
+  first_seen_at: number
+  last_seen_at: number
+  hit_count: number
+  last_source: string
+  last_ua: string
+  ua_summary: string
+}
+
+interface RelatedAccount {
+  discord_id: string
+  display_name: string | null
+  discord_username: string | null
+  last_seen_at: number
+}
+
 export interface PlayerDetailResponse {
   player: PlayerListItem
-  ip_records: Array<{
-    ip: string
-    first_seen_at: number
-    last_seen_at: number
-    hit_count: number
-    last_source: string
+  ip_records: Array<PlayerObservation & { ip: string; country: string }>
+  device_records: Array<PlayerObservation & {
+    device_id: string
+    last_ip: string
+    last_country: string
   }>
-  shared_ip_accounts: Array<{
-    discord_id: string
-    display_name: string | null
-    discord_username: string | null
+  shared_ip_accounts: Array<RelatedAccount & {
     shared_ips: string[]
-    last_seen_at: number
+    shared_ip_countries: Record<string, string>
+  }>
+  shared_device_accounts: Array<RelatedAccount & {
+    shared_devices: Array<{ device_id: string; last_seen_at: number }>
   }>
   visible_models: string[]
   grants: TokenGrant[]

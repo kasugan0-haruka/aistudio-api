@@ -102,6 +102,10 @@ export const usePrivacyStore = defineStore('privacy', () => {
     return screenshotMode.value ? `IP·${stableHexHash4(ip)}` : ip
   }
 
+  function maskDeviceId(deviceId: string): string {
+    return screenshotMode.value ? `设备·${stableHexHash4(deviceId)}` : deviceId
+  }
+
   /**
    * API Key / 掩码 Key 脱敏：截图模式下隐藏尾号与前缀。
    */
@@ -214,6 +218,7 @@ export const usePrivacyStore = defineStore('privacy', () => {
     maskDiscordUsername,
     maskDiscordId,
     maskIp,
+    maskDeviceId,
     maskKey,
     maskAccountName,
     resolveSafeAccountAlias,

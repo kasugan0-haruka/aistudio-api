@@ -108,10 +108,12 @@ def delete_code(campaign_id: str):
 
 @router.get("/players")
 def list_players(
-    q: str = "",
+    q: str = Query("", description="玩家资料、历史 IP、国家码或设备 ID"),
     filter_by: Literal[
         "all", "has_quota", "exhausted", "recent_error", "disabled", "shared_ip"
-    ] = Query("all", alias="filter"),
+    ] = Query(
+        "all", alias="filter", description="shared_ip 匹配同 IP 或同设备的关联账号"
+    ),
     limit: int = Query(200, ge=1),
     offset: int = Query(0, ge=0),
 ):

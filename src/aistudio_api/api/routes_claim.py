@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import hmac
 import html
+import json
+import re
 import secrets
 import threading
 import time
@@ -18,13 +21,25 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
 from aistudio_api.config import settings
 from aistudio_api.distribution import enforcer, ge_channel, issuance, lottery
-from aistudio_api.distribution.store import distribution_store, normalize_client_ip
+from aistudio_api.distribution.client_meta import (
+    ClientMetadata,
+    extract_client_metadata,
+)
+from aistudio_api.distribution.store import (
+    distribution_store,
+    is_player_ip,
+    record_user_ip_in_tx,
+)
 
 router = APIRouter(prefix="/claim", tags=["claim"])
 
 _DISCORD_API = "https://discord.com/api/v10"
 _COOKIE_STATE = "claim_state"
 _COOKIE_SESSION = "claim_session"
+_COOKIE_PREAUTH = "kasu_claim_preauth"
+_COOKIE_DEVICE = "kasu_claim_did"
+_PREAUTH_TTL = 86400
+_DEVICE_TTL = 180 * 86400
 _SESSION_TTL_SECONDS = 14 * 86400
 _VERIFY_TTL_DAYS = 14
 _EPHEMERAL_SECRET = secrets.token_bytes(32)
@@ -110,7 +125,8 @@ def sign_claim_cookie(purpose: str, value: str, ts: float | None = None) -> str:
 def read_claim_cookie(
     purpose: str, token: str, ttl_seconds: int, *, now_ts: float | None = None
 ) -> str | None:
-    if not token or not token.isascii() or len(token) > 512:
+    limit = 3800 if purpose == _COOKIE_PREAUTH else 512
+    if not token or not token.isascii() or len(token) > limit:
         return None
     payload, _, signature = token.rpartition(".")
     value, _, ts_str = payload.rpartition(".")
@@ -156,7 +172,7 @@ def get_session_discord_id(request: Request) -> str | None:
     return read_claim_cookie(_COOKIE_SESSION, raw, _SESSION_TTL_SECONDS)
 
 
-def _problem_html(message: str, status_code: int) -> HTMLResponse:
+def _problem_html(request: Request, message: str, status_code: int) -> Response:
     safe_msg = html.escape(message)
     resp = HTMLResponse(
         '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -164,18 +180,104 @@ def _problem_html(message: str, status_code: int) -> HTMLResponse:
         status_code=status_code,
     )
     resp.delete_cookie(_COOKIE_STATE, path="/claim")
+    if request.url.path == "/claim/login":
+        return _portal_response(request, resp)
+    _device_id(request, resp)
     return resp
 
 
-def _resolve_client_ip(request: Request) -> str:
-    host = str(request.client.host).strip().lower() if request.client else ""
-    peer = normalize_client_ip(host)
-    if peer in ("127.0.0.1", "::1") or host in ("localhost", "testclient"):
-        for header in ("cf-connecting-ip", "x-real-ip", "x-forwarded-for"):
-            for value in request.headers.get(header, "").split(","):
-                if value.strip():
-                    return normalize_client_ip(value)
-    return peer
+def _device_id(request: Request, response: Response) -> str:
+    did = read_claim_cookie(
+        _COOKIE_DEVICE, request.cookies.get(_COOKIE_DEVICE, ""), _DEVICE_TTL
+    )
+    if not did or not re.fullmatch(r"did_[0-9a-f]{24}", did):
+        did = "did_" + secrets.token_hex(12)
+        _set_claim_cookie(response, request, _COOKIE_DEVICE, did, _DEVICE_TTL)
+    return did
+
+
+def _preauth_points(request: Request, now: float) -> list[dict[str, Any]]:
+    raw = read_claim_cookie(
+        _COOKIE_PREAUTH,
+        request.cookies.get(_COOKIE_PREAUTH, ""),
+        _PREAUTH_TTL,
+        now_ts=now,
+    )
+    if not raw:
+        return []
+    try:
+        points = json.loads(base64.urlsafe_b64decode(raw))
+    except ValueError:
+        return []
+    if not isinstance(points, list):
+        return []
+    # Cookie 每次合并都会续期，单个观测点仍以原始时间为准。
+    return [
+        p
+        for p in points[-5:]
+        if isinstance(p, dict)
+        and isinstance(p.get("ip"), str)
+        and is_player_ip(p["ip"])
+        and isinstance(p.get("ts"), (int, float))
+        and 0 <= now - p["ts"] < _PREAUTH_TTL
+        and isinstance(p.get("country"), str)
+        and isinstance(p.get("ua"), str)
+    ]
+
+
+def _update_preauth(
+    request: Request,
+    response: Response,
+    uid: str | None,
+    meta: ClientMetadata,
+    now: float,
+) -> None:
+    if uid:
+        if _COOKIE_PREAUTH not in request.cookies:
+            return
+        points = _preauth_points(request, now)
+        if points:
+            with distribution_store.connect() as conn, conn:
+                for p in points:
+                    record_user_ip_in_tx(
+                        conn,
+                        uid,
+                        p["ip"],
+                        "pre_auth",
+                        p["ts"],
+                        country=p["country"],
+                        user_agent=p["ua"],
+                    )
+        response.delete_cookie(_COOKIE_PREAUTH, path="/claim")
+    elif is_player_ip(meta.ip):
+        by_ip = {p["ip"]: p for p in _preauth_points(request, now)}
+        previous = by_ip.pop(meta.ip, {})
+        points = list(by_ip.values())
+        points.append(
+            {
+                "ip": meta.ip,
+                "country": meta.country or previous.get("country", ""),
+                "ua": meta.user_agent[:160] or previous.get("ua", ""),
+                "ts": now,
+            }
+        )
+        data = json.dumps(
+            points[-5:], ensure_ascii=False, separators=(",", ":")
+        ).encode()
+        value = base64.urlsafe_b64encode(data).decode("ascii")
+        _set_claim_cookie(response, request, _COOKIE_PREAUTH, value, _PREAUTH_TTL)
+
+
+def _portal_response(request: Request, response: Response) -> Response:
+    _device_id(request, response)
+    uid = get_session_discord_id(request)
+    now = time.time()
+    if uid and not distribution_store.get_verified_user(
+        uid, verify_ttl_days=_VERIFY_TTL_DAYS, now_ts=now, read_only=True
+    ):
+        uid = None
+    _update_preauth(request, response, uid, extract_client_metadata(request), now)
+    return response
 
 
 _join_attempts: OrderedDict[tuple[str, str], tuple[float, int]] = OrderedDict()
@@ -240,16 +342,14 @@ def _derive_public_v1_base_url(request: Request) -> str:
 
 
 def build_claim_status(
-    request: Request, *, now_ts: float | None = None
+    request: Request, response: Response | None = None, *, now_ts: float | None = None
 ) -> dict[str, Any]:
     now = time.time() if now_ts is None else now_ts
-    # Advance due scheduled draws FIRST so `active_keys`, `primary_key`, and `pools` reflect due draws immediately!
-    lottery.tick_lottery_scheduler(now_ts=now)
     uid = get_session_discord_id(request)
     has_cookie = _COOKIE_SESSION in request.cookies
     user_record = (
         distribution_store.get_verified_user(
-            uid, verify_ttl_days=_VERIFY_TTL_DAYS, now_ts=now
+            uid, verify_ttl_days=_VERIFY_TTL_DAYS, now_ts=now, read_only=True
         )
         if uid
         else None
@@ -257,6 +357,11 @@ def build_claim_status(
     authenticated = uid is not None
     verified = user_record is not None
     needs_reverify = bool((uid and not verified) or (has_cookie and not verified))
+    meta = extract_client_metadata(request)
+    device_id = ""
+    if response is not None:
+        device_id = _device_id(request, response)
+        _update_preauth(request, response, uid if verified else None, meta, now)
 
     active_keys: list[dict[str, Any]] = []
     primary_key: str | None = None
@@ -265,6 +370,8 @@ def build_claim_status(
     user_roles: list[str] = []
 
     if user_record is not None and uid is not None:
+        # Only verified requests advance draws before loading keys. Guests are read-only.
+        lottery.tick_lottery_scheduler(now_ts=now)
         user_info = {
             "discord_id": user_record["discord_id"],
             "username": user_record["username"],
@@ -277,7 +384,10 @@ def build_claim_status(
             display_name=user_record["display_name"],
             roles=user_roles,
             now_ts=now,
-            status_ip=_resolve_client_ip(request),
+            client_ip=meta.ip,
+            country=meta.country,
+            user_agent=meta.user_agent,
+            device_id=device_id,
         )
         if personal_tok["enabled"] and not personal_tok["is_expired"]:
             primary_key = str(personal_tok["key"])
@@ -333,13 +443,13 @@ def build_claim_status(
 
 @router.get("", response_model=None)
 @router.get("/", include_in_schema=False, response_model=None)
-async def claim_portal_page() -> Response:
+async def claim_portal_page(request: Request) -> Response:
     index_file = _PORTAL_DIR / "index.html"
     if index_file.is_file() and not index_file.is_symlink():
         resp = FileResponse(index_file, media_type="text/html; charset=utf-8")
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        return resp
-    return HTMLResponse(_PLACEHOLDER_HTML)
+        return _portal_response(request, resp)
+    return _portal_response(request, HTMLResponse(_PLACEHOLDER_HTML))
 
 
 @router.get("/rain.js", include_in_schema=False)
@@ -359,7 +469,7 @@ async def claim_portal_asset(asset_path: str) -> FileResponse:
 @router.get("/login")
 async def claim_discord_login(request: Request) -> Response:
     if not is_discord_oauth_configured():
-        return _problem_html("Discord 认证暂未配置开放，请稍后再来。", 503)
+        return _problem_html(request, "Discord 认证暂未配置开放，请稍后再来。", 503)
     state = secrets.token_urlsafe(32)
     params = urlencode(
         {
@@ -375,7 +485,7 @@ async def claim_discord_login(request: Request) -> Response:
         f"https://discord.com/oauth2/authorize?{params}", status_code=302
     )
     _set_claim_cookie(response, request, _COOKIE_STATE, state, 600)
-    return response
+    return _portal_response(request, response)
 
 
 @router.get("/callback")
@@ -383,7 +493,7 @@ async def claim_discord_callback(
     request: Request, state: str = "", code: str = ""
 ) -> Response:
     if not is_discord_oauth_configured():
-        return _problem_html("Discord 认证暂未配置开放。", 503)
+        return _problem_html(request, "Discord 认证暂未配置开放。", 503)
     expected_state = read_claim_cookie(
         _COOKIE_STATE, request.cookies.get(_COOKIE_STATE, ""), 600
     )
@@ -394,7 +504,7 @@ async def claim_discord_callback(
         or not hmac.compare_digest(state, expected_state)
         or not code
     ):
-        return _problem_html("授权已取消或验证状态已过期，请重新登录。", 400)
+        return _problem_html(request, "授权已取消或验证状态已过期，请重新登录。", 400)
 
     try:
         async with httpx.AsyncClient(
@@ -443,7 +553,7 @@ async def claim_discord_callback(
             if settings.discord_verified_role_id not in roles_list:
                 distribution_store.revoke_verified_user(uid)
                 denied = _problem_html(
-                    "未检测到指定服务器成员身份或缺少【已验证】身份组。", 403
+                    request, "未检测到指定服务器成员身份或缺少【已验证】身份组。", 403
                 )
                 denied.delete_cookie(_COOKIE_SESSION, path="/claim")
                 return denied
@@ -452,14 +562,20 @@ async def claim_discord_callback(
                 member.get("nick") or user_obj.get("global_name") or username
             )
     except (httpx.HTTPError, KeyError, TypeError, ValueError):
-        return _problem_html("Discord 验证暂时失败，请稍后重试。", 502)
+        return _problem_html(request, "Discord 验证暂时失败，请稍后重试。", 502)
 
+    redirect = RedirectResponse("/claim", status_code=302)
+    meta = extract_client_metadata(request)
+    _update_preauth(request, redirect, uid, meta, time.time())
     distribution_store.upsert_verified_user(
         discord_id=uid,
         username=username,
         display_name=display_name,
         roles=roles_list,
-        client_ip=_resolve_client_ip(request),
+        client_ip=meta.ip,
+        country=meta.country,
+        user_agent=meta.user_agent,
+        device_id=_device_id(request, redirect),
     )
     personal_tok = distribution_store.ensure_user_personal_token(
         discord_id=uid,
@@ -471,7 +587,6 @@ async def claim_discord_callback(
     eff_am = personal_tok.get("allowed_models") or grp["allowed_models"]
     if enforcer.allows_any_ge_model(eff_am):
         ge_channel.sync_keys_to_ge()
-    redirect = RedirectResponse("/claim", status_code=302)
     redirect.delete_cookie(_COOKIE_STATE, path="/claim")
     _set_claim_cookie(redirect, request, _COOKIE_SESSION, uid, _SESSION_TTL_SECONDS)
     return redirect
@@ -485,19 +600,47 @@ async def claim_logout(response: Response) -> dict[str, bool]:
 
 
 @router.get("/status")
-async def claim_status(request: Request) -> dict[str, Any]:
-    return build_claim_status(request)
+async def claim_status(request: Request, response: Response) -> dict[str, Any]:
+    return build_claim_status(request, response)
+
+
+def _claim_action(
+    request: Request, response: Response
+) -> tuple[str, ClientMetadata, str]:
+    uid = get_session_discord_id(request)
+    meta = extract_client_metadata(request)
+    _check_join_rate_limit(meta.ip, uid)
+    if not uid:
+        raise HTTPException(status_code=401, detail="请先通过 Discord 登录认证")
+    if _COOKIE_PREAUTH in request.cookies and distribution_store.get_verified_user(
+        uid, verify_ttl_days=_VERIFY_TTL_DAYS, read_only=True
+    ):
+        _update_preauth(request, response, uid, meta, time.time())
+        request.state.preauth_consumed = True
+    return uid, meta, _device_id(request, response)
+
+
+def set_claim_error_cookies(request: Request, response: Response) -> None:
+    # FastAPI replaces the injected Response on HTTP / validation errors.
+    if request.scope.get("endpoint") in (claim_join_pool, claim_redeem):
+        _device_id(request, response)
+        if getattr(request.state, "preauth_consumed", False):
+            response.delete_cookie(_COOKIE_PREAUTH, path="/claim")
 
 
 @router.post("/pools/{pool_id}/join")
-async def claim_join_pool(pool_id: str, request: Request) -> dict[str, Any]:
-    uid = get_session_discord_id(request)
-    client_ip = _resolve_client_ip(request)
-    _check_join_rate_limit(client_ip, uid)
-    if not uid:
-        raise HTTPException(status_code=401, detail="请先通过 Discord 登录认证")
+async def claim_join_pool(
+    pool_id: str, request: Request, response: Response
+) -> dict[str, Any]:
+    uid, meta, device_id = _claim_action(request, response)
     entry = lottery.join_pool(
-        pool_id, uid, verify_ttl_days=_VERIFY_TTL_DAYS, client_ip=client_ip
+        pool_id,
+        uid,
+        verify_ttl_days=_VERIFY_TTL_DAYS,
+        client_ip=meta.ip,
+        country=meta.country,
+        user_agent=meta.user_agent,
+        device_id=device_id,
     )
     return {
         "ok": True,
@@ -507,12 +650,16 @@ async def claim_join_pool(pool_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.post("/redeem")
-def claim_redeem(request: Request, payload: dict[str, str]) -> dict[str, Any]:
-    uid = get_session_discord_id(request)
-    client_ip = _resolve_client_ip(request)
-    _check_join_rate_limit(client_ip, uid)
-    if not uid:
-        raise HTTPException(401, "请先通过 Discord 登录认证")
+def claim_redeem(
+    request: Request, response: Response, payload: dict[str, str]
+) -> dict[str, Any]:
+    uid, meta, device_id = _claim_action(request, response)
     return issuance.redeem(
-        uid, payload.get("code", ""), _VERIFY_TTL_DAYS, client_ip=client_ip
+        uid,
+        payload.get("code", ""),
+        _VERIFY_TTL_DAYS,
+        client_ip=meta.ip,
+        country=meta.country,
+        user_agent=meta.user_agent,
+        device_id=device_id,
     )

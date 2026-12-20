@@ -26,6 +26,7 @@ import { useClipboard } from '@/composables/useClipboard.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import Button from '@/components/ui/Button.vue'
 import Badge from '@/components/ui/Badge.vue'
+import FootprintIp from '@/components/players/FootprintIp.vue'
 import Modal from '@/components/ui/Modal.vue'
 import ModelSelectorField from '@/components/distribution/ModelSelectorField.vue'
 import ModelQuotaBucketsField from '@/components/distribution/ModelQuotaBucketsField.vue'
@@ -80,7 +81,7 @@ const filterOptions: Array<{ key: PlayerListFilter; label: string }> = [
   { key: 'has_quota', label: '有可用额度' },
   { key: 'exhausted', label: '额度已耗尽' },
   { key: 'recent_error', label: '近期报错' },
-  { key: 'shared_ip', label: '同 IP 关联' },
+  { key: 'shared_ip', label: '同 IP / 同设备' },
   { key: 'disabled', label: '已封禁' },
 ]
 
@@ -672,7 +673,7 @@ function toggleKeyReveal(key: string) {
               autocorrect="off"
               autocapitalize="none"
               spellcheck="false"
-              placeholder="搜昵称、Discord ID、历史 IP、Key 尾号或分组…"
+              placeholder="搜昵称、Discord ID、历史 IP、国家码、设备 ID、Key 尾号或分组…"
               class="w-full pl-9 pr-3 py-1.5 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500"
             >
           </div>
@@ -771,15 +772,26 @@ function toggleKeyReveal(key: string) {
                   </div>
                   <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500">
                     <span :title="formatBeijingTime(p.last_ip_at, { withYear: true })">
-                      最近 IP <span class="font-mono break-all text-gray-700">{{ privacyStore.maskIp(p.last_ip) }}</span>
+                      最近 IP <FootprintIp
+                        :ip="p.last_ip"
+                        :country="p.last_ip_country"
+                        :source="p.last_ip_source"
+                      />
                     </span>
                     <Badge
-                      v-if="p.shared_ip_user_count > 0"
+                      v-if="p.related_user_count > 0"
                       size="sm"
                       variant="amber"
                     >
-                      同 IP 关联 {{ p.shared_ip_user_count }} 人
+                      关联 {{ p.related_user_count }} 人
                     </Badge>
+                  </div>
+                  <div class="mt-1 flex flex-wrap gap-x-2 text-[11px] text-gray-500">
+                    <span v-if="p.last_ua_summary && !privacyStore.screenshotMode">{{ p.last_ua_summary }}</span>
+                    <span>{{ p.device_count }} 个设备</span>
+                    <span v-if="p.related_user_count">
+                      同 IP {{ p.shared_ip_user_count }} 人 · 同设备 {{ p.shared_device_user_count }} 人
+                    </span>
                   </div>
                 </td>
 

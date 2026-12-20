@@ -418,7 +418,16 @@ def change_code(cid, req: CampaignChange | None):
         )
 
 
-def redeem(uid, code, verify_days, *, client_ip: str | None = None):
+def redeem(
+    uid,
+    code,
+    verify_days,
+    *,
+    client_ip: str | None = None,
+    country: str = "",
+    user_agent: str = "",
+    device_id: str = "",
+):
     now = time.time()
     with db.connect() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -440,7 +449,16 @@ def redeem(uid, code, verify_days, *, client_ip: str | None = None):
         if not player["enabled"] or player["is_expired"]:
             raise HTTPException(403, "玩家已停用")
         cid = item["id"]
-        ip = record_user_ip_in_tx(conn, uid, client_ip, "redeem", now)
+        ip = record_user_ip_in_tx(
+            conn,
+            uid,
+            client_ip,
+            "redeem",
+            now,
+            country=country,
+            user_agent=user_agent,
+            device_id=device_id,
+        )
         if not conn.execute(
             """INSERT OR IGNORE INTO redeem_claims (campaign_id, discord_id, claim_ip, claimed_at)
                VALUES (?, ?, ?, ?)""",

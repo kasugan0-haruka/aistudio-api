@@ -87,6 +87,7 @@ def key_for(uid):
 
 def test_quota_matrix():
     fallback = _minimal_fallback_config()["tier_quotas"]
+    assert isinstance(fallback, dict)
     matrix = [
         [
             (0, 0),
@@ -273,10 +274,12 @@ async def test_direct_simulation_revoke_and_zero(panel, monkeypatch):
         assert (
             await c.get(API + "/players", params={"filter": "has_quota", "q": key[-4:]})
         ).json()["total"] == 1
+        sim = None
         for _ in range(2):
             sim = (
                 await c.post(
                     f"{API}/players/{USER}/simulate",
+                    headers={"CF-Connecting-IP": "192.0.2.2"},
                     json={"model": CARBON + "-抗截断:xhigh"},
                 )
             ).json()
@@ -285,6 +288,8 @@ async def test_direct_simulation_revoke_and_zero(panel, monkeypatch):
                 and sim["allowed"]
                 and sim["remaining_in_source"] == 5
             )
+        assert sim is not None
+        assert not (await c.get(f"{API}/players/{USER}")).json()["ip_records"]
         pg = GeminiGenerateContentResponse.model_validate(
             {
                 "candidates": [
@@ -320,10 +325,26 @@ async def test_direct_simulation_revoke_and_zero(panel, monkeypatch):
         )
         r = await c.post(
             "/v1/chat/completions",
-            headers=auth(key),
+            headers={
+                **auth(key),
+                "CF-Connecting-IP": "192.0.2.2",
+                "CF-IPCountry": "CN",
+                "User-Agent": "SillyTavern/1.3",
+            },
             json={"model": CARBON, "messages": [{"role": "user", "content": "hi"}]},
         )
         assert r.status_code == 200, r.text
+        assert all(
+            s not in r.text
+            for s in ("192.0.2.2", "country", "SillyTavern", "device_id")
+        )
+        (record,) = (await c.get(f"{API}/players/{USER}")).json()["ip_records"]
+        assert (record["ip"], record["country"], record["ua_summary"]) == (
+            "192.0.2.2",
+            "CN",
+            "SillyTavern",
+        )
+        assert record["last_source"] == "api_call" and record["hit_count"] == 1
         event = (await c.get(API + "/calls?account_id=a")).json()["items"][0]
         assert (
             event["settlement_label"] == "-1 活动包"
@@ -381,6 +402,10 @@ async def test_claim_ip_history_sharing_and_admin_only_results(panel):
             other,
             third,
             "join_ip",
+            "country",
+            "device_id",
+            "last_ua",
+            "ua_summary",
             "claim_ip",
             "last_ip",
             "ip_records",
@@ -391,7 +416,12 @@ async def test_claim_ip_history_sharing_and_admin_only_results(panel):
 
     async with panel as c:
         for uid in (USER, USER2):
-            headers = {**claim(uid), "X-Real-IP": ip}
+            headers = {
+                **claim(uid),
+                "X-Real-IP": ip,
+                "CF-IPCountry": "JP",
+                "User-Agent": "curl/8",
+            }
             private(await c.post(f"/claim/pools/{pid}/join", headers=headers))
             private(await c.post(f"/claim/pools/{pid}/join", headers=headers))
             private(await c.get("/claim/status", headers=headers))
@@ -401,13 +431,20 @@ async def test_claim_ip_history_sharing_and_admin_only_results(panel):
             assert len(rows) == 2
             assert all(
                 r["ip"] == ip
+                and r["country"] == "JP"
+                and r["last_ua"] == "curl/8"
                 and r["last_source"] == "lottery_join"
                 and r["hit_count"] == 1
                 for r in rows
             )
         entries = (await c.get(f"{API}/pools/{pid}")).json()["entries"]
         assert len(entries) == 2
-        assert all(e["join_ip"] == ip and e["same_ip_in_pool"] == 1 for e in entries)
+        assert all(
+            e["join_ip"] == ip
+            and e["join_country"] == "JP"
+            and e["same_ip_in_pool"] == 1
+            for e in entries
+        )
         lottery.draw_pool_now(pid)
         assert (await c.get(API + "/pools")).json()["items"][0]["winners"][0][
             "same_ip_in_pool"
@@ -419,7 +456,14 @@ async def test_claim_ip_history_sharing_and_admin_only_results(panel):
         data = {"code": campaign["code"]}
         private(
             await c.post(
-                "/claim/redeem", headers={**claim(USER), "X-Real-IP": other}, json=data
+                "/claim/redeem",
+                headers={
+                    **claim(USER),
+                    "X-Real-IP": other,
+                    "CF-IPCountry": "CN",
+                    "User-Agent": "RisuAI/1",
+                },
+                json=data,
             )
         )
         failed = await c.post(
@@ -435,6 +479,7 @@ async def test_claim_ip_history_sharing_and_admin_only_results(panel):
             assert row["claim_ip"] == row["last_ip"] == other
             assert row["claimed_at"] == row["last_ip_at"] == row["last_seen_at"]
             assert row["last_source"] == "redeem" and row["hit_count"] == 1
+            assert row["country"] == "CN" and row["last_ua"] == "RisuAI/1"
 
         private(
             await c.get("/claim/status", headers={**claim(USER2), "X-Real-IP": other})
@@ -453,6 +498,11 @@ async def test_claim_ip_history_sharing_and_admin_only_results(panel):
         assert all(p["shared_ip_user_count"] == 1 for p in result["items"])
         detail = (await c.get(f"{API}/players/{USER}")).json()
         assert detail["player"]["distinct_ip_count"] == 2
+        assert detail["player"]["last_ua_summary"] == "Risu"
+        assert detail["player"]["last_ip_country"] == "CN"
+        assert {"lottery_join", "redeem"} <= {
+            r["last_source"] for r in detail["device_records"]
+        }
         assert [r["ip"] for r in detail["ip_records"]] == [other, ip]
         (peer,) = detail["shared_ip_accounts"]
         assert peer["discord_id"] == USER2 and peer["display_name"] == "玩家Yuki"

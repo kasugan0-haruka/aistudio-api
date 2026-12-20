@@ -38,6 +38,7 @@ import { useClipboard } from '@/composables/useClipboard.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import Button from '@/components/ui/Button.vue'
 import Badge from '@/components/ui/Badge.vue'
+import FootprintIp from '@/components/players/FootprintIp.vue'
 import Modal from '@/components/ui/Modal.vue'
 import ModelSelectorField from '@/components/distribution/ModelSelectorField.vue'
 import ModelQuotaBucketsField from '@/components/distribution/ModelQuotaBucketsField.vue'
@@ -2682,9 +2683,10 @@ function verdictPill(verdict: string) {
                   </div>
                 </td>
                 <td class="py-2.5 px-3.5">
-                  <div class="font-mono text-gray-700 break-all">
-                    {{ privacyStore.maskIp(entry.join_ip) }}
-                  </div>
+                  <FootprintIp
+                    :ip="entry.join_ip"
+                    :country="entry.join_country"
+                  />
                   <Badge
                     v-if="entry.same_ip_in_pool > 0"
                     size="sm"

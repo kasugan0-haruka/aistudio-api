@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 import re
 import secrets
+import sqlite3
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -22,8 +23,10 @@ from starlette.requests import HTTPConnection
 
 from aistudio_api.config import settings
 from aistudio_api.infrastructure.config import get_configured_api_key_items
+from aistudio_api.infrastructure.utils.logger import get_logger
 
-from .store import distribution_store
+from .client_meta import extract_client_metadata
+from .store import distribution_store, is_player_ip, record_user_ip_in_tx
 
 _BJT = ZoneInfo("Asia/Shanghai")
 _PG_VARIANT_SUFFIX_RE = re.compile(r"(?:-(?:流式|假流式|抗截断))+$")
@@ -230,8 +233,41 @@ def _union_model_patterns(
     return merged or ["*"]
 
 
+_ip_throttle: OrderedDict[tuple[str, str], float] = OrderedDict()
+_ip_lock = threading.Lock()
+
+
+def reset_ip_throttle_cache() -> None:
+    with _ip_lock:
+        _ip_throttle.clear()
+
+
+def _record_api_ip(conn: HTTPConnection, uid: str, now: float) -> None:
+    if not conn.client:
+        return
+    ip, country, ua = extract_client_metadata(conn)
+    if not is_player_ip(ip):
+        return
+    key = (uid, ip)
+    with _ip_lock:
+        last = _ip_throttle.get(key)
+        if last is not None and now - last < 3600:
+            return
+        _ip_throttle[key] = now
+        _ip_throttle.move_to_end(key)
+        if len(_ip_throttle) > 16384:
+            _ip_throttle.popitem(last=False)
+    try:
+        with distribution_store.connect() as db, db:
+            record_user_ip_in_tx(
+                db, uid, ip, "api_call", now, country=country, user_agent=ua
+            )
+    except sqlite3.Error as exc:
+        get_logger("auth").warning("API 足迹写入失败: %s", exc)
+
+
 def authenticate_connection(
-    conn: HTTPConnection, *, now_ts: float | None = None
+    conn: HTTPConnection, *, now_ts: float | None = None, simulate: bool = False
 ) -> ResolvedTokenPolicy:
     """Authenticate an HTTP/WS connection and resolve its effective group & token policy."""
     now = time.time() if now_ts is None else now_ts
@@ -325,7 +361,7 @@ def authenticate_connection(
         grp_rpm = int(grp["rpm_limit"] or 0)
         tok_conc = int(managed["max_concurrency"] or 0)
         grp_conc = int(grp["max_concurrency"] or 0)
-        return ResolvedTokenPolicy(
+        policy = ResolvedTokenPolicy(
             key=token,
             caller=str(managed["name"] or "managed-key"),
             source=source,
@@ -351,6 +387,9 @@ def authenticate_connection(
             is_managed=True,
             track_usage=True,
         )
+        if not simulate and policy.discord_id:
+            _record_api_ip(conn, policy.discord_id, now)
+        return policy
 
     # 5. Static / policy-enriched key in config.yaml
     for item in yaml_items:
@@ -591,6 +630,7 @@ _inflight_by_group: dict[str, int] = {}
 
 
 def reset_enforcer_state() -> None:
+    reset_ip_throttle_cache()
     with _ENFORCER_LOCK:
         _rpm_windows.clear()
         _inflight_by_key.clear()
@@ -841,7 +881,7 @@ def acquire_token_lease(
     """Validate model whitelist, check quotas & rate/concurrency limits, and acquire lease."""
     now = time.time() if now_ts is None else now_ts
     # Re-authenticate when a token exists so mid-session expiry/disable is caught immediately
-    policy = authenticate_connection(request, now_ts=now)
+    policy = authenticate_connection(request, now_ts=now, simulate=simulate)
     state = getattr(request, "state", None)
     if state is not None:
         state.token_policy = policy
