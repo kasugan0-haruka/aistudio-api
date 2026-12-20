@@ -591,3 +591,21 @@ async def test_ge_admin_cache_and_pending_obligations(panel, monkeypatch):
         ).json()
         assert preview["targets"][0]["existing_outstanding"] == 15
         assert get.call_count == 1
+
+
+def test_discord_caller_labels_with_at_handles_and_emojis():
+    from aistudio_api.distribution.diagnostics import safe_caller_label
+
+    assert (
+        safe_caller_label("dadaluozi (@dadaluozi_34019)")
+        == "dadaluozi (@dadaluozi_34019)"
+    )
+    assert safe_caller_label("@rkmydca") == "@rkmydca"
+    assert safe_caller_label("Estella (@estella.yy)") == "Estella (@estella.yy)"
+    assert (
+        safe_caller_label("run🎄\ufe0f\u200d◟(˶> ᎑ <˶)◞🎄 (@run0529)")
+        == "run🎄\ufe0f\u200d◟(˶> ᎑ <˶)◞🎄 (@run0529)"
+    )
+    # Real emails and secret tokens remain blocked
+    assert safe_caller_label("alice@gmail.com") == "default"
+    assert safe_caller_label("sk-kasu-1234567890abcdef") == "default"

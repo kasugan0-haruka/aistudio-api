@@ -504,6 +504,13 @@ def events(
         clauses.append("channel=?")
         args.append(channel)
     with db.connect() as conn:
+        names_by_uid = {
+            r[0]: diagnostics.safe_caller_label(r[1])
+            for r in conn.execute(
+                "SELECT discord_id, name FROM managed_tokens WHERE source='user' AND discord_id IS NOT NULL"
+            )
+            if r[0] and r[1]
+        }
         first = conn.execute("SELECT MIN(started_at) FROM call_events").fetchone()[0]
         rows = [
             json.loads(r[0])
@@ -514,6 +521,10 @@ def events(
                 args,
             )
         ]
+    for r in rows:
+        uid_val = r.get("discord_id")
+        if uid_val and r.get("caller") in (None, "", "default") and uid_val in names_by_uid:
+            r["caller"] = names_by_uid[uid_val]
     if not uid and start < (first or end):
         history = _history(start, min(first or end, end + 0.001))
         rows.extend(

@@ -44,8 +44,9 @@ _MODEL_SUFFIX_RE = re.compile(
     r"(?:-假?流式|-抗截断|:[a-zA-Z]+|（不支持工具调用）|\(不支持工具调用\))+$"
 )
 _PRIVATE_LABEL_RE = re.compile(
-    r"@|sk[-_]|AIza|bearer|[a-zA-Z0-9_-]{32,}", re.IGNORECASE
+    r"\bsk[-_]|\bAIza|\bbearer\s|[a-zA-Z0-9_-]{32,}", re.IGNORECASE
 )
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 _PRESET_MARKERS: dict[str, tuple[str, ...]] = {
     "双马尾": ("⟦U:",),
@@ -126,12 +127,13 @@ def safe_caller_label(
 ) -> str:
     if not isinstance(raw, str):
         return fallback
-    val = raw.strip()
+    val = _CTRL_CHARS_RE.sub(" ", raw).strip()
+    if len(val) > 96:
+        val = val[:96].rstrip()
     secrets_set = blocked if blocked is not None else _known_secrets()
     if (
         not val
-        or len(val) > 72
-        or not val.isprintable()
+        or _EMAIL_RE.search(val)
         or _PRIVATE_LABEL_RE.search(val)
         or any(k and k in val for k in secrets_set)
     ):
