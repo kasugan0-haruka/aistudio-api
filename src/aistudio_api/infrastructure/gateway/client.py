@@ -254,21 +254,28 @@ class AIStudioClient:
         merged_output: ModelOutput | None = None
 
         while True:
+            response_headers: dict[str, str] = {}
             status, raw = await self._session.send_request(
+                response_headers=response_headers,
                 body=current_body,
                 url=effective_prep.url,
                 headers=effective_prep.headers,
                 ctx=effective_prep.ctx,
             )
             raw_text = raw.decode("utf-8", errors="replace")
-            if status != 200:
-                raise classify_error(status, raw_text)
+            if status != 200 or is_html_payload(
+                raw_text, response_headers.get("content-type", "")
+            ):
+                raise classify_error(
+                    status,
+                    raw_text,
+                    response_headers.get("content-type", ""),
+                    headers=response_headers,
+                )
             if not raw_text.strip():
                 raise EmptyOutputError("Upstream returned an empty HTTP 200 response")
             if is_login_redirect_payload(raw_text):
                 raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-            if is_html_payload(raw_text):
-                raise TransportError("upstream returned HTML error page on HTTP 200")
             output = parse_text_output(raw_text, grounding=grounding)
             if is_upstream_policy_block_text(output.text):
                 raise EmptyOutputError("Upstream prompt blocked by Google policy")
@@ -373,21 +380,28 @@ class AIStudioClient:
             temperature=temperature,
             force_recreate_signer=force_recreate_signer,
         )
+        response_headers: dict[str, str] = {}
         status, raw = await self._session.send_request(
+            response_headers=response_headers,
             body=effective_prep.body,
             url=effective_prep.url,
             headers=effective_prep.headers,
             ctx=effective_prep.ctx,
         )
         raw_text = raw.decode("utf-8", errors="replace")
-        if status != 200:
-            raise classify_error(status, raw_text)
+        if status != 200 or is_html_payload(
+            raw_text, response_headers.get("content-type", "")
+        ):
+            raise classify_error(
+                status,
+                raw_text,
+                response_headers.get("content-type", ""),
+                headers=response_headers,
+            )
         if not raw_text.strip():
             raise TransportError("empty 200 body (connection truncated)")
         if is_login_redirect_payload(raw_text):
             raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-        if is_html_payload(raw_text):
-            raise TransportError("upstream returned HTML error page on HTTP 200")
         return parse_decision_response(raw_text)
 
     async def count_tokens(
@@ -422,21 +436,28 @@ class AIStudioClient:
             generation_config=gc,
         )
         headers = self._build_upstream_headers(active_ctx)
+        response_headers: dict[str, str] = {}
         status, raw = await self._session.send_request(
+            response_headers=response_headers,
             body=body,
             url=COUNT_TOKENS_URL,
             headers=headers,
             ctx=active_ctx,
         )
         raw_text = raw.decode("utf-8", errors="replace")
-        if status != 200:
-            raise classify_error(status, raw_text)
+        if status != 200 or is_html_payload(
+            raw_text, response_headers.get("content-type", "")
+        ):
+            raise classify_error(
+                status,
+                raw_text,
+                response_headers.get("content-type", ""),
+                headers=response_headers,
+            )
         if not raw_text.strip():
             raise TransportError("empty 200 body (connection truncated)")
         if is_login_redirect_payload(raw_text):
             raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-        if is_html_payload(raw_text):
-            raise TransportError("upstream returned HTML error page on HTTP 200")
         return parse_count_tokens_response(raw_text, has_system_instruction=has_system)
 
 

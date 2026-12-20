@@ -25,7 +25,7 @@ def health_response() -> HealthResponse:
 def stats_response() -> StatsResponse:
     from aistudio_api.api.state import runtime_state
     from aistudio_api.application.account_rotator import AccountRotator
-    from aistudio_api.application.rotator_stats import get_pacific_date_key
+    from aistudio_api.application.rotator_stats import get_quota_date_key
 
     stats = dict(runtime_state.model_stats)
     rotator = runtime_state.rotator
@@ -46,7 +46,7 @@ def stats_response() -> StatsResponse:
 
     models = {}
     now = time.time()
-    current_la = get_pacific_date_key(now)
+    current_la = get_quota_date_key(now)
     for name, s in stats.items():
         clean_m = name.removeprefix("models/").lower()
         breakdown: list[AccountBreakdownItem] = []
@@ -89,8 +89,7 @@ def stats_response() -> StatsResponse:
                             str(metrics["token_quota_used_percent"])
                         ),
                         is_available=acc.enabled
-                        and cd_rem == 0
-                        and not st.session_expired,
+                        and st.is_available(clean_m, tier=acc.tier),
                         cooldown_remaining=cd_rem,
                         cooldown_until=str(raw_cd_until)
                         if raw_cd_until is not None

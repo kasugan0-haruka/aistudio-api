@@ -4,6 +4,7 @@ import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { SystemConfig, UpdateLoggingConfigResponse } from '@/types/system.ts'
 import ApiKeyManagerCard from '@/components/settings/ApiKeyManagerCard.vue'
+import CookieKeepaliveCard from '@/components/settings/CookieKeepaliveCard.vue'
 import LogConfigCard from '@/components/settings/LogConfigCard.vue'
 import VisualConfigEditor from '@/components/config/VisualConfigEditor.vue'
 import {
@@ -46,6 +47,14 @@ async function handleLogConfigSaved(res: UpdateLoggingConfigResponse) {
       }
     }
     toast.info('日志配置已生效；配置编辑器存在未保存修改，未自动覆盖 YAML（保存前请留意 logging 字段）')
+    return
+  }
+  await loadConfig()
+}
+
+async function handleKeepaliveConfigSaved() {
+  if (editorRef.value?.hasUnsavedChanges) {
+    toast.info('保活配置已生效；配置编辑器存在未保存修改，未自动覆盖 YAML（保存前请留意 cookie_keepalive 字段）')
     return
   }
   await loadConfig()
@@ -154,6 +163,9 @@ onMounted(() => {
     </div>
 
 
+
+    <!-- Cookie Keepalive & Browser Extension Status Card -->
+    <CookieKeepaliveCard @saved="handleKeepaliveConfigSaved" />
 
     <!-- Logging & Debug Config Card -->
     <LogConfigCard

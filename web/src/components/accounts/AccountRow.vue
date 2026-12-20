@@ -45,6 +45,16 @@ const detectingEmail = ref(false)
 const detectingTier = ref(false)
 const rotatingCookies = ref(false)
 const togglingEnabled = ref(false)
+const verifying = ref(false)
+
+async function handleVerify() {
+  verifying.value = true
+  try {
+    await accountsStore.verifyAccount(props.account.id)
+  } finally {
+    verifying.value = false
+  }
+}
 
 const isEnabled = computed(() => props.account.enabled !== false)
 
@@ -100,13 +110,15 @@ async function handleRotateCookies() {
   <div
     class="relative bg-white border rounded-xl p-3 shadow-2xs transition-all hover:shadow-xs"
     :class="[
-      !isEnabled
-        ? 'border-gray-200 bg-gray-50/60 opacity-60'
-        : account.session_expired
-          ? 'border-rose-300 bg-rose-50/20'
-          : active
-            ? 'border-brand-300 bg-brand-50/20 ring-1 ring-brand-400/20'
-            : 'border-gray-200/80 hover:border-gray-300',
+      account.needs_verification
+        ? 'border-amber-300 bg-amber-50/30'
+        : !isEnabled
+          ? 'border-gray-200 bg-gray-50/60 opacity-60'
+          : account.session_expired
+            ? 'border-rose-300 bg-rose-50/20'
+            : active
+              ? 'border-brand-300 bg-brand-50/20 ring-1 ring-brand-400/20'
+              : 'border-gray-200/80 hover:border-gray-300',
     ]"
   >
     <!-- Sub-Account Header Bar -->
@@ -154,10 +166,12 @@ async function handleRotateCookies() {
           :active="active"
           :is-enabled="isEnabled"
           :activating="activating"
+          :verifying="verifying"
           :rotating-cookies="rotatingCookies"
           :detecting-email="detectingEmail"
           :has-active-cooldown="activeCooldownModels.length > 0"
           :models-expanded="modelsExpanded"
+          @verify="handleVerify"
           @activate="emit('activate')"
           @delete="emit('delete')"
           @clear-cooldown="emit('clearCooldown')"

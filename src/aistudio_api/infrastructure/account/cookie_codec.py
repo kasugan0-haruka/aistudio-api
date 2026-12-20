@@ -83,6 +83,32 @@ ROTATING_SESSION_COOKIE_NAMES: tuple[str, ...] = (
     "__Secure-3PSIDCC",
 )
 
+COOKIE_CHECK_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("SAPISID 鉴权", ("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID", "APISID")),
+    ("登录态 SID", ("SID", "__Secure-1PSID", "__Secure-3PSID")),
+    ("XSSI 校验", ("HSID", "SSID")),
+)
+
+
+def check_login_cookies(cookies: dict[str, str]) -> dict[str, object]:
+    """检查 Cookie 字典是否具备调用 AI Studio 所需的核心登录字段。"""
+    missing: list[str] = []
+    for label, names in COOKIE_CHECK_GROUPS:
+        if not any(cookies.get(name) for name in names):
+            missing.append(label)
+    recommended = [
+        name
+        for name in ("__Secure-1PSIDTS", "__Secure-3PSID", "SIDCC")
+        if not cookies.get(name)
+    ]
+    has_rotating = any(cookies.get(name) for name in ROTATING_SESSION_COOKIE_NAMES)
+    return {
+        "ok": not missing,
+        "missing": missing,
+        "recommended": recommended,
+        "has_rotating": has_rotating,
+    }
+
 
 def filter_minimal_cookies(
     cookies: dict[str, str], *, include_account_host: bool = False

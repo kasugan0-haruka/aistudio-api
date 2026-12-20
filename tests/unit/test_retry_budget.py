@@ -232,6 +232,26 @@ async def test_other_retry_exhaustion_keeps_last_error(
 
 
 @pytest.mark.asyncio
+async def test_tool_call_output_prevents_overload_replay(request_runtime):
+    async def partial_stream(**_kwargs):
+        yield "tool_calls", [{"name": "lookup", "args": {"id": 1}}]
+        raise RequestError(503, "overload")
+
+    request_runtime.client.stream_generate_content = MagicMock(
+        side_effect=partial_stream
+    )
+    payloads = await _invoke(request_runtime, stream=True)
+    assert isinstance(payloads, list)
+    assert (
+        payloads[0]["candidates"][0]["content"]["parts"][0]["functionCall"]["name"]
+        == "lookup"
+    )
+    assert payloads[-1]["error"]["code"] == 503
+    assert request_runtime.client.stream_generate_content.call_count == 1
+    request_runtime.switch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("event_type", ["body", "thinking"])
 async def test_streamed_content_prevents_transport_replay(request_runtime, event_type):
     async def partial_stream(**_kwargs):
@@ -495,8 +515,8 @@ async def test_transient_503_exhaustion_preserves_503_status(request_runtime, st
     error = await _error(request_runtime, stream)
     assert error["code"] == 503
     assert "Model overloaded" in str(error["message"])
-    assert _generation_calls(request_runtime.client, stream) == gemini.MAX_RETRIES
-    assert request_runtime.switch.await_count == gemini.MAX_RETRIES - 1
+    assert _generation_calls(request_runtime.client, stream) == 2
+    assert request_runtime.switch.await_count == 1
     request_runtime.record.assert_called_once_with("models/synthetic-model", "errors")
 
 
@@ -523,7 +543,7 @@ async def test_ensure_active_account_http_exception_not_converted_to_500(
 
 
 @pytest.mark.asyncio
-async def test_transient_503_counts_toward_account_daily_usage_on_retry(
+async def test_transient_503_does_not_count_toward_account_daily_usage_on_retry(
     request_runtime, monkeypatch, tmp_path
 ):
     from aistudio_api.application.rotator_stats import AccountStats
@@ -534,9 +554,12 @@ async def test_transient_503_counts_toward_account_daily_usage_on_retry(
     )
     fake_svc = MagicMock()
     fake_svc.get_account.return_value = acc_meta
+    fake_svc.get_active_account.return_value = AccountMeta("healthy", "Two", None, "")
     fake_svc.is_cookie_generation_current.return_value = True
+    rotator = MagicMock()
+    rotator.get_account_stats.return_value = AccountStats("healthy")
     monkeypatch.setattr(gemini.runtime_state, "account_service", fake_svc)
-    monkeypatch.setattr(gemini.runtime_state, "rotator", MagicMock())
+    monkeypatch.setattr(gemini.runtime_state, "rotator", rotator)
     monkeypatch.setattr(
         request_runtime.client.prepare_request,
         "return_value",
@@ -553,8 +576,8 @@ async def test_transient_503_counts_toward_account_daily_usage_on_retry(
     )
 
     def _record_event(event: str, *, model: str | None = None, **_kwargs) -> None:
-        if event == "error":
-            stats.record_error(model)
+        if event == "network_fault":
+            stats.record_network_fault(model)
         elif event == "success":
             stats.record_success(model)
 
@@ -571,4 +594,4 @@ async def test_transient_503_counts_toward_account_daily_usage_on_retry(
     res = await _invoke(request_runtime, stream=False)
     assert isinstance(res, GeminiGenerateContentResponse)
     assert stats.get_model_daily("models/synthetic-model").errors == 1
-    assert stats.get_model_daily("models/synthetic-model").requests == 2
+    assert stats.get_model_daily("models/synthetic-model").requests == 1

@@ -42,6 +42,8 @@ export interface AccountRotationStats {
   is_available?: boolean
   session_expired?: boolean
   auth_errors?: number
+  network_faults?: number
+  network_avoid_until?: number
   cooldown_remaining?: number
   last_limit_dimension?: string
   model_cooldowns?: Record<string, number>
@@ -54,6 +56,9 @@ export interface AccountRotationStats {
 export interface RotationStatusResponse {
   enabled: boolean
   mode: string
+  next_reset_at?: number
+  seconds_until_reset?: number
+  quota_reset?: { timezone: string; hour: number; minute: number }
   accounts: Record<string, AccountRotationStats>
   message?: string
 }

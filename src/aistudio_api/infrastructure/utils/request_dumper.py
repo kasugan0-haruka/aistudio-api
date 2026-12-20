@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from aistudio_api.infrastructure.account.proxy_policy import mask_proxy_url
+
 dump_logger = logging.getLogger("aistudio.dump")
 
 
@@ -272,7 +274,9 @@ def _write_dump_files(
             "finish_reason": finish_reason,
             "error_detail": error_detail,
         }
-        serialized = json.dumps(record_data, ensure_ascii=False, indent=2)
+        serialized = mask_proxy_url(
+            json.dumps(record_data, ensure_ascii=False, indent=2)
+        )
         dump_file_path.write_text(serialized, encoding="utf-8")
 
         latest_file = dump_folder / "latest_request.json"
@@ -390,7 +394,7 @@ def dump_request_exchange(
     )
 
     if emit_console:
-        dump_logger.info(dump_msg)
+        dump_logger.info(mask_proxy_url(dump_msg))
 
 
 __all__ = [

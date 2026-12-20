@@ -1,53 +1,52 @@
-"""Pacific timezone helpers and per-account daily statistics models."""
+"""Quota period helpers and per-account daily statistics models."""
 
 from __future__ import annotations
 
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from aistudio_api.domain.errors import QuotaErrorInfo
 from aistudio_api.infrastructure.config import (
     get_configured_rotator_settings,
     normalize_model_name,
+    resolve_tier_quota_limits,
 )
+from aistudio_api.infrastructure.utils.logger import get_logger
+
+logger = get_logger("rotator")
 
 
-def _load_pacific_tz() -> ZoneInfo | None:
-    try:
-        return ZoneInfo("America/Los_Angeles")
-    except Exception:
-        return None
+def quota_window(ts: float | None = None) -> tuple[str, float]:
+    """返回配额周期起始日期与下次重置时间戳。按本地日历取边界，夏令时回拨只重置一次。"""
+    reset = get_configured_rotator_settings()["quota_reset"]
+    if not isinstance(reset, dict):
+        raise ValueError("rotator.quota_reset 必须是字典")
+    now = time.time() if ts is None else ts
+    local = datetime.fromtimestamp(now, ZoneInfo(reset["timezone"]))
+    boundary = local.replace(
+        hour=reset["hour"], minute=reset["minute"], second=0, microsecond=0, fold=0
+    )
+    if now < boundary.timestamp():
+        return (local.date() - timedelta(days=1)).isoformat(), boundary.timestamp()
+    return local.date().isoformat(), (boundary + timedelta(days=1)).timestamp()
 
 
-_PACIFIC_TZ: ZoneInfo | None = _load_pacific_tz()
+def get_quota_date_key(ts: float | None = None) -> str:
+    return quota_window(ts)[0]
 
 
-def get_pacific_date_key(ts: float | None = None) -> str:
-    """获取美西太平洋时间（America/Los_Angeles）日期键值 YYYY-MM-DD。"""
-    if _PACIFIC_TZ is not None:
-        dt = datetime.fromtimestamp(ts or time.time(), tz=_PACIFIC_TZ)
-        return dt.strftime("%Y-%m-%d")
-    dt = datetime.fromtimestamp((ts or time.time()) - 28800, tz=UTC)
-    return dt.strftime("%Y-%m-%d")
+def seconds_until_reset(ts: float | None = None) -> float:
+    now = time.time() if ts is None else ts
+    return max(0.0, quota_window(now)[1] - now)
 
 
-def get_seconds_until_pacific_midnight() -> float:
-    """获取距离下一次美西太平洋时间午夜 00:00 的秒数。"""
-    if _PACIFIC_TZ is not None:
-        now_dt = datetime.now(_PACIFIC_TZ)
-        tomorrow_dt = (now_dt + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        return max(0.0, (tomorrow_dt - now_dt).total_seconds())
-    # 保底计算
-    now = time.time()
-    pacific_offset = -28800  # UTC-8
-    now_pacific = now + pacific_offset
-    seconds_in_day = 86400
-    remaining = seconds_in_day - (int(now_pacific) % seconds_in_day)
-    return float(remaining)
+def network_settings() -> dict[str, int | float]:
+    settings = get_configured_rotator_settings()["network"]
+    if not isinstance(settings, dict):
+        raise ValueError("rotator.network 必须是字典")
+    return settings
 
 
 def normalize_model_key(model: str | None) -> str | None:
@@ -86,6 +85,11 @@ class AccountModelDailyStats:
     total_tokens: int = 0
     last_used: float = 0.0
     cooldown_until: float = 0.0
+    last_rate_limited: float = 0.0
+    last_short_cooldown_until: float = 0.0
+    ambiguous_429_streak: int = 0
+    burst_started_at: float = 0.0
+    burst_cooldown_until: float = 0.0
     drip_mode: bool = False
     last_limit_metric: str = ""
     last_limit_value: int | None = None
@@ -94,11 +98,27 @@ class AccountModelDailyStats:
     last_limit_reason: str = ""
     last_limit_retry_after: float | None = None
 
+    def reset_limit(self) -> None:
+        self.cooldown_until = 0.0
+        self.last_short_cooldown_until = 0.0
+        self.ambiguous_429_streak = 0
+        self.burst_started_at = 0.0
+        self.burst_cooldown_until = 0.0
+        self.last_rate_limited = 0.0
+        self.rate_limited = 0
+        self.drip_mode = False
+        self.last_limit_reason = ""
+        self.last_limit_retry_after = None
+        self.last_limit_metric = self.last_limit_unit = self.last_limit_dimension = ""
+        self.last_limit_value = None
+
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> AccountModelDailyStats:
+        legacy_short_until = _as_float(data.get("last_short_cooldown_until"))
+        raw_burst_until = _as_float(data.get("burst_cooldown_until"))
         return cls(
             requests=_as_int(data.get("requests")),
             success=_as_int(data.get("success")),
@@ -111,6 +131,11 @@ class AccountModelDailyStats:
             total_tokens=_as_int(data.get("total_tokens")),
             last_used=_as_float(data.get("last_used")),
             cooldown_until=_as_float(data.get("cooldown_until")),
+            last_rate_limited=_as_float(data.get("last_rate_limited")),
+            last_short_cooldown_until=legacy_short_until,
+            ambiguous_429_streak=_as_int(data.get("ambiguous_429_streak")),
+            burst_started_at=_as_float(data.get("burst_started_at")),
+            burst_cooldown_until=raw_burst_until or legacy_short_until,
             drip_mode=bool(data.get("drip_mode")),
             last_limit_metric=str(data.get("last_limit_metric") or ""),
             last_limit_value=_as_int(data["last_limit_value"])
@@ -140,7 +165,10 @@ class AccountStats:
     last_auth_error: float = 0.0
     session_expired: bool = False
     last_session_expired: float = 0.0
-    daily_date_la: str = ""
+    network_faults: int = 0
+    last_network_fault: float = 0.0
+    network_avoid_until: float = 0.0
+    daily_date_la: str = ""  # 持久化字段沿用旧名称，值为配置时区的配额日期
     daily_models: dict[str, AccountModelDailyStats] = field(default_factory=dict)
 
     # 快捷属性，保持调用方代码简洁
@@ -177,11 +205,11 @@ class AccountStats:
         self.total_errors = val
 
     def _check_date_reset(self, current_la: str) -> None:
-        """若跨入新的一天（美西 00:00 PST），自动清零今日模型统计，但保留未到期的显式 429 冷却锁定。"""
+        """若跨入新的配额周期，自动清零今日模型统计，但保留未到期的显式 429 冷却锁定。"""
         if not self.daily_date_la:
             self.daily_date_la = current_la
             return
-        if self.daily_date_la < current_la:
+        if self.daily_date_la != current_la:
             now = time.time()
             preserved: dict[str, AccountModelDailyStats] = {}
             for m_key, m_stats in self.daily_models.items():
@@ -192,6 +220,7 @@ class AccountStats:
                 ):
                     preserved[m_key] = AccountModelDailyStats(
                         cooldown_until=m_stats.cooldown_until,
+                        last_rate_limited=m_stats.last_rate_limited,
                         drip_mode=m_stats.drip_mode,
                         last_limit_metric=m_stats.last_limit_metric,
                         last_limit_value=m_stats.last_limit_value,
@@ -205,7 +234,7 @@ class AccountStats:
 
     def get_model_daily(self, model: str | None) -> AccountModelDailyStats:
         """获取或创建指定模型在当天的统计对象。"""
-        current_la = get_pacific_date_key()
+        current_la = get_quota_date_key()
         self._check_date_reset(current_la)
         norm_m = normalize_model_key(model) or "general"
         if norm_m not in self.daily_models:
@@ -230,12 +259,29 @@ class AccountStats:
             pass
         return (norm_m,)
 
-    def is_available(self, model: str | None = None) -> bool:
-        """检查账号在指定模型下是否可用（软限额超标不禁用，仅上游真 429 冷却与登录态失效不可用）。"""
+    def is_network_avoided(self, now: float) -> bool:
+        return self.network_avoid_until > now
+
+    def tier_quota_reached(self, model: str, tier: str) -> bool:
+        if not get_configured_rotator_settings()["enforce_tier_quotas"]:
+            return False
+        limits = resolve_tier_quota_limits(tier, model)
+        family = [
+            self.daily_models[k]
+            for k in self._quota_siblings(model)
+            if k in self.daily_models
+        ]
+        token_limit = limits.daily_token_limit or 0
+        return sum(s.requests for s in family) >= limits.daily_limit or (
+            token_limit > 0 and sum(s.total_tokens for s in family) >= token_limit
+        )
+
+    def is_available(self, model: str | None = None, *, tier: str = "Free") -> bool:
+        """只用已结算的请求和 token 判断硬上限。"""
         now = time.time()
         if self.session_expired:
             return False
-        current_la = get_pacific_date_key(now)
+        current_la = get_quota_date_key(now)
         self._check_date_reset(current_la)
 
         global_stats = self.daily_models.get("general")
@@ -246,13 +292,15 @@ class AccountStats:
                 m_stats = self.daily_models.get(key)
                 if m_stats and m_stats.cooldown_until > now:
                     return False
+            if self.tier_quota_reached(model, tier):
+                return False
 
         return True
 
     def get_cooldown_remaining(self, model: str | None = None) -> float:
         """获取距离配额刷新的剩余秒数。"""
         now = time.time()
-        current_la = get_pacific_date_key(now)
+        current_la = get_quota_date_key(now)
         self._check_date_reset(current_la)
         if self.session_expired:
             return 0.0
@@ -277,7 +325,11 @@ class AccountStats:
         )
 
     def record_success(
-        self, model: str | None = None, usage: dict[str, object] | None = None
+        self,
+        model: str | None = None,
+        usage: dict[str, object] | None = None,
+        *,
+        started_at: float | None = None,
     ) -> None:
         now = time.time()
         self.total_requests += 1
@@ -289,20 +341,24 @@ class AccountStats:
         m_stats.requests += 1
         m_stats.success += 1
         m_stats.last_used = now
-        m_stats.cooldown_until = 0.0
-        m_stats.last_limit_reason = ""
-        m_stats.last_limit_retry_after = None
-        if not m_stats.drip_mode:
-            m_stats.rate_limited = 0
-        if model:
-            for key in self._quota_siblings(model):
-                sib_stats = self.daily_models.get(key)
-                if sib_stats is not None:
-                    sib_stats.cooldown_until = 0.0
-                    sib_stats.last_limit_reason = ""
-                    sib_stats.last_limit_retry_after = None
-                    if not sib_stats.drip_mode:
-                        sib_stats.rate_limited = 0
+        if not self.is_network_avoided(now) and (
+            started_at is None
+            or self.last_network_fault == 0.0
+            or started_at >= self.last_network_fault
+        ):
+            self.network_faults = 0
+            self.network_avoid_until = 0.0
+
+        families = [self._quota_siblings(model)] if model else []
+        families.append(("general",))
+        for keys in families:
+            family = [self.daily_models[k] for k in keys if k in self.daily_models]
+            if not family or any(st.cooldown_until > now for st in family):
+                continue
+            last_limit = max(st.last_rate_limited for st in family)
+            if started_at is None or not last_limit or started_at >= last_limit:
+                for st in family:
+                    st.reset_limit()
 
         if usage:
             pt = int(str(usage.get("prompt_tokens") or 0))
@@ -324,41 +380,46 @@ class AccountStats:
         model: str | None = None,
         *,
         daily: bool = False,
+        started_at: float | None = None,
         quota_info: QuotaErrorInfo | None = None,
     ) -> None:
         now = time.time()
         self.total_requests += 1
         self.total_rate_limited += 1
         self.last_rate_limited = now
-        cooldown_seconds = get_seconds_until_pacific_midnight()
+        cooldown_seconds = seconds_until_reset(now)
 
         target_key = (
             "general" if (quota_info is not None and quota_info.is_global) else model
         )
         m_stats = self.get_model_daily(target_key)
         m_stats.requests += 1
-        m_stats.rate_limited += 1
+        keys = (
+            self._quota_siblings(model)
+            if target_key and target_key != "general"
+            else ("general",)
+        )
+        family = [
+            self.daily_models.setdefault(key, AccountModelDailyStats()) for key in keys
+        ]
+        m_stats.rate_limited = max(st.rate_limited for st in family) + 1
+        prior_until = max(st.cooldown_until for st in family)
+        prior_explicit_retry = next(
+            (
+                st.last_limit_retry_after
+                for st in family
+                if st.cooldown_until == prior_until
+                and st.last_limit_retry_after is not None
+                and st.last_limit_retry_after > 0
+            ),
+            None,
+        )
+        ambiguous_streak = max(st.ambiguous_429_streak for st in family)
+        burst_started = max(st.burst_started_at for st in family)
+        burst_until = max(st.burst_cooldown_until for st in family)
+        if any(st.drip_mode for st in family):
+            m_stats.drip_mode = True
         m_stats.last_used = now
-        if quota_info is not None:
-            if quota_info.metric:
-                m_stats.last_limit_metric = quota_info.metric
-            if quota_info.limit is not None:
-                m_stats.last_limit_value = quota_info.limit
-            if quota_info.unit:
-                m_stats.last_limit_unit = quota_info.unit
-            if quota_info.dimension and quota_info.dimension != "unknown":
-                m_stats.last_limit_dimension = quota_info.dimension
-            reason_text = (
-                quota_info.description or quota_info.raw_message or ""
-            ).strip()
-            if reason_text:
-                m_stats.last_limit_reason = reason_text[:240]
-            if (
-                quota_info.retry_after_seconds is not None
-                and quota_info.retry_after_seconds > 0
-            ):
-                m_stats.last_limit_retry_after = quota_info.retry_after_seconds
-
         rot_cfg = get_configured_rotator_settings()
         cooldowns = rot_cfg["cooldowns"]
         if not isinstance(cooldowns, dict):
@@ -375,7 +436,49 @@ class AccountStats:
             else None
         )
         effective_daily = daily or (quota_info is not None and quota_info.is_daily)
-        if explicit_retry is not None and (
+        unit = quota_info.unit if quota_info else ""
+        if rot_cfg["repeat_429_daily_lock"]:
+            if (
+                effective_daily
+                or unit in ("day", "zero")
+                or (explicit_retry or 0) > 120
+            ):
+                effective_cooldown = (
+                    max(1.0, explicit_retry)
+                    if explicit_retry is not None
+                    else max(60.0, cooldown_seconds)
+                )
+                m_stats.drip_mode = True
+            elif unit == "minute" or explicit_retry is not None:
+                # 显式分钟级 RPM 或短 Retry-After (<=120s)：不递增日配额歧义连击，且显式 Retry-After 不受配额重置边界截断
+                if explicit_retry is not None:
+                    effective_cooldown = min(max(1.0, explicit_retry + 0.5), 120.0)
+                else:
+                    effective_cooldown = min(
+                        max(1.0, cd_short), 120.0, max(1.0, cooldown_seconds)
+                    )
+            elif ambiguous_streak == 0:
+                ambiguous_streak = 1
+                burst_started = now
+                effective_cooldown = min(cd_short, max(60.0, cooldown_seconds))
+                burst_until = max(prior_until, now + effective_cooldown)
+            elif (
+                started_at is not None and started_at < burst_until
+            ) or (started_at is None and now < burst_until):
+                # 同一轮并发突发（在 burst #1 冷却到期前已派发）：保持 streak=1，且滞后旧请求不推迟 burst_cooldown_until
+                effective_cooldown = min(cd_short, max(60.0, cooldown_seconds))
+                if started_at is not None and started_at >= burst_started:
+                    burst_until = max(burst_until, now + effective_cooldown)
+            else:
+                ambiguous_streak += 1
+                effective_cooldown = max(60.0, cooldown_seconds)
+                m_stats.drip_mode = True
+                logger.warning(
+                    "账号 %s 模型 %s 短冷却后再次触发 429，锁定至配额重置",
+                    self.account_id,
+                    target_key,
+                )
+        elif explicit_retry is not None and (
             effective_daily
             or explicit_retry > 120.0
             or (quota_info is not None and quota_info.unit in ("day", "zero"))
@@ -388,23 +491,27 @@ class AccountStats:
             m_stats.drip_mode = True
             effective_cooldown = max(1.0, cooldown_seconds)
         elif quota_info is not None and quota_info.unit == "minute":
-            raw_retry = (
-                (explicit_retry + 0.5) if explicit_retry is not None else cd_short
-            )
-            effective_cooldown = min(
-                max(1.0, raw_retry), 120.0, max(1.0, cooldown_seconds)
-            )
+            if explicit_retry is not None:
+                effective_cooldown = min(max(1.0, explicit_retry + 0.5), 120.0)
+            else:
+                effective_cooldown = min(
+                    max(1.0, cd_short), 120.0, max(1.0, cooldown_seconds)
+                )
         elif quota_info is not None and quota_info.unit == "zero":
             effective_cooldown = min(max(60.0, cd_drip_ext), max(1.0, cooldown_seconds))
         elif quota_info is not None and quota_info.unit == "unknown":
             escalate_steps = (60.0, 300.0, 900.0, 1800.0, 3600.0)
             idx = min(max(0, m_stats.rate_limited - 1), len(escalate_steps) - 1)
             base_cd = escalate_steps[idx]
-            if explicit_retry is not None:
-                base_cd = max(base_cd, explicit_retry + 0.5)
             if idx >= 2:
                 m_stats.drip_mode = True
-            effective_cooldown = min(base_cd, max(1.0, cooldown_seconds))
+            if explicit_retry is not None:
+                effective_cooldown = max(
+                    min(base_cd, max(1.0, cooldown_seconds)),
+                    explicit_retry + 0.5,
+                )
+            else:
+                effective_cooldown = min(base_cd, max(1.0, cooldown_seconds))
         else:
             is_drip = m_stats.drip_mode
             limit_count = m_stats.rate_limited
@@ -415,42 +522,72 @@ class AccountStats:
             else:
                 m_stats.drip_mode = True
                 cooldown_duration = cd_drip
-            effective_cooldown = min(cooldown_duration, max(1.0, cooldown_seconds))
-        m_stats.cooldown_until = now + effective_cooldown
+            if explicit_retry is not None:
+                effective_cooldown = max(1.0, explicit_retry)
+            else:
+                effective_cooldown = min(cooldown_duration, max(1.0, cooldown_seconds))
+        reset_boundary = now + cooldown_seconds
+        # 共享限制状态，不重复累计兄弟模型的已结算请求或 token。
+        for st in family:
+            st.cooldown_until = max(prior_until, now + effective_cooldown)
+            st.last_rate_limited = now
+            st.ambiguous_429_streak = ambiguous_streak
+            st.burst_started_at = burst_started
+            st.burst_cooldown_until = burst_until
+            st.last_short_cooldown_until = burst_until
+            st.rate_limited = m_stats.rate_limited
+            st.drip_mode = m_stats.drip_mode
+            if now + effective_cooldown >= prior_until:
+                if (
+                    explicit_retry is None
+                    and prior_explicit_retry is not None
+                    and prior_until > reset_boundary
+                ):
+                    st.last_limit_retry_after = prior_explicit_retry
+                else:
+                    st.last_limit_retry_after = explicit_retry
+                st.last_limit_reason = (
+                    (quota_info.description or quota_info.raw_message).strip()[:240]
+                    if quota_info
+                    else ""
+                )
+                st.last_limit_unit = unit
+                st.last_limit_metric = quota_info.metric if quota_info else ""
+                st.last_limit_value = quota_info.limit if quota_info else None
+                st.last_limit_dimension = quota_info.dimension if quota_info else ""
 
     def record_error(self, model: str | None = None) -> None:
-        now = time.time()
         self.total_requests += 1
         self.total_errors += 1
-        self.last_used = now
+        self.last_used = time.time()
         m_stats = self.get_model_daily(model)
-        m_stats.requests += 1
         m_stats.errors += 1
-        m_stats.last_used = now
+        m_stats.last_used = self.last_used
 
     def record_auth_error(self, model: str | None = None) -> None:
-        now = time.time()
-        self.total_requests += 1
-        self.total_errors += 1
+        self.record_error(model)
         self.auth_errors += 1
-        self.last_auth_error = now
-        self.last_used = now
-        m_stats = self.get_model_daily(model)
-        m_stats.requests += 1
-        m_stats.errors += 1
+        self.last_auth_error = self.last_used
 
     def record_session_expired(self, model: str | None = None) -> None:
-        now = time.time()
-        self.total_requests += 1
-        self.total_errors += 1
-        self.auth_errors += 1
+        self.record_auth_error(model)
         self.session_expired = True
-        self.last_session_expired = now
-        self.last_auth_error = now
-        self.last_used = now
-        m_stats = self.get_model_daily(model)
-        m_stats.requests += 1
-        m_stats.errors += 1
+        self.last_session_expired = self.last_used
+
+    def record_network_fault(self, model: str | None = None) -> None:
+        self.record_error(model)
+        self.network_faults += 1
+        self.last_network_fault = self.last_used
+        cfg = network_settings()
+        if self.network_faults >= cfg["rotate_after"]:
+            self.network_avoid_until = max(
+                self.network_avoid_until, self.last_used + cfg["avoid_seconds"]
+            )
+
+    def clear_session_expired(self) -> None:
+        self.auth_errors = 0
+        self.session_expired = False
+        self.last_session_expired = 0.0
 
     def clear_auth_errors(self) -> None:
         """仅清除 403 认证错误惩罚，保留按模型的 429 冷却与登录失效标记。"""
@@ -458,25 +595,12 @@ class AccountStats:
 
     def clear_cooldown(self, model: str | None = None) -> None:
         """清除冷却锁定；仅在全账户重置 (model=None) 时清除认证惩罚与失效锁定。"""
-        if model:
-            for key in self._quota_siblings(model):
-                if key in self.daily_models:
-                    st = self.daily_models[key]
-                    st.cooldown_until = 0.0
-                    st.rate_limited = 0
-                    st.drip_mode = False
-                    st.last_limit_reason = ""
-                    st.last_limit_retry_after = None
-        else:
-            self.auth_errors = 0
-            self.session_expired = False
-            self.last_session_expired = 0.0
-            for st in self.daily_models.values():
-                st.cooldown_until = 0.0
-                st.rate_limited = 0
-                st.drip_mode = False
-                st.last_limit_reason = ""
-                st.last_limit_retry_after = None
+        if model is None:
+            self.clear_session_expired()
+        keys = self._quota_siblings(model) if model else self.daily_models
+        for key in keys:
+            if key in self.daily_models:
+                self.daily_models[key].reset_limit()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -491,6 +615,9 @@ class AccountStats:
             "last_auth_error": self.last_auth_error,
             "session_expired": self.session_expired,
             "last_session_expired": self.last_session_expired,
+            "network_faults": self.network_faults,
+            "last_network_fault": self.last_network_fault,
+            "network_avoid_until": self.network_avoid_until,
             "daily_date_la": self.daily_date_la,
             "daily_models": {
                 m: m_stats.to_dict() for m, m_stats in self.daily_models.items()
@@ -558,6 +685,9 @@ class AccountStats:
             last_auth_error=_as_float(data.get("last_auth_error")),
             session_expired=bool(data.get("session_expired")),
             last_session_expired=_as_float(data.get("last_session_expired")),
-            daily_date_la=str(data.get("daily_date_la") or get_pacific_date_key()),
+            network_faults=_as_int(data.get("network_faults")),
+            last_network_fault=_as_float(data.get("last_network_fault")),
+            network_avoid_until=_as_float(data.get("network_avoid_until")),
+            daily_date_la=str(data.get("daily_date_la") or get_quota_date_key()),
             daily_models=daily_models,
         )

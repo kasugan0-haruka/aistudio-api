@@ -398,7 +398,8 @@ async def test_probe_import_activates_first_account_and_registers_in_rotator(
 
     assert response.imported_count == 1
     rotator.add_account.assert_called_once_with("acc_new")
-    rotator.clear_cooldown.assert_called_once_with("acc_new")
+    rotator.clear_session_expired.assert_called_once_with("acc_new")
+    rotator.clear_cooldown.assert_not_called()
     account_service.activate_account.assert_awaited_once_with(
         "acc_new", gateway_session
     )

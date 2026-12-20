@@ -59,8 +59,8 @@ from aistudio_api.application.retry_context import (
     prepare_content_request,
     record_call_history,
     record_request_rotator_event,
-    request_account,
     request_context_snapshot,
+    track_inflight,
 )
 from aistudio_api.application.retry_executor import (
     handle_attempt_exception as _handle_attempt_exception,
@@ -94,6 +94,7 @@ async def handle_attempt_exception(
     normalized_model: str | None,
     request_ctx: SessionContext | None = None,
     has_yielded_data: bool = False,
+    started_at: float | None = None,
     endpoint: str = "generateContent",
     stream: bool = False,
     duration_ms: float = 0.0,
@@ -101,6 +102,7 @@ async def handle_attempt_exception(
     return await _handle_attempt_exception(
         exc,
         attempt=attempt,
+        started_at=started_at,
         model_path=model_path,
         normalized_model=normalized_model,
         request_ctx=request_ctx,
@@ -144,18 +146,21 @@ async def _generate_normalized(
             break
         request_ctx: SessionContext | None = None
         inflight_acc_id: str | None = None
+        started_at = 0.0
         attempt_start = time.perf_counter()
         try:
             ensured_ctx = await ensure_active_account(attempt, model=model_path)
-            effective_ctx = auth_manager.resolve_pinned_context(client) or (
+            effective_ctx = auth_manager.resolve_pinned_context(
+                client, model=normalized.model
+            ) or (
                 ensured_ctx
                 if isinstance(ensured_ctx, SessionContext)
                 else request_context_snapshot(client)
             )
             request_ctx = effective_ctx
-            _, inflight_acc_id = request_account(request_ctx)
-            if inflight_acc_id and runtime_state.rotator is not None:
-                runtime_state.rotator.acquire_inflight(inflight_acc_id)
+            started_at = time.time()
+            attempt_start = time.perf_counter()
+            inflight_acc_id = track_inflight(request_ctx)
             logger.info(
                 "非流式请求: model=%s, 轮数=%d, 尝试=%d/%d",
                 normalized.model,
@@ -173,6 +178,8 @@ async def _generate_normalized(
                 ctx=effective_ctx,
             )
             request_ctx = prepared.ctx or effective_ctx
+            if request_ctx is not effective_ctx:
+                inflight_acc_id = track_inflight(request_ctx, inflight_acc_id)
             auth_manager.current_prepared = prepared
             output = await client.generate_content(
                 model=normalized.model, prepared=prepared
@@ -204,6 +211,7 @@ async def _generate_normalized(
                 model=normalized.model,
                 request_ctx=request_ctx,
                 usage=output.usage,
+                started_at=started_at,
                 record_event=record_rotator_event,
             )
             runtime_state.record(
@@ -288,6 +296,7 @@ async def _generate_normalized(
             if await handle_attempt_exception(
                 exc,
                 attempt=ordinary_attempt,
+                started_at=started_at,
                 model_path=model_path,
                 normalized_model=normalized.model if normalized else None,
                 request_ctx=request_ctx,

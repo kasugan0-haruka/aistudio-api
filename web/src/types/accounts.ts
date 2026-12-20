@@ -10,8 +10,14 @@ export interface Account {
   cookie_id?: string | null
   tier?: string
   enabled: boolean
+  needs_verification?: boolean
+  verification_reason?: string | null
   group: string
   notes?: string
+  outbound_proxy?: string
+  effective_proxy?: string | null
+  proxy_source?: string
+  proxy_version?: number
 }
 
 export type AccountWithStats = Omit<Account, 'last_used' | 'auth_user' | 'email'> &
@@ -58,6 +64,11 @@ export interface ApplyPresetResponse {
   disabled_account_ids: string[]
 }
 
+export interface UpdateProxyRequest {
+  outbound_proxy: string
+  apply_to_siblings?: boolean
+}
+
 export interface ImportCookiesRequest {
   cookies: string
   name?: string
@@ -65,6 +76,7 @@ export interface ImportCookiesRequest {
   account_id?: string
   auth_user?: string
   tier?: string
+  outbound_proxy?: string
 }
 
 export interface ImportCookiesResponse {
@@ -78,6 +90,7 @@ export interface ImportCookiesResponse {
 export interface ProbeAndImportRequest {
   cookies: string
   name_prefix?: string
+  outbound_proxy?: string
 }
 
 export interface ProbeAndImportResponse {
@@ -92,12 +105,14 @@ export interface BundleAccountItem {
   cookies: string
   auth_user?: string
   tier?: string
+  outbound_proxy?: string
 }
 
 export interface ImportBundleRequest {
   file_path?: string
   content?: string
   accounts?: BundleAccountItem[]
+  outbound_proxy?: string
 }
 
 export interface ImportBundleResponse {

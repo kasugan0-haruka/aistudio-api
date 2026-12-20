@@ -20,6 +20,7 @@ from aistudio_api.infrastructure.account import (
     cookie_codec,
     credential_cache,
 )
+from aistudio_api.infrastructure.account.account_models import AccountMeta
 from aistudio_api.infrastructure.gateway.client import (
     AIStudioClient,
     PreparedRequest,
@@ -40,24 +41,48 @@ class Auth403RetryManager:
         self.max_retries: int = max_retries
         self.current_prepared: PreparedRequest | None = None
         self.pinned_ctx: SessionContext | None = None
+        self.pinned_model: str | None = None
         self.force_recreate_signer: bool = False
 
-    def resolve_pinned_context(self, client: AIStudioClient) -> SessionContext | None:
-        """校验并在重签阶段刷新 pinned_ctx，账号被禁用/换代/改级后立即失效。"""
+    def resolve_pinned_context(
+        self, client: AIStudioClient, *, model: str | None = None
+    ) -> SessionContext | None:
+        """校验并在重签阶段刷新 pinned_ctx，账号被禁用/换代/改级/换代理/配额耗尽后立即失效。"""
         ctx = self.pinned_ctx
         if ctx is None:
             return None
         account_svc = runtime_state.account_service
-        if account_svc is not None and ctx.auth_file:
-            acc_id = Path(ctx.auth_file).parent.name
+        if account_svc is not None and (ctx.auth_file or ctx.account_id):
+            acc_id = (
+                Path(ctx.auth_file).parent.name if ctx.auth_file else ctx.account_id
+            )
             acc = account_svc.get_account(acc_id)
+            proxy_stale = (
+                isinstance(acc, AccountMeta)
+                and ctx.proxy_version != acc.proxy_version
+            )
+            effective_model = (
+                model
+                or self.pinned_model
+                or (self.current_prepared.model if self.current_prepared else None)
+            )
+            rotator = runtime_state.rotator
+            unavailable = bool(
+                acc is not None
+                and rotator is not None
+                and effective_model
+                and callable(getattr(rotator, "is_account_available", None))
+                and rotator.is_account_available(acc.id, effective_model) is False
+            )
             if (
                 acc is None
                 or not acc.enabled
                 or not account_svc.is_cookie_generation_current(acc_id, ctx.cookie_id)
+                or proxy_stale
                 or ctx.auth_user != acc.auth_user
                 or benefit_tier.normalize_benefit_tier(ctx.tier)
                 != benefit_tier.normalize_benefit_tier(acc.tier)
+                or unavailable
             ):
                 self.pinned_ctx = None
                 self.current_prepared = None
@@ -72,10 +97,11 @@ class Auth403RetryManager:
                 isinstance(active_ctx, SessionContext)
                 and active_ctx.auth_file == ctx.auth_file
                 and active_ctx.cookie_id == ctx.cookie_id
+                and active_ctx.proxy_version == ctx.proxy_version
                 and active_ctx.cookies
             ):
                 ctx.cookies.update(active_ctx.cookies)
-            else:
+            elif ctx.auth_file:
                 disk_cookies = credential_cache.load_cookies_from_auth_file(
                     ctx.auth_file
                 )
@@ -136,6 +162,7 @@ class Auth403RetryManager:
                 403, detail={"message": str(exc), "type": "auth_error"}
             ) from exc
 
+        self.pinned_model = model
         diag = self._diagnostic_context(client, self.current_prepared, request_ctx)
         self.count += 1
         record_request_rotator_event(

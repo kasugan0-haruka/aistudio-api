@@ -12,9 +12,11 @@ defineProps<{
   detectingEmail: boolean
   hasActiveCooldown: boolean
   modelsExpanded: boolean
+  verifying: boolean
 }>()
 
 const emit = defineEmits<{
+  verify: []
   activate: []
   delete: []
   clearCooldown: []
@@ -26,13 +28,22 @@ const emit = defineEmits<{
 
 <template>
   <div class="flex items-center gap-1.5 ml-1">
-    <!-- 恢复按钮 -->
+    <Button
+      v-if="account.needs_verification"
+      size="sm"
+      variant="secondary"
+      :loading="verifying"
+      title="确认已在 Google 完成验证，恢复此账号"
+      @click="emit('verify')"
+    >
+      已完成验证
+    </Button>
     <button
-      v-if="account.session_expired"
+      v-else-if="account.session_expired && isEnabled"
       type="button"
       class="px-2 py-0.5 text-[11px] font-medium text-rose-700 bg-rose-100 hover:bg-rose-200 rounded-lg transition-colors cursor-pointer flex items-center gap-1"
-      title="解除登录态失效禁用状态并重新测试"
-      @click="emit('clearCooldown')"
+      title="重新激活已更新凭据的账号，保留配额冷却"
+      @click="emit('activate')"
     >
       <RefreshCw class="w-3 h-3" />
       <span>恢复</span>
@@ -74,7 +85,7 @@ const emit = defineEmits<{
     </button>
 
     <button
-      v-if="(hasActiveCooldown || account.is_available === false) && !account.session_expired"
+      v-if="(hasActiveCooldown || account.is_available === false) && !account.session_expired && !account.needs_verification"
       type="button"
       class="p-1 text-gray-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
       title="清除该账号锁定"

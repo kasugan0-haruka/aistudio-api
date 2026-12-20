@@ -17,7 +17,7 @@ from aistudio_api.application.rotator_scoring import (
 from aistudio_api.application.rotator_stats import (
     AccountModelDailyStats,
     AccountStats,
-    get_pacific_date_key,
+    get_quota_date_key,
     normalize_model_key,
 )
 from aistudio_api.application.rotator_store import (
@@ -60,6 +60,9 @@ class AccountRotator:
         self._dispatch_seq: int = 0
         self._last_dispatch_seq: dict[str, int] = {}
         self._inflight_counts: dict[str, int] = {}
+        self._last_idle_mono: dict[str, float] = {}
+        self._global_last_idle_mono: float | None = None
+        self._idle_waiters: set[asyncio.Event] = set()
         self._observed_limits: dict[str, dict[str, object]] = {}
         self.load_state()
         self.cleanup_ghost_accounts()
@@ -116,19 +119,98 @@ class AccountRotator:
             delay=delay,
         )
 
+    def _notify_idle_waiters(self) -> None:
+        for waiter in tuple(self._idle_waiters):
+            waiter.set()
+
+    def register_idle_waiter(self, waiter: asyncio.Event) -> None:
+        self._idle_waiters.add(waiter)
+
+    def unregister_idle_waiter(self, waiter: asyncio.Event) -> None:
+        self._idle_waiters.discard(waiter)
+
     def acquire_inflight(self, account_id: str) -> None:
         if account_id:
-            self._inflight_counts[account_id] = (
-                self._inflight_counts.get(account_id, 0) + 1
-            )
+            prev = self._inflight_counts.get(account_id, 0)
+            self._inflight_counts[account_id] = prev + 1
+            if prev == 0:
+                self._notify_idle_waiters()
 
     def release_inflight(self, account_id: str) -> None:
         if account_id and account_id in self._inflight_counts:
+            now_mono = time.monotonic()
             rem = self._inflight_counts[account_id] - 1
             if rem <= 0:
                 self._inflight_counts.pop(account_id, None)
+                self._last_idle_mono[account_id] = now_mono
+                if not self._inflight_counts:
+                    self._global_last_idle_mono = now_mono
+                self._notify_idle_waiters()
             else:
                 self._inflight_counts[account_id] = rem
+
+    def get_inflight_count(self, account_id: str | None = None) -> int:
+        if account_id is None:
+            return sum(self._inflight_counts.values())
+        return self._inflight_counts.get(account_id, 0)
+
+    def get_last_idle_mono(self, account_id: str | None = None) -> float | None:
+        if account_id is None:
+            return self._global_last_idle_mono
+        return self._last_idle_mono.get(account_id)
+
+    def get_session_group_ids(self, account_id: str) -> set[str]:
+        """返回目标账号以及所有共享同一 cookie_id 或同一会话锚点 (SAPISID/SID) 的兄弟账号 ID。"""
+        from aistudio_api.infrastructure.account.cookie_codec import (
+            compute_session_anchor,
+        )
+        from aistudio_api.infrastructure.account.credential_cache import (
+            load_cookies_from_auth_file,
+        )
+
+        group_ids: set[str] = {account_id} if account_id else set()
+        if not account_id:
+            return group_ids
+        target = self._store.get_account(account_id)
+        if target is None:
+            return group_ids
+        target_cid = (target.cookie_id or "").strip()
+        target_path = self._store.get_auth_path(account_id)
+        target_anchor = (
+            compute_session_anchor(load_cookies_from_auth_file(target_path))
+            if target_path is not None
+            else ""
+        )
+        for other in self._store.list_accounts():
+            if other.id == account_id:
+                continue
+            if target_cid and (other.cookie_id or "").strip() == target_cid:
+                group_ids.add(other.id)
+                continue
+            if target_anchor:
+                other_path = self._store.get_auth_path(other.id)
+                if (
+                    other_path is not None
+                    and compute_session_anchor(load_cookies_from_auth_file(other_path))
+                    == target_anchor
+                ):
+                    group_ids.add(other.id)
+        return group_ids
+
+    def get_group_idle_state(
+        self, account_id: str | None = None
+    ) -> tuple[int, float | None]:
+        """返回指定账号所属同源兄弟组（或全局）的 (在途生成数, 最近归零 monotonic 时间戳)。"""
+        if account_id is None:
+            return self.get_inflight_count(None), self._global_last_idle_mono
+        group_ids = self.get_session_group_ids(account_id)
+        inflight = sum(self._inflight_counts.get(aid, 0) for aid in group_ids)
+        idle_times = [
+            ts
+            for aid in group_ids
+            if (ts := self._last_idle_mono.get(aid)) is not None
+        ]
+        return inflight, (max(idle_times) if idle_times else None)
 
     def get_observed_limits(self) -> dict[str, dict[str, object]]:
         return {k: dict(v) for k, v in self._observed_limits.items()}
@@ -149,7 +231,7 @@ class AccountRotator:
         if not account or not account.enabled:
             return False
         stats = self.get_account_stats(account_id)
-        return bool(stats and stats.is_available(model))
+        return bool(stats and stats.is_available(model, tier=account.tier))
 
     @staticmethod
     def build_model_quota_metrics(
@@ -164,7 +246,7 @@ class AccountRotator:
     def get_all_stats(self) -> dict[str, dict[str, object]]:
         """获取所有账号的运行透视与配额状态。"""
         result: dict[str, dict[str, object]] = {}
-        current_la = get_pacific_date_key()
+        current_la = get_quota_date_key()
         now = time.time()
 
         for account in self._store.list_accounts():
@@ -199,7 +281,8 @@ class AccountRotator:
                     "total_tokens": m_stats.total_tokens,
                     **metrics,
                     "drip_mode": m_stats.drip_mode,
-                    "is_available": rem_cd == 0,
+                    "is_available": account.enabled
+                    and stats.is_available(m_key, tier=tier_str),
                     "last_limit_unit": m_stats.last_limit_unit,
                     "last_limit_dimension": m_stats.last_limit_dimension,
                     "last_limit_value": m_stats.last_limit_value,
@@ -235,9 +318,12 @@ class AccountRotator:
                     if stats.last_rate_limited
                     else None
                 ),
-                "is_available": account.enabled and stats.is_available(),
+                "is_available": account.enabled
+                and stats.is_available(tier=tier_str),
                 "session_expired": stats.session_expired,
                 "auth_errors": stats.auth_errors,
+                "network_faults": stats.network_faults,
+                "network_avoid_until": stats.network_avoid_until,
                 "cooldown_remaining": (
                     max(model_cooldowns_dict.values(), default=0)
                     if not stats.session_expired
@@ -372,7 +458,8 @@ class AccountRotator:
                             cur_acc.id, AccountStats(account_id=cur_acc.id)
                         )
                         if (
-                            cur_stats.is_available(model)
+                            cur_stats.is_available(model, tier=cur_acc.tier)
+                            and not cur_stats.is_network_avoided(time.time())
                             and cur_stats.auth_errors == 0
                             and not cur_stats.get_model_daily(model).drip_mode
                             and self._candidate_exhaustion_rate(
@@ -421,7 +508,9 @@ class AccountRotator:
                     cur_m_stats = cur_stats.get_model_daily(model)
                     cur_exh = self._candidate_exhaustion_rate(cur_acc, cur_stats, model)
                     cur_healthy = (
-                        cur_stats.auth_errors == 0 and not cur_m_stats.drip_mode
+                        cur_stats.auth_errors == 0
+                        and not cur_m_stats.drip_mode
+                        and not cur_stats.is_network_avoided(time.time())
                     )
                     if cur_healthy and (
                         cur_exh < stick_threshold or not has_under_threshold_alt
@@ -429,9 +518,11 @@ class AccountRotator:
                         return cur_acc
 
             # 多维软打分选优；round_robin 时附加最近分派序号作为均衡轮转决胜键
+            now = time.time()
             best_account, _ = min(
                 valid_candidates,
                 key=lambda item: (
+                    item[1].network_faults if item[1].is_network_avoided(now) else 0,
                     self._score_candidate(
                         item[0],
                         item[1],
@@ -462,10 +553,14 @@ class AccountRotator:
         account_id: str,
         model: str | None = None,
         usage: dict[str, object] | None = None,
+        *,
+        started_at: float | None = None,
     ) -> None:
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
-        self._stats[account_id].record_success(model, usage=usage)
+        self._stats[account_id].record_success(
+            model, usage=usage, started_at=started_at
+        )
         self._schedule_debounced_save()
 
     def record_rate_limited(
@@ -474,12 +569,13 @@ class AccountRotator:
         model: str | None = None,
         *,
         daily: bool = False,
+        started_at: float | None = None,
         quota_info: QuotaErrorInfo | None = None,
     ) -> None:
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
         self._stats[account_id].record_rate_limited(
-            model, daily=daily, quota_info=quota_info
+            model, daily=daily, quota_info=quota_info, started_at=started_at
         )
         if quota_info is not None and quota_info.limit is not None:
             acc = self._store.get_account(account_id)
@@ -538,6 +634,17 @@ class AccountRotator:
         logger.error("账号 %s 登录态失效，已隔离", account_id)
         self._schedule_debounced_save(0.5)
 
+    def clear_session_expired(self, account_id: str) -> None:
+        stats = self.get_account_stats(account_id)
+        if stats is not None:
+            stats.clear_session_expired()
+            self.save_state()
+
+    def record_network_fault(self, account_id: str, model: str | None = None) -> None:
+        stats = self._stats.setdefault(account_id, AccountStats(account_id=account_id))
+        stats.record_network_fault(model)
+        self._schedule_debounced_save(0.5)
+
     def clear_cooldown(self, account_id: str, model: str | None = None) -> None:
         """清除指定账号的 429 锁定。"""
         if account_id not in self._stats:
@@ -560,6 +667,8 @@ class AccountRotator:
 
     def remove_account(self, account_id: str) -> None:
         self._stats.pop(account_id, None)
+        self._inflight_counts.pop(account_id, None)
+        self._last_idle_mono.pop(account_id, None)
         self.save_state()
 
     def cleanup_ghost_accounts(self) -> list[str]:
@@ -570,6 +679,8 @@ class AccountRotator:
         ]
         for gid in ghost_ids:
             self._stats.pop(gid, None)
+            self._inflight_counts.pop(gid, None)
+            self._last_idle_mono.pop(gid, None)
         if ghost_ids:
             logger.info(
                 "清理已删除账号残留状态: count=%d, ids=%s", len(ghost_ids), ghost_ids

@@ -36,12 +36,27 @@ def _minimal_fallback_config() -> dict[str, object]:
             "dump_to_file": False,
             "dump_dir": "dumps",
         },
+        "cookie_keepalive": {
+            "enabled": True,
+            "interval_minutes": 7,
+            "extension_interval_minutes": 5,
+            "refresh_on_expired": True,
+        },
         "model_defaults": {
             "drop_unsupported_params": False,
             "profiles": [],
             "models": {},
         },
         "rotator": {
+            "repeat_429_daily_lock": True,
+            "enforce_tier_quotas": False,
+            "quota_reset": {"timezone": "America/Los_Angeles", "hour": 0, "minute": 0},
+            "network": {
+                "same_account_retries": 1,
+                "retry_backoff_seconds": 0.6,
+                "rotate_after": 1,
+                "avoid_seconds": 75.0,
+            },
             "max_retries": 5,
             "strategy": "sticky",
             "stickiness_bonus": 400.0,
@@ -77,6 +92,7 @@ def _minimal_fallback_config() -> dict[str, object]:
             "overrides": {},
         },
         "account_presets": [],
+        "account_proxy_rules": {},
     }
 
 
@@ -110,6 +126,20 @@ def _load_defaults_template() -> dict[str, object]:
                     tier_quotas.get("Ultra"), dict
                 ):
                     tier_quotas["Ultra_20X"] = copy.deepcopy(tier_quotas["Ultra"])
+                template.setdefault("account_proxy_rules", {})
+                keepalive_sec = template.get("cookie_keepalive")
+                if isinstance(keepalive_sec, dict):
+                    keepalive_sec.setdefault("enabled", True)
+                    keepalive_sec.setdefault("interval_minutes", 7)
+                    keepalive_sec.setdefault("extension_interval_minutes", 5)
+                    keepalive_sec.setdefault("refresh_on_expired", True)
+                else:
+                    template["cookie_keepalive"] = {
+                        "enabled": True,
+                        "interval_minutes": 7,
+                        "extension_interval_minutes": 5,
+                        "refresh_on_expired": True,
+                    }
                 _cached_defaults = template
                 return _cached_defaults
     except Exception:

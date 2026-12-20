@@ -8,9 +8,11 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from aistudio_api.config import settings
 from aistudio_api.domain.errors import StaleSessionError
+from aistudio_api.infrastructure.account.account_models import AccountMeta
 from aistudio_api.infrastructure.account.cookie_codec import (
     ROTATING_SESSION_COOKIE_NAMES,
     build_makersuite_headers,
@@ -19,8 +21,15 @@ from aistudio_api.infrastructure.account.cookie_codec import (
 from aistudio_api.infrastructure.account.credential_cache import (
     get_auth_user_from_meta,
     get_cookie_id_from_meta,
+    get_email_from_meta,
+    get_outbound_proxy_from_meta,
+    get_proxy_version_from_meta,
     get_tier_from_meta,
     load_cookies_from_auth_file,
+)
+from aistudio_api.infrastructure.account.proxy_policy import (
+    mask_proxy_url,
+    resolve_effective_proxy,
 )
 from aistudio_api.infrastructure.gateway.headers import (
     merge_header_case_insensitive,
@@ -33,6 +42,32 @@ from aistudio_api.infrastructure.waa.signer import WaaSigner
 log = get_logger("session")
 
 
+def _lookup_runtime_account(
+    account_id: str, auth_file: str | None
+) -> AccountMeta | None:
+    if not account_id:
+        return None
+    try:
+        from aistudio_api.api.state import runtime_state
+
+        account_svc = runtime_state.account_service
+        if account_svc is None:
+            return None
+        cand = account_svc.get_account(account_id)
+        if not isinstance(cand, AccountMeta):
+            return None
+        if auth_file:
+            svc_path = account_svc.get_account_auth_path(account_id)
+            if (
+                svc_path is not None
+                and Path(svc_path).resolve() != Path(auth_file).resolve()
+            ):
+                return None
+        return cand
+    except Exception:
+        return None
+
+
 @dataclass
 class SessionContext:
     """Encapsulates active authentication context and metadata for AI Studio gateway."""
@@ -42,6 +77,9 @@ class SessionContext:
     tier: str = "Free"
     cookies: dict[str, str] = field(default_factory=dict)
     cookie_id: str = ""
+    account_id: str = ""
+    proxy_url: str | None = None
+    proxy_version: int = 0
     context_id: int = field(default_factory=itertools.count(1).__next__)
     created_at: float = field(default_factory=time.time)
 
@@ -78,14 +116,27 @@ class GatewaySession:
         return self._active_context
 
     def is_context_current(self, context: SessionContext) -> bool:
-        """凭据代际变化后，旧快照不得再次进入签名服务或回写。"""
-        return not context.auth_file or (
+        """凭据代际或代理版本变化后，旧快照不得再次进入签名服务或回写。"""
+        acc_id = context.account_id or (
+            Path(context.auth_file).parent.name if context.auth_file else ""
+        )
+        acc = _lookup_runtime_account(acc_id, context.auth_file)
+        if acc is not None:
+            return (acc.cookie_id or "") == context.cookie_id and (
+                acc.proxy_version == context.proxy_version
+            )
+        if not context.auth_file:
+            return True
+        return (
             get_cookie_id_from_meta(context.auth_file) == context.cookie_id
+            and get_proxy_version_from_meta(context.auth_file)
+            == context.proxy_version
         )
 
     @staticmethod
     def _context_header_key(ctx: SessionContext) -> str:
-        return ctx.auth_file or f"auth-user:{ctx.auth_user}"
+        base = ctx.auth_file or f"auth-user:{ctx.auth_user}"
+        return f"{base}|pv:{ctx.proxy_version}|px:{ctx.proxy_url or 'direct'}"
 
     @property
     def last_signer_headers(self) -> dict[str, str]:
@@ -147,12 +198,39 @@ class GatewaySession:
             and self.is_ready
             and self._active_context is not None
             and self._active_context.auth_file == auth_file
+            and self.is_context_current(self._active_context)
         ):
             return self._active_context
 
         target_auth_user = get_auth_user_from_meta(auth_file)
         target_tier = get_tier_from_meta(auth_file)
         cookies = load_cookies_from_auth_file(auth_file)
+        account_id = Path(auth_file).parent.name if auth_file else ""
+        cookie_id = get_cookie_id_from_meta(auth_file)
+        proxy_version = get_proxy_version_from_meta(auth_file)
+
+        resolved_acc = _lookup_runtime_account(account_id, auth_file)
+
+        if resolved_acc is not None:
+            target_auth_user = resolved_acc.auth_user or target_auth_user
+            target_tier = resolved_acc.tier or target_tier
+            cookie_id = resolved_acc.cookie_id or cookie_id
+            proxy_version = resolved_acc.proxy_version
+            proxy_url = resolve_effective_proxy(resolved_acc)
+        elif auth_file:
+            meta_stub = AccountMeta(
+                id=account_id,
+                name="",
+                email=get_email_from_meta(auth_file),
+                created_at="",
+                auth_user=target_auth_user,
+                tier=target_tier,
+                outbound_proxy=get_outbound_proxy_from_meta(auth_file),
+                proxy_version=proxy_version,
+            )
+            proxy_url = resolve_effective_proxy(meta_stub)
+        else:
+            proxy_url = resolve_effective_proxy(None)
 
         self._auth_file = auth_file
         self._auth_user = target_auth_user
@@ -163,14 +241,18 @@ class GatewaySession:
             auth_file=auth_file,
             tier=target_tier,
             cookies=cookies,
-            cookie_id=get_cookie_id_from_meta(auth_file),
+            cookie_id=cookie_id,
+            account_id=account_id,
+            proxy_url=proxy_url,
+            proxy_version=proxy_version,
         )
         self._active_context = new_context
         log.info(
-            "会话已切换: auth_file=%s, u/%s, tier=%s",
+            "会话已切换: auth_file=%s, u/%s, tier=%s, proxy=%s",
             auth_file,
             target_auth_user,
             target_tier,
+            mask_proxy_url(proxy_url) or "direct",
         )
         return new_context
 
@@ -217,6 +299,28 @@ class GatewaySession:
         cookies = active_ctx.cookies
         auth_user = active_ctx.auth_user or "0"
         tier = active_ctx.tier or "Free"
+        has_account_ctx = bool(
+            active_ctx.account_id
+            or active_ctx.auth_file
+            or active_ctx.proxy_url is not None
+        )
+        effective_proxy = (
+            active_ctx.proxy_url
+            if has_account_ctx
+            else resolve_effective_proxy(None)
+        )
+        sig_kwargs: dict[str, object] = {}
+        try:
+            import inspect
+
+            sig = inspect.signature(self._signer.generate_snapshot)
+            if "proxy_url" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            ):
+                sig_kwargs["proxy_url"] = effective_proxy
+        except (TypeError, ValueError):
+            sig_kwargs["proxy_url"] = effective_proxy
 
         if force_recreate:
             proof = await self._signer.generate_snapshot(
@@ -226,6 +330,7 @@ class GatewaySession:
                 tier=tier,
                 model=model,
                 force_recreate=True,
+                **sig_kwargs,  # type: ignore[arg-type]
             )
         else:
             proof = await self._signer.generate_snapshot(
@@ -234,6 +339,7 @@ class GatewaySession:
                 auth_user=auth_user,
                 tier=tier,
                 model=model,
+                **sig_kwargs,  # type: ignore[arg-type]
             )
         dyn_headers = getattr(self._signer, "last_headers", None)
         pool_state = getattr(self._signer, "last_pool_state", None)
@@ -299,6 +405,7 @@ class GatewaySession:
                     auth_file=active_ctx.auth_file,
                     new_cookies=active_ctx.cookies,
                     expected_cookie_id=active_ctx.cookie_id,
+                    expected_proxy_version=active_ctx.proxy_version,
                 )
             except Exception as e:
                 log.debug("回写签名服务 Cookie 失败: %s", e)
@@ -340,6 +447,7 @@ class GatewaySession:
         url: str | None = None,
         headers: dict[str, str] | None = None,
         ctx: object | None = None,
+        response_headers: dict[str, str] | None = None,
     ) -> tuple[int, bytes]:
         active_ctx = (
             ctx if isinstance(ctx, SessionContext) else await self.ensure_ready()
@@ -352,11 +460,14 @@ class GatewaySession:
             url=target_url,
             headers=req_headers,
             body=body,
+            response_headers=response_headers,
             auth_user=active_ctx.auth_user,
             tier=active_ctx.tier,
             auth_file=active_ctx.auth_file,
             cookies=active_ctx.cookies,
             expected_cookie_id=active_ctx.cookie_id,
+            expected_proxy_version=active_ctx.proxy_version,
+            ctx=active_ctx,
         )
 
     async def send_streaming_request(
@@ -384,6 +495,8 @@ class GatewaySession:
                 auth_file=active_ctx.auth_file,
                 cookies=active_ctx.cookies,
                 expected_cookie_id=active_ctx.cookie_id,
+                expected_proxy_version=active_ctx.proxy_version,
+                ctx=active_ctx,
             )
         ) as events:
             async for event in events:

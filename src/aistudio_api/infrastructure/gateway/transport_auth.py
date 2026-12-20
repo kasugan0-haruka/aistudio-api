@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import httpx
 
+from aistudio_api.infrastructure.account.account_models import AccountMeta
 from aistudio_api.infrastructure.account.benefit_tier import get_tier_header_value
 from aistudio_api.infrastructure.account.cookie_codec import (
     apply_set_cookies,
@@ -13,6 +15,8 @@ from aistudio_api.infrastructure.account.cookie_codec import (
     filter_minimal_cookies,
 )
 from aistudio_api.infrastructure.account.credential_cache import (
+    get_cookie_id_from_meta,
+    get_proxy_version_from_meta,
     load_cookies_from_auth_file,
 )
 from aistudio_api.infrastructure.gateway.headers import (
@@ -75,16 +79,69 @@ def _get_active_account_tier() -> str:
     return "Free"
 
 
+def _is_writeback_generation_current(
+    *,
+    auth_file: str | None,
+    expected_cookie_id: str | None,
+    expected_proxy_version: int | None,
+) -> bool:
+    if not auth_file or (
+        expected_cookie_id is None and expected_proxy_version is None
+    ):
+        return True
+    try:
+        from aistudio_api.api.state import runtime_state
+
+        account_svc = runtime_state.account_service
+        if account_svc is not None:
+            acc_id = Path(auth_file).parent.name
+            acc = account_svc.get_account(acc_id)
+            if isinstance(acc, AccountMeta):
+                if (
+                    expected_cookie_id is not None
+                    and (acc.cookie_id or "") != expected_cookie_id
+                ):
+                    return False
+                return not (
+                    expected_proxy_version is not None
+                    and acc.proxy_version != expected_proxy_version
+                )
+    except Exception:
+        pass
+
+    p = Path(auth_file)
+    meta_path = p if p.name == "meta.json" else (p.parent / "meta.json")
+    if meta_path.is_file():
+        if (
+            expected_cookie_id is not None
+            and get_cookie_id_from_meta(auth_file) != expected_cookie_id
+        ):
+            return False
+        return not (
+            expected_proxy_version is not None
+            and get_proxy_version_from_meta(auth_file) != expected_proxy_version
+        )
+    return True
+
+
 def _sync_set_cookies(
     set_cookies: list[str] | tuple[str, ...],
     *,
     auth_file: str | None = None,
     cookies: dict[str, str] | None = None,
     expected_cookie_id: str | None = None,
+    expected_proxy_version: int | None = None,
     source: str = "上游",
 ) -> None:
     """将 Set-Cookie 列表合并回内存与 AccountStore。"""
     if not set_cookies:
+        return
+    if not _is_writeback_generation_current(
+        auth_file=auth_file,
+        expected_cookie_id=expected_cookie_id,
+        expected_proxy_version=expected_proxy_version,
+    ):
+        logger.debug("丢弃过期代际/代理版本的%s Set-Cookie 更新", source)
         return
     target_map = (
         cookies if cookies is not None else (_get_auth_cookies(auth_file) or {})
@@ -102,6 +159,7 @@ def _sync_set_cookies(
             auth_file=auth_file,
             new_cookies=target_map,
             expected_cookie_id=expected_cookie_id,
+            expected_proxy_version=expected_proxy_version,
         )
     except Exception as e:
         logger.debug("持久化%s Set-Cookie 失败: %s", source, e)
@@ -112,6 +170,7 @@ def _sync_response_cookies(
     auth_file: str | None = None,
     cookies: dict[str, str] | None = None,
     expected_cookie_id: str | None = None,
+    expected_proxy_version: int | None = None,
 ) -> None:
     """捕获上游响应中的 Set-Cookie 并同步回内存与 AccountStore。"""
     _sync_set_cookies(
@@ -119,6 +178,7 @@ def _sync_response_cookies(
         auth_file=auth_file,
         cookies=cookies,
         expected_cookie_id=expected_cookie_id,
+        expected_proxy_version=expected_proxy_version,
         source="上游",
     )
 
@@ -128,6 +188,7 @@ def _sync_raw_set_cookies(
     auth_file: str | None = None,
     cookies: dict[str, str] | None = None,
     expected_cookie_id: str | None = None,
+    expected_proxy_version: int | None = None,
 ) -> None:
     """将 IPC 返回的 Set-Cookie 列表合并回内存与 AccountStore。"""
     _sync_set_cookies(
@@ -135,6 +196,7 @@ def _sync_raw_set_cookies(
         auth_file=auth_file,
         cookies=cookies,
         expected_cookie_id=expected_cookie_id,
+        expected_proxy_version=expected_proxy_version,
         source=" IPC",
     )
 

@@ -53,7 +53,7 @@ def test_classify_error_detects_verification_required_and_restricted() -> None:
     ],
     ids=["verification-required", "service-restricted"],
 )
-async def test_verification_and_restriction_auto_disable_and_failover(
+async def test_verification_stops_replay_and_restrictions_disable_account(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     stream: bool,
@@ -122,28 +122,39 @@ async def test_verification_and_restriction_auto_disable_and_failover(
     req = GeminiGenerateContentRequest.model_validate(
         {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
     )
-    result = await gemini.handle_gemini_generate_content(
-        "gemini-3.8-flash", req, client, stream=stream
-    )
-
-    if stream:
-        assert isinstance(result, StreamingResponse)
-        chunks = [
-            c if isinstance(c, str) else bytes(c).decode("utf-8")
-            async for c in result.body_iterator
-        ]
-        joined = "".join(chunks)
-        assert "healthy_ok" in joined
-        assert '"error"' not in joined
+    verification = isinstance(failure_factory(), AccountVerificationRequiredError)
+    if verification and not stream:
+        with pytest.raises(HTTPException) as error:
+            await gemini.handle_gemini_generate_content(
+                "gemini-3.8-flash", req, client, stream=False
+            )
+        assert error.value.status_code == 403
     else:
-        assert isinstance(result, GeminiGenerateContentResponse)
-        assert result.candidates[0].content.parts[0].text == "healthy_ok"
+        result = await gemini.handle_gemini_generate_content(
+            "gemini-3.8-flash", req, client, stream=stream
+        )
+        if stream:
+            assert isinstance(result, StreamingResponse)
+            chunks = [
+                c if isinstance(c, str) else bytes(c).decode("utf-8")
+                async for c in result.body_iterator
+            ]
+            joined = "".join(chunks)
+            if verification:
+                assert '"error"' in joined and "403" in joined
+                assert "healthy_ok" not in joined
+            else:
+                assert "healthy_ok" in joined
+                assert '"error"' not in joined
+        else:
+            assert isinstance(result, GeminiGenerateContentResponse)
+            assert result.candidates[0].content.parts[0].text == "healthy_ok"
 
-    # acc1 must be permanently disabled without wasting 4 replay/resign retries
-    assert calls == 2
+    assert calls == (1 if verification else 2)
     reloaded_1 = service.get_account(acc1.id)
     reloaded_2 = service.get_account(acc2.id)
     assert reloaded_1 is not None and reloaded_1.enabled is False
+    assert reloaded_1.needs_verification is verification
     assert reloaded_2 is not None and reloaded_2.enabled is True
     active = service.get_active_account()
     assert active is not None and active.id == acc2.id

@@ -19,7 +19,12 @@ from .api_key_store import (
     get_configured_api_keys,
     update_configured_api_key_name,
 )
-from .config_validator import normalize_model_catalog, validate_config_sections
+from .config_validator import (
+    normalize_account_proxy_rules,
+    normalize_cookie_keepalive,
+    normalize_model_catalog,
+    validate_config_sections,
+)
 from .defaults import default_config, get_default_config_sections
 from .tier_quota_resolver import (
     TierQuotaLimits,
@@ -32,8 +37,10 @@ __all__ = [
     "add_configured_api_key",
     "config_mtime_ns",
     "delete_configured_api_key",
+    "get_configured_account_proxy_rules",
     "get_configured_api_key_items",
     "get_configured_api_keys",
+    "get_configured_cookie_keepalive",
     "get_configured_logging_settings",
     "get_configured_model_catalog",
     "get_configured_paid_model_rules",
@@ -49,6 +56,7 @@ __all__ = [
     "resolve_tier_quota_limits",
     "save_raw_yaml_text",
     "update_configured_api_key_name",
+    "update_configured_cookie_keepalive",
     "update_configured_logging_settings",
     "validate_config_sections",
 ]
@@ -98,7 +106,12 @@ def load_yaml_config(config_path: Path) -> dict[str, object]:
         def_config = default_config()
         merged: dict[str, object] = dict(def_config)
         merged.update(loaded)
-        for section_key in ("model_defaults", "model_catalog", "logging"):
+        for section_key in (
+            "model_defaults",
+            "model_catalog",
+            "logging",
+            "cookie_keepalive",
+        ):
             def_sec = def_config.get(section_key)
             load_sec = loaded.get(section_key)
             if isinstance(def_sec, dict) and isinstance(load_sec, dict):
@@ -106,12 +119,18 @@ def load_yaml_config(config_path: Path) -> dict[str, object]:
                 sec_merged.update(load_sec)
                 merged[section_key] = sec_merged
         merged["model_catalog"] = normalize_model_catalog(merged.get("model_catalog"))
+        merged["account_proxy_rules"] = normalize_account_proxy_rules(
+            merged.get("account_proxy_rules")
+        )
+        merged["cookie_keepalive"] = normalize_cookie_keepalive(
+            merged.get("cookie_keepalive")
+        )
         def_rot = def_config.get("rotator")
         load_rot = loaded.get("rotator")
         if isinstance(def_rot, dict) and isinstance(load_rot, dict):
             rot_merged = dict(def_rot)
             rot_merged.update(load_rot)
-            for sub_key in ("tier_weights", "cooldowns"):
+            for sub_key in ("tier_weights", "cooldowns", "quota_reset", "network"):
                 def_sub = def_rot.get(sub_key)
                 load_sub = load_rot.get(sub_key)
                 if isinstance(def_sub, dict):
@@ -277,3 +296,43 @@ def get_configured_paid_model_rules(
         return raw_rules
     def_rules = default_config().get("paid_model_rules")
     return def_rules if isinstance(def_rules, dict) else {}
+
+
+def get_configured_account_proxy_rules(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, dict[str, str]]:
+    """获取 config.yaml 中配置的 account_proxy_rules 按邮箱绑定代理规则（键已归一化为小写邮箱）。"""
+    resolved_path = resolve_config_file(config_path)
+    config = load_yaml_config(resolved_path)
+    raw_rules = config.get("account_proxy_rules")
+    if isinstance(raw_rules, dict):
+        return normalize_account_proxy_rules(raw_rules)
+    return {}
+
+
+def get_configured_cookie_keepalive(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """获取 config.yaml 中配置的 cookie_keepalive 自动保活与扩展同步参数。"""
+    resolved_path = resolve_config_file(config_path)
+    config = load_yaml_config(resolved_path)
+    return normalize_cookie_keepalive(config.get("cookie_keepalive"))
+
+
+def update_configured_cookie_keepalive(
+    updates: dict[str, object],
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """更新并校验 config.yaml 中的 cookie_keepalive 配置段，持久化后刷新缓存。"""
+    if not isinstance(updates, dict):
+        raise ValueError("cookie_keepalive 更新内容必须是字典结构")
+    normalize_cookie_keepalive(updates)
+    resolved_path = resolve_config_file(config_path)
+    with _CONFIG_LOCK:
+        current = get_configured_cookie_keepalive(resolved_path)
+        merged_sec = {**current, **updates}
+        normalized = normalize_cookie_keepalive(merged_sec)
+        parsed = _read_raw_parsed(resolved_path)
+        parsed["cookie_keepalive"] = normalized
+        _write_parsed_yaml(resolved_path, parsed)
+        return normalized

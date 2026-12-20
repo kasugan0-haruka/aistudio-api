@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import secrets
+from pathlib import Path
 from urllib.parse import urlencode
 
 import httpx
@@ -19,7 +20,6 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from aistudio_api.api.dependencies import is_api_key_authorized
 from aistudio_api.api.state import runtime_state
 from aistudio_api.application.account_orchestrator import ensure_active_account
-from aistudio_api.config import settings
 from aistudio_api.infrastructure.account.cookie_codec import (
     build_makersuite_headers,
     filter_minimal_cookies,
@@ -89,8 +89,9 @@ class WebChannelBidiBridge:
         self.ofs = 0
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout=None, connect=20.0, read=120.0, write=30.0),
-            proxy=settings.proxy_url,
+            proxy=self.ctx.proxy_url,
             http2=True,
+            trust_env=False,
         )
 
     def _headers(self) -> dict[str, str]:
@@ -265,8 +266,11 @@ async def bidi_generate_content_ws(websocket: WebSocket, version: str) -> None:
     await websocket.accept()
     logger.info("Gemini Live WebSocket 已连接: version=%s", version)
 
+    rotator = runtime_state.rotator
+    inflight_id = ""
     bridge: WebChannelBidiBridge | None = None
     reader_task: asyncio.Task[None] | None = None
+    writer_task: asyncio.Task[None] | None = None
 
     try:
         raw_first = await websocket.receive_text()
@@ -297,6 +301,12 @@ async def bidi_generate_content_ws(websocket: WebSocket, version: str) -> None:
             if isinstance(ensured, SessionContext)
             else await client.session.ensure_ready()
         )
+        resolved_account_id = ctx.account_id or (
+            Path(ctx.auth_file).parent.name if ctx.auth_file else ""
+        )
+        if rotator and resolved_account_id:
+            inflight_id = resolved_account_id
+            rotator.acquire_inflight(inflight_id)
         proof = await client.session.generate_snapshot(
             [AistudioContent(role="user", parts=[AistudioPart(text="")])],
             ctx=ctx,
@@ -306,12 +316,30 @@ async def bidi_generate_content_ws(websocket: WebSocket, version: str) -> None:
         await bridge.open_and_send_setup(setup)
         await websocket.send_json({"setupComplete": {}})
 
+        async def _forward_client_messages(
+            active_bridge: WebChannelBidiBridge,
+        ) -> None:
+            while True:
+                raw_msg = await websocket.receive_text()
+                msg = json.loads(raw_msg)
+                if isinstance(msg, dict):
+                    await active_bridge.send_client_message(msg)
+
         reader_task = asyncio.create_task(bridge.read_server_messages(websocket))
-        while True:
-            raw_msg = await websocket.receive_text()
-            msg = json.loads(raw_msg)
-            if isinstance(msg, dict):
-                await bridge.send_client_message(msg)
+        writer_task = asyncio.create_task(_forward_client_messages(bridge))
+        done, pending = await asyncio.wait(
+            {reader_task, writer_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            p.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for finished in done:
+            task_exc = finished.exception()
+            if task_exc is not None:
+                raise task_exc
+        with contextlib.suppress(Exception):
+            await websocket.close(code=1000)
     except WebSocketDisconnect:
         logger.debug("Gemini Live WebSocket 客户端断开连接")
     except Exception as exc:
@@ -320,9 +348,15 @@ async def bidi_generate_content_ws(websocket: WebSocket, version: str) -> None:
             await websocket.send_json({"error": {"code": 502, "message": str(exc)}})
             await websocket.close(code=1011)
     finally:
-        if reader_task is not None and not reader_task.done():
-            reader_task.cancel()
-            with contextlib.suppress(BaseException):
-                await reader_task
-        if bridge is not None:
-            await bridge.close()
+        for task in (reader_task, writer_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+        try:
+            if bridge is not None:
+                await bridge.close()
+        finally:
+            cur_rotator = runtime_state.rotator or rotator
+            if cur_rotator and inflight_id:
+                cur_rotator.release_inflight(inflight_id)

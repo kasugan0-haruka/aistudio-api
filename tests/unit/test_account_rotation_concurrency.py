@@ -16,7 +16,7 @@ from aistudio_api.application.account_rotator import AccountRotator
 from aistudio_api.application.account_service import AccountService
 from aistudio_api.application.rotator_stats import (
     AccountStats,
-    get_seconds_until_pacific_midnight,
+    seconds_until_reset,
 )
 from aistudio_api.infrastructure.account.account_models import AccountMeta
 from aistudio_api.infrastructure.account.account_store import AccountStore
@@ -132,9 +132,9 @@ async def test_account_stats_per_model_cooldown():
     assert stats.get_cooldown_remaining("gemini-2.5-pro") > 0
     assert stats.get_cooldown_remaining("gemini-2.5-flash") == 0
 
-    # 成功请求清除偶发冷却
+    # 并发成功不会解除尚未到期的冷却。
     stats.record_success(model="gemini-2.5-pro")
-    assert stats.is_available("gemini-2.5-pro")
+    assert not stats.is_available("gemini-2.5-pro")
 
 
 @pytest.mark.asyncio
@@ -158,7 +158,7 @@ async def test_account_stats_clear_cooldown_resets_counter():
     stats.record_rate_limited(model="gemini-2.5-pro")
     stats.record_rate_limited(model="gemini-2.5-pro")
     assert not stats.is_available("gemini-2.5-pro")
-    assert stats.get_cooldown_remaining("gemini-2.5-pro") > 60.0
+    assert 59.0 < stats.get_cooldown_remaining("gemini-2.5-pro") <= 60.0
 
     # 手动清除冷却
     stats.clear_cooldown(model="gemini-2.5-pro")
@@ -299,10 +299,10 @@ async def test_try_switch_account_avalanche_protection(tmp_path, monkeypatch):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def test_get_seconds_until_pacific_midnight():
+def test_seconds_until_reset():
     """测试距离美西 0 点剩余秒数计算。"""
-    remaining = get_seconds_until_pacific_midnight()
-    assert 0 <= remaining <= 86400
+    remaining = seconds_until_reset()
+    assert 0 < remaining <= 25 * 3600
 
 
 @pytest.mark.asyncio

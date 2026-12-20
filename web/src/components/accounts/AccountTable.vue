@@ -8,7 +8,7 @@ import { useToastStore } from '@/stores/toast.ts'
 import { systemApi } from '@/api/system.ts'
 import { useCookieGroups, type CookieGroup } from './useCookieGroups.ts'
 import { useCollapsedGroups } from './useCollapsedGroups.ts'
-import { usePacificMidnightCountdown } from './usePacificMidnightCountdown.ts'
+import { useQuotaResetCountdown } from './useQuotaResetCountdown.ts'
 import AccountTableHeader, { type AccountStatusFilter } from './AccountTableHeader.vue'
 import CookieGroupBlock from './CookieGroupBlock.vue'
 import AccountRow from './AccountRow.vue'
@@ -64,7 +64,7 @@ const filteredAccounts = computed<AccountWithStats[]>(() => {
 
 const { cookieGroups } = useCookieGroups(filteredAccounts, toRef(props, 'activeId'))
 const { isGroupCollapsed, toggleCookieGroup, expandAll, collapseAll } = useCollapsedGroups()
-const { hoursUntilPacificMidnight } = usePacificMidnightCountdown()
+const { quotaCountdown } = useQuotaResetCountdown()
 
 // 全局展开/收起模型今日配额明细
 const forceExpandAllModels = ref(false)
@@ -147,7 +147,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
       :account-count="filteredAccounts.length"
       :force-expand-all-models="forceExpandAllModels"
       :cleaning-ghosts="cleaningGhosts"
-      :hours-until-pacific-midnight="hoursUntilPacificMidnight"
+      :quota-countdown="quotaCountdown"
       @toggle-all-models="toggleAllModels"
       @expand-all="expandAll"
       @collapse-all="handleCollapseAll"

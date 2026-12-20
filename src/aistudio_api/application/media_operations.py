@@ -7,16 +7,23 @@ import base64
 import json
 import secrets
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from aistudio_api.application.account_orchestrator import (
-    ensure_active_account,
-    record_rotator_event,
+from aistudio_api.api.state import runtime_state
+from aistudio_api.application.account_orchestrator import ensure_active_account
+from aistudio_api.application.retry_context import (
+    is_request_generation_current,
+    record_request_rotator_event,
+    track_inflight,
 )
 from aistudio_api.domain.errors import (
+    AccountVerificationRequiredError,
     RequestError,
     SessionExpiredError,
     TransportError,
+    UsageLimitExceeded,
     classify_error,
     is_html_payload,
     is_login_redirect_payload,
@@ -135,6 +142,70 @@ def _extract_imagen_predictions(raw_text: str) -> list[dict[str, object]]:
     return predictions
 
 
+@contextmanager
+def _media_attempt(ctx: SessionContext, model: str) -> Iterator[None]:
+    """媒体 RPC 只结算实际发送的账号。出错时不自动重发媒体生成任务。"""
+    started_at = time.time()
+    rotator = runtime_state.rotator
+    inflight_id = track_inflight(ctx)
+    try:
+        yield
+    except UsageLimitExceeded as exc:
+        record_request_rotator_event(
+            "rate_limited",
+            model=model,
+            request_ctx=ctx,
+            started_at=started_at,
+            quota_info=exc.quota_info,
+        )
+        raise RequestError(429, str(exc)) from exc
+    except AccountVerificationRequiredError as exc:
+        record_request_rotator_event("auth_error", model=model, request_ctx=ctx)
+        service = runtime_state.account_service
+        if service and inflight_id and is_request_generation_current(ctx):
+            service.mark_needs_verification(inflight_id, str(exc))
+        raise RequestError(403, str(exc)) from exc
+    except (TransportError, OSError, RequestError) as exc:
+        status = exc.status if isinstance(exc, RequestError) else 502
+        if status in (500, 502, 503, 504):
+            record_request_rotator_event("network_fault", model=model, request_ctx=ctx)
+        if isinstance(exc, RequestError):
+            raise
+        raise RequestError(status, str(exc)) from exc
+    else:
+        record_request_rotator_event(
+            "success", model=model, request_ctx=ctx, started_at=started_at
+        )
+    finally:
+        cur_rotator = runtime_state.rotator or rotator
+        if inflight_id and cur_rotator:
+            cur_rotator.release_inflight(inflight_id)
+
+
+def _check_media_response(status: int, raw: str, headers: dict[str, str]) -> None:
+    content_type = headers.get("content-type", "")
+    if (
+        status == 200
+        and not is_html_payload(raw, content_type)
+        and not is_login_redirect_payload(raw)
+    ):
+        return
+    error = classify_error(status or 502, raw, content_type, headers=headers)
+    if isinstance(
+        error,
+        (
+            AccountVerificationRequiredError,
+            UsageLimitExceeded,
+            TransportError,
+            RequestError,
+        ),
+    ):
+        raise error
+    raise RequestError(
+        401 if isinstance(error, SessionExpiredError) else status or 502, str(error)
+    ) from error
+
+
 async def handle_gemini_predict(
     model_path: str,
     body: dict[str, object],
@@ -167,40 +238,35 @@ async def handle_gemini_predict(
         if isinstance(ensured_ctx, SessionContext)
         else await client.session.ensure_ready()
     )
-    digest_contents = [AistudioContent(role="user", parts=[AistudioPart(text=prompt)])]
-    snapshot = await client.session.generate_snapshot(
-        digest_contents, ctx=ctx, model=norm_model
-    )
-    # MakerSuiteService/GenerateImage: [model, [prompt, sampleCount, aspectRatio, mimeType], snapshot]
-    wire_body = json.dumps(
-        [
-            norm_model,
-            [prompt, max(1, min(sample_count, 4)), aspect_ratio, mime_type],
-            snapshot,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    headers = client._build_upstream_headers(ctx)
-    status, raw = await client.session.send_request(
-        body=wire_body,
-        url=GENERATE_IMAGE_URL,
-        headers=headers,
-        ctx=ctx,
-    )
-    raw_text = raw.decode("utf-8", errors="replace")
-    if status != 200:
-        err = classify_error(status, raw_text)
-        raise RequestError(
-            429 if status == 429 else 404 if status == 404 else status,
-            str(err),
-        ) from err
-    if is_login_redirect_payload(raw_text):
-        raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-    if is_html_payload(raw_text):
-        raise TransportError("upstream returned HTML error page on HTTP 200")
-    preds = _extract_imagen_predictions(raw_text)
-    record_rotator_event("success", model=norm_model)
+    with _media_attempt(ctx, norm_model):
+        digest_contents = [
+            AistudioContent(role="user", parts=[AistudioPart(text=prompt)])
+        ]
+        snapshot = await client.session.generate_snapshot(
+            digest_contents, ctx=ctx, model=norm_model
+        )
+        # MakerSuiteService/GenerateImage: [model, [prompt, sampleCount, aspectRatio, mimeType], snapshot]
+        wire_body = json.dumps(
+            [
+                norm_model,
+                [prompt, max(1, min(sample_count, 4)), aspect_ratio, mime_type],
+                snapshot,
+            ],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        headers = client._build_upstream_headers(ctx)
+        response_headers: dict[str, str] = {}
+        status, raw = await client.session.send_request(
+            response_headers=response_headers,
+            body=wire_body,
+            url=GENERATE_IMAGE_URL,
+            headers=headers,
+            ctx=ctx,
+        )
+        raw_text = raw.decode("utf-8", errors="replace")
+        _check_media_response(status, raw_text, response_headers)
+        preds = _extract_imagen_predictions(raw_text)
     return {"predictions": preds}
 
 
@@ -240,72 +306,72 @@ async def handle_gemini_predict_long_running(
 
     async def _run_video_task() -> None:
         try:
-            chunks: list[bytes] = []
-            status_code = 0
-            async for tag, payload in send_upstream_interaction_stream(
-                client,
-                model=norm_model,
-                prompt=prompt,
-                ctx=ctx,
-                video_config=video_cfg,
-            ):
-                if tag == "status":
-                    status_code = int(str(payload))
-                elif tag == "chunk" and isinstance(payload, bytes):
-                    chunks.append(payload)
-                elif tag == "error":
-                    raise TransportError(str(payload))
-            raw_text = b"".join(chunks).decode("utf-8", errors="replace")
-            if status_code != 200:
-                err = classify_error(status_code or 502, raw_text)
-                op.error_code = status_code or 502
-                op.error_message = str(err)
-            else:
-                extracted = decode_base64_media_from_interaction_raw(raw_text)
-                if extracted is not None:
-                    op.media_bytes, op.mime_type = extracted
-                else:
-                    # Fallback: try regular generateContent with VIDEO modality
-                    from aistudio_api.api.schemas import GeminiGenerateContentRequest
-                    from aistudio_api.application.api_service_gemini import (
-                        handle_gemini_generate_content,
-                    )
-
-                    gem_req = GeminiGenerateContentRequest.model_validate(
-                        {
-                            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                            "generationConfig": {
-                                "responseModalities": ["VIDEO"],
-                                "videoConfig": {
-                                    "aspectRatio": video_cfg["aspectRatio"],
-                                    "resolution": video_cfg["resolution"],
-                                    "duration": f"{video_cfg['durationSeconds']}s",
-                                },
-                            },
+            with _media_attempt(ctx, norm_model):
+                chunks: list[bytes] = []
+                status_code = 0
+                response_headers: dict[str, str] = {}
+                async for tag, payload in send_upstream_interaction_stream(
+                    client,
+                    model=norm_model,
+                    prompt=prompt,
+                    ctx=ctx,
+                    video_config=video_cfg,
+                ):
+                    if tag == "status":
+                        status_code = int(str(payload))
+                    elif tag == "headers" and isinstance(payload, dict):
+                        response_headers = {
+                            str(k).lower(): str(v) for k, v in payload.items()
                         }
-                    )
-                    resp = await handle_gemini_generate_content(
-                        norm_model, gem_req, client, stream=False
-                    )
-                    dumped = resp.model_dump(mode="json", exclude_none=True)  # type: ignore[union-attr]
-                    cands = dumped.get("candidates") or []
-                    found = False
-                    if cands and isinstance(cands[0], dict):
-                        for p in cands[0].get("content", {}).get("parts", []):
-                            inline = p.get("inlineData")
-                            if isinstance(inline, dict) and inline.get("data"):
-                                op.media_bytes = base64.b64decode(str(inline["data"]))
-                                op.mime_type = str(
-                                    inline.get("mimeType") or "video/mp4"
-                                )
-                                found = True
-                                break
-                    if not found:
-                        op.error_code = 502
-                        op.error_message = "No video content returned by upstream"
+                    elif tag == "chunk" and isinstance(payload, bytes):
+                        chunks.append(payload)
+                    elif tag == "error":
+                        raise TransportError(str(payload))
+                raw_text = b"".join(chunks).decode("utf-8", errors="replace")
+                _check_media_response(status_code, raw_text, response_headers)
+            extracted = decode_base64_media_from_interaction_raw(raw_text)
+            if extracted is not None:
+                op.media_bytes, op.mime_type = extracted
+            else:
+                # Fallback: try regular generateContent with VIDEO modality
+                from aistudio_api.api.schemas import GeminiGenerateContentRequest
+                from aistudio_api.application.api_service_gemini import (
+                    handle_gemini_generate_content,
+                )
+
+                gem_req = GeminiGenerateContentRequest.model_validate(
+                    {
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "responseModalities": ["VIDEO"],
+                            "videoConfig": {
+                                "aspectRatio": video_cfg["aspectRatio"],
+                                "resolution": video_cfg["resolution"],
+                                "duration": f"{video_cfg['durationSeconds']}s",
+                            },
+                        },
+                    }
+                )
+                resp = await handle_gemini_generate_content(
+                    norm_model, gem_req, client, stream=False
+                )
+                dumped = resp.model_dump(mode="json", exclude_none=True)  # type: ignore[union-attr]
+                cands = dumped.get("candidates") or []
+                found = False
+                if cands and isinstance(cands[0], dict):
+                    for p in cands[0].get("content", {}).get("parts", []):
+                        inline = p.get("inlineData")
+                        if isinstance(inline, dict) and inline.get("data"):
+                            op.media_bytes = base64.b64decode(str(inline["data"]))
+                            op.mime_type = str(inline.get("mimeType") or "video/mp4")
+                            found = True
+                            break
+                if not found:
+                    op.error_code = 502
+                    op.error_message = "No video content returned by upstream"
         except Exception as exc:
             logger.warning("Video operation %s failed: %s", op.name, exc)
-            op.error_code = 502
+            op.error_code = exc.status if isinstance(exc, RequestError) else 502
             op.error_message = str(exc)
         finally:
             op.done = True

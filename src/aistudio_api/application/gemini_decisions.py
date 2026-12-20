@@ -31,8 +31,8 @@ from aistudio_api.application.retry_context import (
     is_prepared_binding_current,
     record_call_history,
     record_request_rotator_event,
-    request_account,
     request_context_snapshot,
+    track_inflight,
 )
 from aistudio_api.application.retry_executor import handle_attempt_exception
 from aistudio_api.domain.errors import (
@@ -80,18 +80,21 @@ async def handle_gemini_decisions(
             break
         request_ctx: SessionContext | None = None
         inflight_acc_id: str | None = None
+        started_at = 0.0
         attempt_start = time.perf_counter()
         try:
             ensured_ctx = await ensure_fn(attempt, model=norm_model)  # type: ignore[misc]
-            effective_ctx = auth_manager.resolve_pinned_context(client) or (
+            effective_ctx = auth_manager.resolve_pinned_context(
+                client, model=norm_model
+            ) or (
                 ensured_ctx
                 if isinstance(ensured_ctx, SessionContext)
                 else request_context_snapshot(client)
             )
             request_ctx = effective_ctx
-            _, inflight_acc_id = request_account(request_ctx)
-            if inflight_acc_id and runtime_state.rotator is not None:
-                runtime_state.rotator.acquire_inflight(inflight_acc_id)
+            started_at = time.time()
+            attempt_start = time.perf_counter()
+            inflight_acc_id = track_inflight(request_ctx)
             logger.info(
                 "Decisions 请求: model=%s, questions=%d, 尝试=%d/%d",
                 norm_model,
@@ -105,7 +108,7 @@ async def handle_gemini_decisions(
             if (
                 prepared is not None
                 and not force_recreate
-                and not is_prepared_binding_current(prepared)
+                and not is_prepared_binding_current(prepared, model=norm_model)
             ):
                 prepared = None
             if prepared is None or force_recreate:
@@ -124,6 +127,8 @@ async def handle_gemini_decisions(
                     ctx=ctx_arg,
                 )
             request_ctx = prepared.ctx or effective_ctx
+            if request_ctx is not effective_ctx:
+                inflight_acc_id = track_inflight(request_ctx, inflight_acc_id)
             auth_manager.current_prepared = prepared
             result = await client.create_decision(
                 model=norm_model,
@@ -145,6 +150,7 @@ async def handle_gemini_decisions(
                 model=norm_model,
                 request_ctx=request_ctx,
                 usage=rotator_usage,
+                started_at=started_at,
                 record_event=record_fn,
             )
             runtime_state.record(
@@ -207,6 +213,7 @@ async def handle_gemini_decisions(
             if await handle_exc_fn(  # type: ignore[misc]
                 exc,
                 attempt=ordinary_attempt,
+                started_at=started_at,
                 model_path=norm_model,
                 normalized_model=norm_model,
                 request_ctx=request_ctx,

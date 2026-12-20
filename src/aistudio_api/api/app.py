@@ -16,11 +16,9 @@ from aistudio_api.application import (
     account_rotator,
     account_service as account_service_mod,
 )
-from aistudio_api.application.background_tasks import (
-    auto_refresh_tiers,
-    cookie_rotation_loop,
-)
+from aistudio_api.application.background_tasks import auto_refresh_tiers
 from aistudio_api.application.call_history import call_history_store
+from aistudio_api.application.cookie_keepalive import keepalive_loop
 from aistudio_api.application.error_classifier import (
     EMPTY_OUTPUT_TYPE,
     classify_gemini_error_payload,
@@ -41,6 +39,7 @@ from aistudio_api.infrastructure.waa import daemon as waa_daemon
 
 from .dependencies import require_api_key, require_web_auth
 from .middlewares import (
+    extension_cors_middleware,
     logging_and_dump_middleware,
     spa_navigation_middleware as _spa_navigation_middleware,
 )
@@ -92,13 +91,7 @@ async def lifespan(_app: FastAPI):
 
     tier_task = asyncio.create_task(auto_refresh_tiers(account_store, client))
     rotate_task = asyncio.create_task(
-        cookie_rotation_loop(
-            account_store,
-            account_service,
-            rotator,
-            client,
-            sleep_fn=asyncio.sleep,
-        )
+        keepalive_loop(account_store=account_store, sleep_fn=asyncio.sleep)
     )
 
     yield
@@ -142,6 +135,9 @@ app.include_router(system_public_router)
 app.include_router(system_protected_router, dependencies=[Depends(require_web_auth)])
 app.include_router(
     accounts_router, prefix="/api", dependencies=[Depends(require_web_auth)]
+)
+app.include_router(
+    accounts_router, dependencies=[Depends(require_web_auth)], include_in_schema=False
 )
 app.include_router(gemini_router, dependencies=[Depends(require_api_key)])
 app.include_router(models_router, dependencies=[Depends(require_api_key)])
@@ -233,6 +229,9 @@ async def spa_navigation_middleware(request: Request, call_next):
     return await _spa_navigation_middleware(
         request, call_next, index_html_path=index_html_path
     )
+
+
+app.middleware("http")(extension_cors_middleware)
 
 
 @app.get("/")

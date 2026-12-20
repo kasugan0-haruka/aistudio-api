@@ -88,6 +88,31 @@ def get_tier_from_meta(auth_file: str | Path | None) -> str:
     return normalize_benefit_tier(str(meta.get("tier") or "Free")) if meta else "Free"
 
 
+def get_proxy_version_from_meta(auth_file: str | Path | None) -> int:
+    """Read proxy_version from meta.json adjacent to auth_file."""
+    meta = _read_meta_dict(auth_file)
+    if not meta:
+        return 0
+    try:
+        return int(str(meta.get("proxy_version") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def get_outbound_proxy_from_meta(auth_file: str | Path | None) -> str:
+    """Read outbound_proxy from meta.json adjacent to auth_file."""
+    meta = _read_meta_dict(auth_file)
+    return str(meta.get("outbound_proxy") or "").strip() if meta else ""
+
+
+def get_email_from_meta(auth_file: str | Path | None) -> str | None:
+    """Read email from meta.json adjacent to auth_file."""
+    meta = _read_meta_dict(auth_file)
+    if meta and meta.get("email") is not None:
+        return str(meta["email"])
+    return None
+
+
 def load_cookies_from_auth_file(auth_file: str | Path | None) -> dict[str, str]:
     """Read cookies from auth_file into a name-value dictionary with (mtime_ns, size) caching."""
     if not auth_file:

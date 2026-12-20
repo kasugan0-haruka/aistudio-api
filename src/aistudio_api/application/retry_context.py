@@ -54,9 +54,15 @@ def request_account(
     if account_svc is None:
         return None, None
     if request_ctx is not None:
-        if not request_ctx.auth_file:
+        if request_ctx.auth_file:
+            path_acc_id = Path(request_ctx.auth_file).parent.name
+            if request_ctx.account_id and request_ctx.account_id != path_acc_id:
+                return None, None
+            account_id = path_acc_id
+        elif request_ctx.account_id:
+            account_id = request_ctx.account_id
+        else:
             return None, None
-        account_id = Path(request_ctx.auth_file).parent.name
         acc = account_svc.get_account(account_id)
         set_current_request_account(
             account_id,
@@ -71,15 +77,41 @@ def request_account(
     return account, getattr(account, "id", None) if account else None
 
 
+def track_inflight(
+    request_ctx: SessionContext, previous_id: str | None = None
+) -> str | None:
+    """准备请求和实际发送的快照可能不同，在途计数只归属当前快照。"""
+    _, account_id = request_account(request_ctx)
+    rotator = runtime_state.rotator
+    if rotator and previous_id != account_id:
+        if previous_id:
+            rotator.release_inflight(previous_id)
+        if account_id:
+            rotator.acquire_inflight(account_id)
+    return account_id
+
+
 def is_request_generation_current(request_ctx: SessionContext | None) -> bool:
-    """认证结果只能影响生成该请求时使用的 Cookie 代际。"""
+    """认证结果只能影响生成该请求时使用的 Cookie 代际与代理版本。"""
     account_svc = runtime_state.account_service
-    if request_ctx is None or not request_ctx.auth_file or account_svc is None:
+    if (
+        request_ctx is None
+        or (not request_ctx.auth_file and not request_ctx.account_id)
+        or account_svc is None
+    ):
         return True
-    return bool(
-        account_svc.is_cookie_generation_current(
-            Path(request_ctx.auth_file).parent.name, request_ctx.cookie_id
-        )
+    if request_ctx.auth_file:
+        acc_id = Path(request_ctx.auth_file).parent.name
+        if request_ctx.account_id and request_ctx.account_id != acc_id:
+            return False
+    else:
+        acc_id = request_ctx.account_id
+    if not account_svc.is_cookie_generation_current(acc_id, request_ctx.cookie_id):
+        return False
+    acc = account_svc.get_account(acc_id)
+    return not (
+        isinstance(acc, AccountMeta)
+        and acc.proxy_version != request_ctx.proxy_version
     )
 
 
@@ -136,21 +168,29 @@ def record_call_history(
 
 
 def record_request_rotator_event(
-    event: Literal["auth_error", "rate_limited", "error", "success"],
+    event: Literal["auth_error", "rate_limited", "error", "network_fault", "success"],
     *,
     model: str,
     request_ctx: SessionContext | None,
     usage: dict[str, object] | None = None,
     daily: bool = False,
     quota_info: QuotaErrorInfo | None = None,
+    started_at: float | None = None,
     record_event: RecordEventFn | None = None,
 ) -> None:
     """只记录本次请求的当前代际账号，未知或已删除来源不影响新活跃账号。"""
     emit_event = record_event or account_orchestrator.record_rotator_event
     if request_ctx is None:
-        emit_event(event, model=model, usage=usage, daily=daily, quota_info=quota_info)
+        emit_event(
+            event,
+            model=model,
+            usage=usage,
+            daily=daily,
+            quota_info=quota_info,
+            started_at=started_at,
+        )
         return
-    if not request_ctx.auth_file:
+    if not request_ctx.auth_file and not request_ctx.account_id:
         return
     account, account_id = request_account(request_ctx)
     rotator = runtime_state.rotator
@@ -169,20 +209,29 @@ def record_request_rotator_event(
             account_id=account_id,
             daily=daily,
             quota_info=quota_info,
+            started_at=started_at,
         )
     else:
-        emit_event(event, model=model, usage=usage, account_id=account_id)
+        emit_event(
+            event,
+            model=model,
+            usage=usage,
+            account_id=account_id,
+            started_at=started_at,
+        )
 
 
-def is_prepared_binding_current(prepared: PreparedRequest) -> bool:
-    """重放缓存签名时核对绑定账户的启用状态、代际、登录索引与订阅权益。"""
+def is_prepared_binding_current(
+    prepared: PreparedRequest, *, model: str | None = None
+) -> bool:
+    """重放缓存签名时核对绑定账户的启用状态、代际、代理版本、登录索引、订阅权益与当前调度可用性。"""
     account_svc = runtime_state.account_service
     if account_svc is None:
         return True
     ctx = prepared.ctx
-    if ctx is None or not ctx.auth_file:
+    if ctx is None or (not ctx.auth_file and not ctx.account_id):
         return False
-    acc_id = Path(ctx.auth_file).parent.name
+    acc_id = Path(ctx.auth_file).parent.name if ctx.auth_file else ctx.account_id
     account = account_svc.get_account(acc_id)
     if (
         account is None
@@ -191,9 +240,23 @@ def is_prepared_binding_current(prepared: PreparedRequest) -> bool:
         or ctx.auth_user != account.auth_user
     ):
         return False
-    return benefit_tier.normalize_benefit_tier(
+    if (
+        isinstance(account, AccountMeta)
+        and ctx.proxy_version != account.proxy_version
+    ):
+        return False
+    if benefit_tier.normalize_benefit_tier(
         ctx.tier
-    ) == benefit_tier.normalize_benefit_tier(account.tier)
+    ) != benefit_tier.normalize_benefit_tier(account.tier):
+        return False
+    effective_model = model or prepared.model or None
+    rotator = runtime_state.rotator
+    return not (
+        rotator is not None
+        and effective_model
+        and callable(getattr(rotator, "is_account_available", None))
+        and rotator.is_account_available(account.id, effective_model) is False
+    )
 
 
 async def prepare_content_request(
@@ -206,7 +269,7 @@ async def prepare_content_request(
 ) -> PreparedRequest:
     """显式持有本次签名快照，普通与流式请求共用相同的上下文绑定。"""
     if prepared is not None and not force_recreate_signer:
-        if is_prepared_binding_current(prepared):
+        if is_prepared_binding_current(prepared, model=normalized.model):
             return prepared
         logger.info("缓存签名的账户绑定已变化，重新准备请求")
     if isinstance(ctx, SessionContext):
@@ -252,4 +315,5 @@ __all__ = [
     "record_request_rotator_event",
     "request_account",
     "request_context_snapshot",
+    "track_inflight",
 ]

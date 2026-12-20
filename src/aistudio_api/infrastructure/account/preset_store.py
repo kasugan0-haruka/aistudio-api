@@ -176,6 +176,7 @@ class PresetStoreMixin:
                 else:
                     should_enable = acc.id in preset.account_ids
 
+                should_enable = should_enable and not acc.needs_verification
                 acc.enabled = should_enable
                 account_dir = _safe_account_dir(self._accounts_dir, acc.id)
                 meta_path = account_dir / "meta.json"

@@ -8,7 +8,25 @@ logging:
   dump_to_file: false
   dump_dir: dumps
 
+# Cookie 自动保活与浏览器扩展同步配置
+cookie_keepalive:
+  enabled: true
+  interval_minutes: 7
+  extension_interval_minutes: 5
+  refresh_on_expired: true
+
 rotator:
+  repeat_429_daily_lock: true
+  enforce_tier_quotas: false
+  quota_reset:
+    timezone: America/Los_Angeles
+    hour: 0
+    minute: 0
+  network:
+    same_account_retries: 1
+    retry_backoff_seconds: 0.6
+    rotate_after: 1
+    avoid_seconds: 75.0
   max_retries: 5
   strategy: sticky
   stickiness_bonus: 400.0
@@ -250,3 +268,6 @@ account_presets:
     action: filter_group
     target_groups: ["production"]
     is_system: true
+
+# 按登录邮箱预设独立出站代理规则 (键为小写邮箱，支持 name / outbound_proxy / desktop_proxy_url)
+account_proxy_rules: {}

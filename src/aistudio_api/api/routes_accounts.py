@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,7 @@ from aistudio_api.api.account_schemas import (
     UpdateAccountRequest,
     UpdateGroupRequest,
     UpdateNotesRequest,
+    UpdateProxyRequest,
     UpdateTierRequest,
     to_account_response,
 )
@@ -36,10 +38,16 @@ from aistudio_api.application.account_import_service import (
 from aistudio_api.infrastructure.account.account_prober import (
     probe_account_benefit_tier,
     probe_account_email,
+    probe_aistudio_session,
 )
 from aistudio_api.infrastructure.account.benefit_tier import normalize_benefit_tier
 from aistudio_api.infrastructure.account.credential_cache import (
     load_cookies_from_auth_file,
+)
+from aistudio_api.infrastructure.account.proxy_policy import (
+    bind_rule_if_unset,
+    mask_proxy_url,
+    resolve_effective_proxy,
 )
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from aistudio_api.infrastructure.utils.common import mask_email
@@ -73,6 +81,38 @@ def _sync_active_session_tier(
         gateway_session._tier = clean_tier
         if gateway_session.active_context is not None:
             gateway_session.active_context.tier = clean_tier
+
+
+async def _refresh_active_session_after_proxy_change(
+    runtime_state: RuntimeState,
+    account_service: AccountService,
+    account_id: str,
+) -> None:
+    client_obj = getattr(runtime_state, "client", None)
+    gateway_session = client_obj.session if client_obj is not None else None
+    if gateway_session is not None:
+        active = account_service.get_active_account()
+        active_ctx = getattr(gateway_session, "active_context", None)
+        is_current = True
+        if active_ctx is not None and callable(
+            getattr(gateway_session, "is_context_current", None)
+        ):
+            res_cur = gateway_session.is_context_current(active_ctx)
+            if isinstance(res_cur, bool):
+                is_current = res_cur
+        ctx_acc_id = (
+            getattr(active_ctx, "account_id", "") if active_ctx is not None else ""
+        )
+        if active is not None and (
+            active.id == account_id or ctx_acc_id == account_id or not is_current
+        ):
+            auth_path = account_service.get_account_auth_path(active.id)
+            switch_fn = getattr(gateway_session, "switch_auth", None)
+            if auth_path is not None and callable(switch_fn):
+                maybe_awaitable = switch_fn(str(auth_path))
+                if inspect.isawaitable(maybe_awaitable):
+                    await maybe_awaitable
+    model_discovery.invalidate_cache()
 
 
 async def _failover_active_account_after_delete(
@@ -114,6 +154,22 @@ async def get_active_account(
     return to_account_response(account)
 
 
+@router.post("/{account_id}/verify", response_model=AccountResponse)
+async def verify_account(
+    account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
+    account_service: AccountService = Depends(get_account_service),
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> AccountResponse:
+    """管理员确认已在上游完成验证，仅解除人工验证标记和认证惩罚。"""
+    account = account_service.clear_needs_verification(account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    if runtime_state.rotator:
+        runtime_state.rotator.clear_auth_errors(account_id)
+    model_discovery.invalidate_cache()
+    return to_account_response(account)
+
+
 @router.post("/{account_id}/activate", response_model=AccountResponse)
 async def activate_account(
     account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
@@ -131,7 +187,7 @@ async def activate_account(
         raise HTTPException(status_code=404, detail="账号不存在或切换失败")
     if runtime_state.rotator:
         runtime_state.rotator.add_account(account.id)
-        runtime_state.rotator.clear_cooldown(account.id)
+        runtime_state.rotator.clear_session_expired(account.id)
     model_discovery.invalidate_cache()
     log.info("激活账号: id=%s, name=%s", account.id, account.name)
     return to_account_response(account)
@@ -157,10 +213,31 @@ async def detect_account_email(
             cookie_dict = load_cookies_from_auth_file(target_auth)
             if cookie_dict:
                 email = await probe_account_email(
-                    cookie_dict, auth_user=acc.auth_user or "0"
+                    cookie_dict,
+                    auth_user=acc.auth_user or "0",
+                    proxy_url=resolve_effective_proxy(acc),
                 )
+                if email:
+                    account_service.update_account_email(account_id, email)
+                    log.info(
+                        "更新账号邮箱: id=%s, email=%s",
+                        account_id,
+                        mask_email(email),
+                    )
+                    refreshed_acc = account_service.get_account(account_id)
+                    if refreshed_acc is not None:
+                        prev_ver = refreshed_acc.proxy_version
+                        bind_rule_if_unset(account_service, refreshed_acc)
+                        acc = account_service.get_account(account_id) or refreshed_acc
+                        if acc.proxy_version != prev_ver:
+                            await _refresh_active_session_after_proxy_change(
+                                runtime_state, account_service, account_id
+                            )
                 http_tier = await probe_account_benefit_tier(
-                    cookie_dict, auth_user=acc.auth_user or "0", default=None
+                    cookie_dict,
+                    auth_user=acc.auth_user or "0",
+                    default=None,
+                    proxy_url=resolve_effective_proxy(acc),
                 )
                 if http_tier:
                     detected_tier = (
@@ -170,9 +247,6 @@ async def detect_account_email(
                     )
         except Exception as e:
             log.debug("探测账号 %s 邮箱/等级失败: %s", account_id, e)
-    if email:
-        account_service.update_account_email(account_id, email)
-        log.info("更新账号邮箱: id=%s, email=%s", account_id, mask_email(email))
 
     if detected_tier:
         account_service.update_account_tier(
@@ -207,7 +281,10 @@ async def detect_account_tier(
             cookie_dict = load_cookies_from_auth_file(target_auth)
             if cookie_dict:
                 probed_tier = await probe_account_benefit_tier(
-                    cookie_dict, auth_user=acc.auth_user or "0", default=None
+                    cookie_dict,
+                    auth_user=acc.auth_user or "0",
+                    default=None,
+                    proxy_url=resolve_effective_proxy(acc),
                 )
                 if probed_tier:
                     detected_tier = (
@@ -285,8 +362,23 @@ async def rotate_account_cookies(
     gateway_session = runtime_state.client.session if runtime_state.client else None
     res = await account_service.rotate_account_cookies(account_id, gateway_session)
     ok = bool(res.get("ok"))
-    if ok and runtime_state.rotator:
-        runtime_state.rotator.clear_cooldown(account_id)
+    rotator = runtime_state.rotator
+    if ok and res.get("status") == 200 and rotator:
+        stats = rotator.get_account_stats(account_id)
+        if stats and stats.session_expired:
+            valid, reason = await probe_aistudio_session(
+                res.get("cookies"), proxy_url=resolve_effective_proxy(acc)
+            )
+            if (
+                valid is True
+                and reason == "ok"
+                and account_service.is_cookie_generation_current(
+                    account_id, acc.cookie_id
+                )
+            ):
+                rotator.clear_session_expired(account_id)
+        else:
+            rotator.clear_auth_errors(account_id)
     return {
         "ok": ok,
         "account_id": account_id,
@@ -359,16 +451,89 @@ async def delete_cookie_group(
 
 
 @router.put("/{account_id}", response_model=AccountResponse)
+@router.patch("/{account_id}", response_model=AccountResponse)
 async def update_account(
     account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
     req: UpdateAccountRequest = Body(...),
     account_service: AccountService = Depends(get_account_service),
+    runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> AccountResponse:
-    """更新账号名称。"""
-    account = account_service.update_account(account_id, req.name)
+    """更新账号信息（名称、备注、分组、订阅等级、出站代理）。"""
+    existing = account_service.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+
+    prev_proxy_ver = existing.proxy_version
+    if req.outbound_proxy is not None:
+        try:
+            updated_proxy_acc = account_service.update_account_proxy(
+                account_id,
+                req.outbound_proxy,
+                apply_to_siblings=req.apply_to_siblings,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if (
+            updated_proxy_acc is not None
+            and updated_proxy_acc.proxy_version != prev_proxy_ver
+        ):
+            await _refresh_active_session_after_proxy_change(
+                runtime_state, account_service, account_id
+            )
+
+    if req.name is not None:
+        account_service.update_account(account_id, req.name)
+        log.info("账号名称已更新: id=%s, name=%s", account_id, req.name)
+    if req.notes is not None:
+        account_service.update_account_notes(account_id, req.notes)
+    if req.group is not None:
+        account_service.update_account_group(account_id, req.group)
+    if req.tier is not None:
+        clean_tier = normalize_benefit_tier(req.tier)
+        account_service.update_account_tier(
+            account_id, clean_tier, checked_at=time.time()
+        )
+        _sync_active_session_tier(runtime_state, account_service, account_id, clean_tier)
+        model_discovery.invalidate_cache()
+
+    account = account_service.get_account(account_id)
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在")
-    log.info("账号名称已更新: id=%s, name=%s", account.id, req.name)
+    return to_account_response(account)
+
+
+@router.put("/{account_id}/proxy", response_model=AccountResponse)
+async def update_account_proxy(
+    account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
+    req: UpdateProxyRequest = Body(...),
+    account_service: AccountService = Depends(get_account_service),
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> AccountResponse:
+    """校验并更新账号出站代理配置；若当前活跃账号变更则同步刷新内存会话。"""
+    existing = account_service.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    prev_version = existing.proxy_version
+    try:
+        account = account_service.update_account_proxy(
+            account_id,
+            req.outbound_proxy,
+            apply_to_siblings=req.apply_to_siblings,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if account is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    if account.proxy_version != prev_version:
+        await _refresh_active_session_after_proxy_change(
+            runtime_state, account_service, account_id
+        )
+    log.info(
+        "账号出站代理已更新: id=%s, proxy=%s, version=%d",
+        account.id,
+        mask_proxy_url(account.outbound_proxy) or "inherit",
+        account.proxy_version,
+    )
     return to_account_response(account)
 
 
@@ -384,6 +549,9 @@ async def toggle_account(
     account = account_service.toggle_account_enabled(account_id, req.enabled)
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在")
+
+    if account.needs_verification and req.enabled is not False:
+        raise HTTPException(409, detail="请先在上游完成人工验证")
 
     # 如果刚好关闭了当前活跃账号，顺延切到下一个可用账号
     if was_active and not account.enabled:
@@ -462,11 +630,14 @@ async def import_cookies(
             account_id=req.account_id,
             auth_user=req.auth_user,
             tier=req.tier,
+            outbound_proxy=req.outbound_proxy,
             probe_email=probe_account_email,
             probe_tier=probe_account_benefit_tier,
         )
     except AccountImportError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return ImportCookiesResponse(
         account_id=res.account_id,
         name=res.name,
@@ -489,9 +660,12 @@ async def probe_and_import(
             runtime_state=runtime_state,
             cookies=req.cookies,
             name_prefix=req.name_prefix,
+            outbound_proxy=req.outbound_proxy,
         )
     except AccountImportError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     imported_accounts = [to_account_response(account) for account in metas]
     return ProbeAndImportResponse(
         imported_count=len(imported_accounts),
@@ -514,6 +688,7 @@ async def import_bundle(
                 "cookies": a.cookies,
                 "auth_user": a.auth_user or "0",
                 "tier": a.tier,
+                "outbound_proxy": a.outbound_proxy or req.outbound_proxy,
             }
             for a in req.accounts
         ]
@@ -527,11 +702,14 @@ async def import_bundle(
             accounts=account_items,
             content=req.content,
             file_path=req.file_path,
+            outbound_proxy=req.outbound_proxy,
             probe_email=probe_account_email,
             probe_tier=probe_account_benefit_tier,
         )
     except AccountImportError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     imported_accounts = [to_account_response(account) for account in metas]
     return ImportBundleResponse(
         imported_count=len(imported_accounts),

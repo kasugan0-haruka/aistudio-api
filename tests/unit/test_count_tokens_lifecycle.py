@@ -66,7 +66,8 @@ async def test_count_tokens_error_uses_pre_request_account_snapshot(
     failure: Exception,
 ) -> None:
     service, first, second, active = _account_service()
-    rotator = MagicMock()
+    rotator = MagicMock(spec=AccountRotator)
+    rotator.get_account_stats.return_value = None
     monkeypatch.setattr(gemini.runtime_state, "account_service", service)
     monkeypatch.setattr(gemini.runtime_state, "rotator", rotator)
     monkeypatch.setattr(gemini, "try_switch_account", AsyncMock(return_value=False))
@@ -107,7 +108,7 @@ async def test_count_tokens_error_uses_pre_request_account_snapshot(
                 QuotaErrorInfo,
             )
         else:
-            rotator.record_error.assert_called_once_with(
+            rotator.record_network_fault.assert_called_once_with(
                 first.id, model="models/gemini-3.8-flash"
             )
 
@@ -126,7 +127,8 @@ async def test_count_tokens_unknown_deleted_or_stale_source_never_penalizes_new_
     failure: Exception,
 ) -> None:
     service, first, second, active = _account_service()
-    rotator = MagicMock()
+    rotator = MagicMock(spec=AccountRotator)
+    rotator.get_account_stats.return_value = None
     monkeypatch.setattr(gemini.runtime_state, "account_service", service)
     monkeypatch.setattr(gemini.runtime_state, "rotator", rotator)
     monkeypatch.setattr(gemini, "try_switch_account", AsyncMock(return_value=False))
@@ -154,6 +156,7 @@ async def test_count_tokens_unknown_deleted_or_stale_source_never_penalizes_new_
         await _invoke("count_tokens", ready_client)
 
     rotator.record_rate_limited.assert_not_called()
+    rotator.record_network_fault.assert_not_called()
     rotator.record_error.assert_not_called()
     if source == "unknown":
         switch_args = cast(AsyncMock, gemini.try_switch_account).await_args
@@ -417,7 +420,8 @@ async def test_preparation_failure_keeps_original_account_snapshot(
 ) -> None:
     """签名过程中切到 B 后，A 的签名失败仍归到 A；B 只承接后续成功请求。"""
     service, first, second, active = _account_service()
-    rotator = MagicMock()
+    rotator = MagicMock(spec=AccountRotator)
+    rotator.get_account_stats.return_value = None
     switch = AsyncMock(return_value=False)
     monkeypatch.setattr(gemini.runtime_state, "account_service", service)
     monkeypatch.setattr(gemini.runtime_state, "rotator", rotator)
@@ -506,5 +510,5 @@ async def test_preparation_failure_keeps_original_account_snapshot(
                 QuotaErrorInfo,
             )
         else:
-            rotator.record_error.assert_called_once_with(first.id, model=model)
+            rotator.record_network_fault.assert_called_once_with(first.id, model=model)
         rotator.record_success.assert_not_called()

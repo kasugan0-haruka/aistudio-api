@@ -24,6 +24,7 @@ const cookieInput = ref('')
 const namePrefix = ref('')
 const singleEmail = ref('')
 const autoProbe = ref(true)
+const outboundProxy = ref('')
 
 // 文件导入状态
 const fileTabRef = ref<InstanceType<typeof CookieFileImportTab> | null>(null)
@@ -36,6 +37,7 @@ function resetForm() {
   namePrefix.value = ''
   singleEmail.value = ''
   autoProbe.value = true
+  outboundProxy.value = ''
   localFilePath.value = ''
   selectedFileContent.value = ''
   fileTabRef.value?.clearSelectedFile()
@@ -63,6 +65,8 @@ function isBundleJson(raw: string): boolean {
 }
 
 async function handleSubmit() {
+  const proxyOpt = outboundProxy.value.trim() || undefined
+
   if (activeTab.value === 'file') {
     const content = selectedFileContent.value.trim()
     const path = localFilePath.value.trim()
@@ -71,6 +75,7 @@ async function handleSubmit() {
     const ok = await accountsStore.importBundle({
       content: content || undefined,
       file_path: path || undefined,
+      outbound_proxy: proxyOpt,
     })
     if (ok) {
       resetForm()
@@ -83,7 +88,10 @@ async function handleSubmit() {
   if (!raw) return
 
   if (isBundleJson(raw)) {
-    const ok = await accountsStore.importBundle({ content: raw })
+    const ok = await accountsStore.importBundle({
+      content: raw,
+      outbound_proxy: proxyOpt,
+    })
     if (ok) {
       resetForm()
       emit('update:modelValue', false)
@@ -94,11 +102,13 @@ async function handleSubmit() {
     ? await accountsStore.probeAndImport({
         cookies: raw,
         name_prefix: namePrefix.value.trim() || undefined,
+        outbound_proxy: proxyOpt,
       })
     : await accountsStore.importCookies({
         cookies: raw,
         name: namePrefix.value.trim() || undefined,
         email: singleEmail.value.trim() || undefined,
+        outbound_proxy: proxyOpt,
       })
 
   if (ok) {
@@ -152,6 +162,18 @@ async function handleSubmit() {
         v-model:single-email="singleEmail"
         v-model:auto-probe="autoProbe"
       />
+
+      <div class="space-y-1.5">
+        <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider">
+          出站代理 (Outbound Proxy) <span class="text-gray-400 font-normal">(可选)</span>
+        </label>
+        <input
+          v-model="outboundProxy"
+          type="text"
+          placeholder="留空继承全局代理，填 direct 直连，或 http:// / socks5://..."
+          class="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
+        >
+      </div>
     </div>
 
     <template #footer>

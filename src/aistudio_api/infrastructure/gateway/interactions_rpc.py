@@ -46,14 +46,17 @@ async def send_upstream_interaction_stream(
     *,
     model: str,
     prompt: str,
-    ctx: SessionContext,
+    ctx: SessionContext | None = None,
     system_instruction: str | None = None,
     video_config: dict[str, object] | None = None,
 ) -> AsyncGenerator[tuple[str, object], None]:
     """Send CreateInteractionStream directly to MakerSuiteService for Omni/video models."""
+    active_ctx = (
+        ctx if isinstance(ctx, SessionContext) else await client.session.ensure_ready()
+    )
     digest_contents = [AistudioContent(role="user", parts=[AistudioPart(text=prompt)])]
     snapshot = await client.session.generate_snapshot(
-        digest_contents, ctx=ctx, model=model
+        digest_contents, ctx=active_ctx, model=model
     )
     body = encode_create_interaction_wire(
         model=model,
@@ -63,12 +66,12 @@ async def send_upstream_interaction_stream(
         system_instruction=system_instruction,
         video_config=video_config,
     )
-    headers = client._build_upstream_headers(ctx)
+    headers = client._build_upstream_headers(active_ctx)
     async for ev in client.session.send_streaming_request(
         body=body,
         url=CREATE_INTERACTION_STREAM_URL,
         headers=headers,
-        ctx=ctx,
+        ctx=active_ctx,
     ):
         yield ev
 

@@ -101,6 +101,15 @@ export interface RotatorCooldownsConfig {
 }
 
 export interface RotatorConfig {
+  repeat_429_daily_lock?: boolean
+  enforce_tier_quotas?: boolean
+  quota_reset?: { timezone?: string; hour?: number; minute?: number }
+  network?: {
+    same_account_retries?: number
+    retry_backoff_seconds?: number
+    rotate_after?: number
+    avoid_seconds?: number
+  }
   max_retries?: number
   strategy?: 'sticky' | 'round_robin' | string
   stickiness_bonus?: number

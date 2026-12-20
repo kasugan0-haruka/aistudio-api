@@ -64,6 +64,10 @@ class TransportError(RuntimeError):
     """Upstream HTTP or WAA proof transport failure before completion."""
 
 
+class InterruptedStreamError(TransportError):
+    """响应已开始传输，中断后不得重新派发。"""
+
+
 class EmptyOutputError(TransportError):
     """A completed request with no usable output must never be resubmitted."""
 
@@ -150,13 +154,34 @@ def is_login_redirect_payload(text: str) -> bool:
     )
 
 
+def is_captcha_challenge_payload(text: str) -> bool:
+    lower = text.lower()
+    return any(
+        marker in lower
+        for marker in (
+            "captcha",
+            "unusual traffic",
+            "/sorry/index",
+            "google.com/sorry",
+            "challenge_required",
+            "verify you are human",
+            "验证您是真人",
+            "验证您是人类",
+            "扫描此二维码",
+            "人机验证",
+            "异常流量",
+        )
+    )
+
+
 def is_account_verification_required_payload(text: str) -> bool:
     """检测上游错误是否要求账号先通过身份验证才能继续使用 Gemini API。"""
     if not text:
         return False
     lower = text.lower()
     return (
-        "must be verified" in lower
+        is_captcha_challenge_payload(lower)
+        or "must be verified" in lower
         or "aistudio.google.com/verify-account" in lower
         or "docs/verification#verify-account" in lower
     )
@@ -214,6 +239,14 @@ def classify_error(
     content_type: str = "",
     headers: dict[str, str] | None = None,
 ) -> AistudioError | TransportError:
+    if is_account_verification_required_payload(body):
+        if is_html_payload(body, content_type) or is_captcha_challenge_payload(body):
+            return AccountVerificationRequiredError(
+                f"账号需要人工完成人机验证 (HTTP {status})"
+            )
+        return AccountVerificationRequiredError(
+            f"账号需要身份验证 (HTTP {status})，请前往 aistudio.google.com/verify-account"
+        )
     if is_login_redirect_payload(body):
         return SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
     grpc_code, msg = parse_upstream_grpc_error(body)
@@ -238,19 +271,13 @@ def classify_error(
     if grpc_code == 16 or status == 401:
         return SessionExpiredError(f"认证失效 (HTTP 401): {clean_msg}")
     if grpc_code == 7 or status == 403:
-        if is_account_verification_required_payload(
-            clean_msg
-        ) or is_account_verification_required_payload(body):
-            return AccountVerificationRequiredError(
-                f"账号需要身份验证 (HTTP 403): {clean_msg}"
-            )
         if is_account_restricted_payload(clean_msg) or is_account_restricted_payload(
             body
         ):
             return AccountRestrictedError(f"账号服务受限 (HTTP 403): {clean_msg}")
         return AuthError(f"权限被拒绝 (HTTP 403): {clean_msg}")
     if is_html_payload(body, content_type):
-        return TransportError(f"上游返回 HTML 错误页 (HTTP {status})")
+        return TransportError(f"upstream returned HTML error page on HTTP {status}")
     effective_status = GRPC_CODE_TO_HTTP.get(grpc_code, status) if grpc_code else status
     return RequestError(effective_status, clean_msg)
 
@@ -288,6 +315,7 @@ __all__ = [
     "AccountVerificationRequiredError",
     "AistudioError",
     "AuthError",
+    "InterruptedStreamError",
     "QuotaErrorInfo",
     "RegionNotSupportedError",
     "RequestError",
@@ -302,6 +330,7 @@ __all__ = [
     "classify_error",
     "is_account_restricted_payload",
     "is_account_verification_required_payload",
+    "is_captcha_challenge_payload",
     "is_html_payload",
     "is_login_redirect_payload",
     "is_policy_blocked_payload",

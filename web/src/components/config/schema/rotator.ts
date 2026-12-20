@@ -1,6 +1,42 @@
 import type { FieldDefinition } from '../schema.ts'
 
 export const ROTATOR_SCHEMA: Record<string, FieldDefinition> = {
+  'rotator.repeat_429_daily_lock': {
+    key: 'rotator.repeat_429_daily_lock',
+    title: '重复限流时锁定至次日',
+    category: 'rotator',
+    type: 'boolean',
+    description: '短冷却结束后再次触发普通 429 时，暂停该账号的同配额模型。',
+    explanation: '并发请求只算一轮。分钟限流和上游明确指定的等待时间单独处理。关闭后沿用阶梯冷却。',
+    defaultValue: true,
+  },
+  'rotator.enforce_tier_quotas': {
+    key: 'rotator.enforce_tier_quotas',
+    title: '强制执行订阅等级配额',
+    category: 'rotator',
+    type: 'boolean',
+    description: '达到请求或 Token 日上限后停止派发新请求。',
+    explanation: '共享配额的模型合并计量。在途请求可以正常结束。关闭时配额仅参与调度评分。',
+    defaultValue: false,
+  },
+  'rotator.quota_reset': {
+    key: 'rotator.quota_reset',
+    title: '每日配额重置',
+    category: 'rotator',
+    type: 'string',
+    description: '按指定时区的当地时间开始新一天的配额统计。',
+    explanation: '填写 IANA 时区名称，例如 Asia/Shanghai。上游明确要求的等待时间可跨越重置点。',
+    defaultValue: { timezone: 'America/Los_Angeles', hour: 0, minute: 0 },
+  },
+  'rotator.network': {
+    key: 'rotator.network',
+    title: '网络故障处理',
+    category: 'rotator',
+    type: 'number',
+    description: '连接故障与服务端临时错误单独统计，不扣本地模型配额。',
+    explanation: '达到故障阈值后优先选择健康账号。收到响应分块、已有输出或等待达到 45 秒时不再自动重发连接中断的请求。',
+    defaultValue: { same_account_retries: 1, retry_backoff_seconds: 0.6, rotate_after: 1, avoid_seconds: 75 },
+  },
   'rotator.strategy': {
     key: 'rotator.strategy',
     title: '多账号调度策略',
@@ -43,7 +79,7 @@ export const ROTATOR_SCHEMA: Record<string, FieldDefinition> = {
     category: 'rotator',
     type: 'number',
     description: '触发上游 429 限流后的分阶段冷却秒数（短冷却 / 滴灌冷却 / 延长滴灌）。',
-    explanation: '初次触发 429 进入短冷却（如 60s），连续触发则转入滴灌模式延长冷却时间，避免高频重试冲击上游。',
+    explanation: '初次触发普通 429 时进入短冷却。关闭重复限流锁定后，连续触发会逐级延长冷却时间。',
     defaultValue: { rate_limited_short: 60, rate_limited_drip: 300, rate_limited_drip_extended: 600 },
     tags: ['调度策略', '429 冷却'],
   },

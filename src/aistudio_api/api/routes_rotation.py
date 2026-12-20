@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from aistudio_api.api.dependencies import get_runtime_state
+from aistudio_api.application.rotator_stats import quota_window
 from aistudio_api.infrastructure.config import get_configured_rotator_settings
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -43,8 +45,13 @@ async def get_rotation_status(
             "accounts": {},
         }
 
+    now = time.time()
+    _, reset_at = quota_window(now)
     return {
         "enabled": True,
+        "next_reset_at": reset_at,
+        "seconds_until_reset": reset_at - now,
+        "quota_reset": get_configured_rotator_settings()["quota_reset"],
         "mode": strategy,
         "accounts": rotator.get_all_stats(),
     }

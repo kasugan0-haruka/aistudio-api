@@ -11,6 +11,7 @@ from contextlib import aclosing
 
 from aistudio_api.domain.errors import (
     EmptyOutputError,
+    InterruptedStreamError,
     SessionExpiredError,
     TransportError,
     classify_error,
@@ -110,7 +111,9 @@ class StreamingGateway:
             head_sample: str = ""
             emitted_any_chunk = False
             has_received_chunks = False
+            received_any_chunk = False
             status_code = 0
+            response_headers: dict[str, str] = {}
             accumulated_text_parts: list[str] = []
             accumulated_text_len = 0
             policy_prefix_checked = False
@@ -273,14 +276,20 @@ class StreamingGateway:
                     except TimeoutError as exc:
                         if blocked:
                             break
+                        if received_any_chunk:
+                            raise InterruptedStreamError(
+                                "Upstream stream timeout"
+                            ) from exc
                         raise TransportError(
                             "Upstream first byte timeout"
                             if deadline
                             else "Upstream stream timeout"
                         ) from exc
-                    except (TransportError, OSError):
+                    except (TransportError, OSError) as exc:
                         if blocked:
                             break
+                        if received_any_chunk:
+                            raise InterruptedStreamError(str(exc)) from exc
                         raise
                     if event_type == "error":
                         if blocked:
@@ -290,11 +299,19 @@ class StreamingGateway:
                             if payload
                             else "unknown streaming transport error"
                         )
-                        raise TransportError(f"Streaming request failed: {err_msg}")
+                        error = (
+                            InterruptedStreamError
+                            if received_any_chunk
+                            else TransportError
+                        )
+                        raise error(f"Streaming request failed: {err_msg}")
                     if event_type == "status" and payload and not status_code:
                         status_code = int(str(payload))
+                    elif event_type == "headers" and isinstance(payload, dict):
+                        response_headers = {
+                            str(k).lower(): str(v) for k, v in payload.items()
+                        }
                     elif event_type == "chunk" and payload:
-                        deadline = None
                         has_received_chunks = True
                         if isinstance(payload, bytes):
                             text_payload = utf8_decoder.decode(payload, final=False)
@@ -303,6 +320,7 @@ class StreamingGateway:
                         if not text_payload:
                             continue
                         if status_code != 200:
+                            deadline = None
                             error_bytes += len(text_payload.encode("utf-8"))
                             if error_bytes > MAX_CHUNK_BYTES:
                                 raise TransportError(
@@ -310,22 +328,65 @@ class StreamingGateway:
                                 )
                             raw_parts.append(text_payload)
                             continue
-                        if len(head_sample) < 512:
-                            head_sample += text_payload[: 512 - len(head_sample)]
-                        for parsed_chunk in parser.feed(text_payload):
-                            for event in emit_parsed_chunk(parsed_chunk):
-                                emitted_any_chunk = True
-                                yield event
+                        if text_payload.strip():
+                            deadline = None
+                        if len(head_sample) < 65536 and (
+                            not head_sample
+                            or is_html_payload(head_sample)
+                            or len(head_sample) < 512
+                        ):
+                            head_sample += text_payload[: 65536 - len(head_sample)]
+                        if is_html_payload(
+                            head_sample, response_headers.get("content-type", "")
+                        ):
+                            continue
+                        if text_payload.strip():
+                            received_any_chunk = True
+                        try:
+                            for parsed_chunk in parser.feed(text_payload):
+                                for event in emit_parsed_chunk(parsed_chunk):
+                                    emitted_any_chunk = True
+                                    yield event
+                        except TransportError as exc:
+                            if received_any_chunk and not isinstance(
+                                exc, (InterruptedStreamError, EmptyOutputError)
+                            ):
+                                raise InterruptedStreamError(str(exc)) from exc
+                            raise
             trailing_text = utf8_decoder.decode(b"", final=True)
             if trailing_text:
                 if status_code != 200:
                     raw_parts.append(trailing_text)
-                for parsed_chunk in parser.feed(trailing_text):
-                    for event in emit_parsed_chunk(parsed_chunk):
-                        emitted_any_chunk = True
-                        yield event
+                else:
+                    if trailing_text.strip() and not is_html_payload(
+                        head_sample, response_headers.get("content-type", "")
+                    ):
+                        received_any_chunk = True
+                    try:
+                        for parsed_chunk in parser.feed(trailing_text):
+                            for event in emit_parsed_chunk(parsed_chunk):
+                                emitted_any_chunk = True
+                                yield event
+                    except TransportError as exc:
+                        if received_any_chunk and not isinstance(
+                            exc, (InterruptedStreamError, EmptyOutputError)
+                        ):
+                            raise InterruptedStreamError(str(exc)) from exc
+                        raise
 
-            parser.finish()
+            content_type = response_headers.get("content-type", "")
+            if status_code == 200 and is_html_payload(head_sample, content_type):
+                raise classify_error(
+                    status_code, head_sample, content_type, headers=response_headers
+                )
+            try:
+                parser.finish()
+            except TransportError as exc:
+                if received_any_chunk and not isinstance(
+                    exc, (InterruptedStreamError, EmptyOutputError)
+                ):
+                    raise InterruptedStreamError(str(exc)) from exc
+                raise
             logger.debug(
                 "流式读取结束: model=%s, round=%d, 收到分块=%s",
                 model,
@@ -338,25 +399,24 @@ class StreamingGateway:
                     "stream ended before HTTP response status arrived (connection failed)"
                 )
             if status_code != 200:
-                raise classify_error(status_code, raw_response)
-            if not has_received_chunks:
+                raise classify_error(
+                    status_code, raw_response, content_type, headers=response_headers
+                )
+            if not received_any_chunk:
                 raise EmptyOutputError(
                     "stream ended before any data arrived (connection truncated)"
                 )
-            if not emitted_any_chunk and head_sample:
-                if is_login_redirect_payload(head_sample):
-                    raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-                if is_html_payload(head_sample):
-                    raise TransportError(
-                        "upstream returned HTML error page on HTTP 200"
-                    )
+            if not emitted_any_chunk and is_login_redirect_payload(head_sample):
+                raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
 
             cumulative_usage = merge_continuation_usage(cumulative_usage, latest_usage)
             # A parsed refusal is terminal even if the outer array was cut short.
             if blocked:
                 break
             if not parser.complete:
-                raise TransportError("Truncated or malformed Wire JSON envelope")
+                raise InterruptedStreamError(
+                    "Truncated or malformed Wire JSON envelope"
+                )
             next_body = continuation.advance(
                 latest_finish_reason, latest_continuation_token
             )

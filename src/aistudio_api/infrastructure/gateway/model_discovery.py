@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -19,6 +20,7 @@ from aistudio_api.infrastructure.account.cookie_codec import (
 from aistudio_api.infrastructure.account.credential_cache import (
     load_cookies_from_auth_file,
 )
+from aistudio_api.infrastructure.account.proxy_policy import resolve_effective_proxy
 from aistudio_api.infrastructure.config import (
     get_configured_paid_model_rules,
     matches_rule_mapping,
@@ -31,6 +33,7 @@ from .model_wire_parser import (
 )
 
 logger = get_logger("model_discovery")
+_DEFAULT_PROXY: Any = object()
 
 __all__ = [
     "ModelDiscoveryService",
@@ -49,7 +52,8 @@ class ModelDiscoveryService:
         self._quota_family_map: dict[str, str] = {}
         self._quota_family_members: dict[str, tuple[str, ...]] = {}
         self._lock = asyncio.Lock()
-        self._http_client: httpx.AsyncClient | None = None
+        self._http_clients: dict[str | None, httpx.AsyncClient] = {}
+        self._retired_http_clients: list[httpx.AsyncClient] = []
 
     def _rebuild_model_index(self) -> None:
         idx: dict[str, dict[str, object]] = {}
@@ -66,19 +70,56 @@ class ModelDiscoveryService:
                         idx.setdefault(clean_alias, model_info)
         self._cached_by_id = idx
 
-    def _get_http_client(self) -> httpx.AsyncClient:
-        from aistudio_api.config import settings
+    def _get_http_client(
+        self, proxy_url: str | None = _DEFAULT_PROXY
+    ) -> httpx.AsyncClient:
+        key: str | None
+        if proxy_url is _DEFAULT_PROXY:
+            key = resolve_effective_proxy(None)
+        elif proxy_url is None or not str(proxy_url).strip() or str(proxy_url).strip().lower() == "direct":
+            key = None
+        else:
+            key = str(proxy_url).strip()
 
-        if self._http_client is None or self._http_client.is_closed:
-            self._http_client = httpx.AsyncClient(
-                timeout=10.0, proxy=settings.proxy_url, http2=True
-            )
-        return self._http_client
+        existing = self._http_clients.get(key)
+        if existing is not None:
+            if not existing.is_closed:
+                self._http_clients[key] = self._http_clients.pop(key)
+                return existing
+            self._http_clients.pop(key, None)
+
+        if len(self._http_clients) >= 32:
+            oldest_key = next(iter(self._http_clients))
+            evicted = self._http_clients.pop(oldest_key, None)
+            if evicted is not None and not evicted.is_closed:
+                self._retired_http_clients.append(evicted)
+        created = httpx.AsyncClient(
+            timeout=10.0,
+            proxy=key,
+            http2=True,
+            trust_env=False,
+        )
+        self._http_clients[key] = created
+        return created
+
+    async def _drain_retired_clients(self) -> None:
+        if not self._retired_http_clients:
+            return
+        retired = list(self._retired_http_clients)
+        self._retired_http_clients.clear()
+        for cli in retired:
+            if not cli.is_closed:
+                with contextlib.suppress(Exception):
+                    await cli.aclose()
 
     async def close(self) -> None:
-        if self._http_client is not None and not self._http_client.is_closed:
-            await self._http_client.aclose()
-            self._http_client = None
+        clients = [*self._http_clients.values(), *self._retired_http_clients]
+        self._http_clients.clear()
+        self._retired_http_clients.clear()
+        for cli in clients:
+            if not cli.is_closed:
+                with contextlib.suppress(Exception):
+                    await cli.aclose()
 
     def invalidate_cache(self) -> None:
         """Clear cached upstream model list so next discovery uses updated account/tier."""
@@ -109,9 +150,16 @@ class ModelDiscoveryService:
                 and (time.time() - self._last_fetched_at < self._cache_ttl)
             ):
                 return self._cached_models
-            candidates: list[tuple[dict[str, str], str, str]] = []
+            candidates: list[tuple[dict[str, str], str, str, str | None]] = []
             if cookies:
-                candidates.append((cookies, auth_user, "Free"))
+                sess_ctx = getattr(session, "active_context", None) if session else None
+                cand_proxy = (
+                    sess_ctx.proxy_url
+                    if sess_ctx is not None
+                    and (sess_ctx.account_id or sess_ctx.auth_file or sess_ctx.proxy_url is not None)
+                    else resolve_effective_proxy(None)
+                )
+                candidates.append((cookies, auth_user, "Free", cand_proxy))
             else:
                 try:
                     from aistudio_api.infrastructure.account.account_store import (
@@ -139,7 +187,14 @@ class ModelDiscoveryService:
                         cdict = load_cookies_from_auth_file(apath)
                         if cdict:
                             seen_tiers.add(t_key)
-                            candidates.append((cdict, acc.auth_user or "0", t_key))
+                            candidates.append(
+                                (
+                                    cdict,
+                                    acc.auth_user or "0",
+                                    t_key,
+                                    resolve_effective_proxy(acc),
+                                )
+                            )
                 except Exception as exc:
                     logger.debug("扫描账号凭据用于模型发现失败: %s", exc)
                 if not candidates:
@@ -163,26 +218,46 @@ class ModelDiscoveryService:
                                 and hasattr(session, "get_current_tier")
                                 else "Free"
                             )
-                            candidates.append((cdict, eff_u, eff_t))
+                            sess_ctx = (
+                                getattr(session, "active_context", None)
+                                if session is not None
+                                else None
+                            )
+                            eff_proxy = (
+                                sess_ctx.proxy_url
+                                if sess_ctx is not None
+                                else resolve_effective_proxy(None)
+                            )
+                            candidates.append((cdict, eff_u, eff_t, eff_proxy))
 
             if candidates:
                 merged_by_id: dict[str, dict[str, object]] = {}
-                first_quota_cred: tuple[dict[str, str], str, str] | None = None
+                first_quota_cred: tuple[dict[str, str], str, str, str | None] | None = (
+                    None
+                )
 
                 async def _fetch_candidate(
-                    cdict: dict[str, str], u_idx: str, tier_val: str
-                ) -> tuple[tuple[dict[str, str], str, str], list[dict[str, object]]]:
+                    cdict: dict[str, str],
+                    u_idx: str,
+                    tier_val: str,
+                    cand_proxy: str | None,
+                ) -> tuple[
+                    tuple[dict[str, str], str, str, str | None],
+                    list[dict[str, object]],
+                ]:
                     try:
                         return (
-                            (cdict, u_idx, tier_val),
-                            await self._fetch_via_http(cdict, u_idx, tier=tier_val),
+                            (cdict, u_idx, tier_val, cand_proxy),
+                            await self._fetch_via_http(
+                                cdict, u_idx, tier=tier_val, proxy_url=cand_proxy
+                            ),
                         )
                     except Exception as e:
                         logger.debug("拉取模型列表失败 (tier=%s): %s", tier_val, e)
-                        return (cdict, u_idx, tier_val), []
+                        return (cdict, u_idx, tier_val, cand_proxy), []
 
                 batch_results = await asyncio.gather(
-                    *(_fetch_candidate(c, u, t) for c, u, t in candidates)
+                    *(_fetch_candidate(c, u, t, p) for c, u, t, p in candidates)
                 )
                 for cred, fetched in batch_results:
                     if not fetched:
@@ -205,10 +280,13 @@ class ModelDiscoveryService:
                                 first_quota_cred[0],
                                 first_quota_cred[1],
                                 tier=first_quota_cred[2],
+                                proxy_url=first_quota_cred[3],
                             )
                         except Exception as qe:
                             logger.debug("拉取配额分组列表失败: %s", qe)
+                    await self._drain_retired_clients()
                     return models
+            await self._drain_retired_clients()
             return self._cached_models
 
     async def get_model_by_id(
@@ -353,6 +431,7 @@ class ModelDiscoveryService:
         auth_user: str,
         *,
         tier: str = "Free",
+        proxy_url: str | None = _DEFAULT_PROXY,
     ) -> list[dict[str, object]]:
         """通过 HTTP 客户端携带 SAPISIDHASH 拉取。"""
         headers = build_makersuite_headers(
@@ -362,7 +441,7 @@ class ModelDiscoveryService:
             include_visit_id=True,
         )
         url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListModels"
-        client = self._get_http_client()
+        client = self._get_http_client(proxy_url)
         resp = await client.post(url, headers=headers, content="[]")
         if resp.status_code == 200:
             return self._parse_raw_models(resp.json())
@@ -374,6 +453,7 @@ class ModelDiscoveryService:
         auth_user: str,
         *,
         tier: str = "Free",
+        proxy_url: str | None = _DEFAULT_PROXY,
     ) -> dict[str, str]:
         """通过 ListQuotaModels RPC 拉取上游共享配额桶映射。"""
         headers = build_makersuite_headers(
@@ -383,7 +463,7 @@ class ModelDiscoveryService:
             include_visit_id=True,
         )
         url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListQuotaModels"
-        client = self._get_http_client()
+        client = self._get_http_client(proxy_url)
         resp = await client.post(url, headers=headers, content="[]")
         if resp.status_code == 200:
             return self._parse_quota_models(resp.json())

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import Literal, NoReturn
 
 from fastapi import HTTPException
@@ -24,12 +26,14 @@ from aistudio_api.application.retry_context import (
     record_request_rotator_event,
     request_account,
 )
+from aistudio_api.application.rotator_stats import network_settings
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AccountVerificationRequiredError,
     AistudioError,
     AuthError,
     EmptyOutputError,
+    InterruptedStreamError,
     RegionNotSupportedError,
     RequestError,
     SessionExpiredError,
@@ -41,6 +45,7 @@ from aistudio_api.domain.errors import (
 )
 from aistudio_api.infrastructure.account import account_prober, credential_cache
 from aistudio_api.infrastructure.account.account_models import AccountMeta
+from aistudio_api.infrastructure.account.proxy_policy import resolve_effective_proxy
 from aistudio_api.infrastructure.gateway.session import SessionContext
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -107,10 +112,16 @@ async def _try_rotate_cookies_on_401(
         before_ts = cdict.get("__Secure-1PSIDTS", "")
         if not cdict:
             return False
-        alive, _ = await account_prober.probe_aistudio_session(cdict)
+        alive, reason = await account_prober.probe_aistudio_session(
+            cdict, proxy_url=resolve_effective_proxy(active_acc)
+        )
         if not is_request_generation_current(request_ctx):
             return True
-        if alive and hasattr(account_svc, "rotate_account_cookies"):
+        if (
+            alive is True
+            and reason == "ok"
+            and hasattr(account_svc, "rotate_account_cookies")
+        ):
             session = runtime_state.client.session if runtime_state.client else None
             rot_res = await account_svc.rotate_account_cookies(
                 active_acc.id, session, respect_backoff=True
@@ -161,6 +172,10 @@ async def _handle_session_expired(
     ):
         return True
     if not is_request_generation_current(request_ctx):
+        if has_yielded_data:
+            raise HTTPException(
+                503, detail="Request credentials were replaced."
+            ) from exc
         return True
     logger.warning("账号登录态已失效: account=%s, %s", failed_id, exc)
     if (
@@ -224,7 +239,10 @@ async def _handle_verification_or_restricted(
     )
     account_svc = runtime_state.account_service
     if account_svc is not None and failed_id:
-        disabled = account_svc.toggle_account_enabled(failed_id, False)
+        if isinstance(exc, AccountVerificationRequiredError):
+            disabled = account_svc.mark_needs_verification(failed_id, str(exc))
+        else:
+            disabled = account_svc.toggle_account_enabled(failed_id, False)
         auth_u = (
             active_acc.auth_user
             if active_acc is not None
@@ -244,7 +262,8 @@ async def _handle_verification_or_restricted(
             exc,
         )
     if (
-        not has_yielded_data
+        not isinstance(exc, AccountVerificationRequiredError)
+        and not has_yielded_data
         and attempt < max_retries - 1
         and await do_switch(
             model=target_model,
@@ -298,6 +317,7 @@ def _handle_auth_error(
 async def _handle_rate_limit(
     exc: UsageLimitExceeded,
     *,
+    started_at: float | None,
     attempt: int,
     max_retries: int,
     target_model: str,
@@ -319,6 +339,7 @@ async def _handle_rate_limit(
         model=target_model,
         request_ctx=request_ctx,
         daily=is_daily_msg,
+        started_at=started_at,
         quota_info=quota_info,
         record_event=record_event,
     )
@@ -381,7 +402,7 @@ async def _handle_rate_limit(
     elif is_daily_quota:
         message = (
             f"All accounts reached daily quota for model '{target_model}'. "
-            "Quota resets at 00:00 PST."
+            f"Retry after {max(1, round(cooldown_remaining))}s."
         )
     else:
         retry_hint = (
@@ -431,15 +452,37 @@ async def _handle_transport_error(
     do_switch: SwitchAccountFn,
     record_event: RecordEventFn | None,
 ) -> bool:
-    if not has_yielded_data and attempt < max_retries - 1:
-        logger.warning(
-            "传输或签名异常，切换账号重试 (%d/%d): %s",
-            attempt + 1,
-            max_retries,
-            exc,
-        )
-        if await do_switch(model=target_model, failed_account_id=failed_id):
-            logger.info("已切换账号重试 (%d/%d)", attempt + 1, max_retries)
+    record_request_rotator_event(
+        "network_fault",
+        model=target_model,
+        request_ctx=request_ctx,
+        record_event=record_event,
+    )
+    if (
+        not has_yielded_data
+        and not isinstance(exc, InterruptedStreamError)
+        and duration_ms < 45_000
+        and attempt < max_retries - 1
+    ):
+        cfg = network_settings()
+        if failed_id and runtime_state.rotator:
+            stats = runtime_state.rotator.get_account_stats(failed_id)
+            if stats is not None and stats.network_faults < cfg["rotate_after"]:
+                if attempt < cfg["same_account_retries"]:
+                    await asyncio.sleep(cfg["retry_backoff_seconds"])
+                    return True
+            elif await do_switch(model=target_model, failed_account_id=failed_id):
+                active = (
+                    runtime_state.account_service.get_active_account()
+                    if runtime_state.account_service
+                    else None
+                )
+                if active and active.id != failed_id:
+                    return True
+                if attempt < cfg["same_account_retries"]:
+                    await asyncio.sleep(cfg["retry_backoff_seconds"])
+                    return True
+        elif await do_switch(model=target_model, failed_account_id=failed_id):
             return True
     logger.warning("上游传输中断 (502): %s", exc)
     _record_and_raise(
@@ -451,8 +494,6 @@ async def _handle_transport_error(
         endpoint=endpoint,
         stream=stream,
         duration_ms=duration_ms,
-        record_event=record_event,
-        record_rotator=True,
     )
 
 
@@ -473,33 +514,70 @@ async def _handle_request_error(
 ) -> bool:
     clean_msg = clean_upstream_error_message(str(exc))
     status_code = exc.status if exc.status > 0 else 500
-    if status_code == 503:
-        # 谷畜高负载 503 仍计入账号当日使用次数（即使后续切号重试成功）
+    if status_code in (500, 502, 503, 504):
         record_request_rotator_event(
-            "error",
+            "network_fault",
             model=target_model,
             request_ctx=request_ctx,
             record_event=record_event,
         )
-    if status_code in (500, 502, 503, 504):
-        if not has_yielded_data and attempt < max_retries - 1:
-            logger.warning(
-                "上游临时服务端错误 (HTTP %d)，切换账号重试 (%d/%d): %s",
-                status_code,
-                attempt + 1,
-                max_retries,
-                clean_msg,
-            )
+        if (
+            not has_yielded_data
+            and duration_ms < 45_000
+            and attempt < max_retries - 1
+            and (status_code != 503 or attempt == 0)
+        ):
+            cfg = network_settings()
+            if (
+                status_code != 503
+                and failed_id
+                and runtime_state.rotator
+            ):
+                stats = runtime_state.rotator.get_account_stats(failed_id)
+                if stats is not None and stats.network_faults < cfg["rotate_after"]:
+                    if attempt < cfg["same_account_retries"]:
+                        await asyncio.sleep(cfg["retry_backoff_seconds"])
+                        return True
+                    runtime_state.record(target_model, "errors")
+                    status_err_type = "upstream_error"
+                    logger.warning(
+                        "上游返回请求错误: status=%d, message=%s",
+                        status_code,
+                        clean_msg,
+                    )
+                    _record_and_raise(
+                        exc,
+                        model=target_model,
+                        http_status=status_code,
+                        error_type=status_err_type,
+                        message=clean_msg,
+                        request_ctx=request_ctx,
+                        endpoint=endpoint,
+                        stream=stream,
+                        duration_ms=duration_ms,
+                        record_runtime=False,
+                    )
             if await do_switch(model=target_model, failed_account_id=failed_id):
-                return True
+                if not failed_id:
+                    return True
+                service = runtime_state.account_service
+                active = service.get_active_account() if service else None
+                if status_code == 503:
+                    # 单账号池的切换可能仅刷新原账号，不能把它当作 503 的备用账号。
+                    if active and active.id != failed_id:
+                        rotator = runtime_state.rotator
+                        stats = (
+                            rotator.get_account_stats(active.id) if rotator else None
+                        )
+                        if stats is None or not stats.is_network_avoided(time.time()):
+                            return True
+                else:
+                    if active and active.id != failed_id:
+                        return True
+                    if attempt < cfg["same_account_retries"]:
+                        await asyncio.sleep(cfg["retry_backoff_seconds"])
+                        return True
         runtime_state.record(target_model, "errors")
-        if status_code != 503:
-            record_request_rotator_event(
-                "error",
-                model=target_model,
-                request_ctx=request_ctx,
-                record_event=record_event,
-            )
     error_type = (
         "bad_request"
         if status_code == 400
@@ -533,6 +611,7 @@ async def handle_attempt_exception(
     endpoint: str = "generateContent",
     stream: bool = False,
     duration_ms: float = 0.0,
+    started_at: float | None = None,
     switch_account: SwitchAccountFn | None = None,
     record_event: RecordEventFn | None = None,
 ) -> bool:
@@ -627,6 +706,7 @@ async def handle_attempt_exception(
     if isinstance(exc, UsageLimitExceeded):
         return await _handle_rate_limit(
             exc,
+            started_at=started_at,
             attempt=attempt,
             max_retries=max_retries,
             target_model=target_model,
@@ -667,7 +747,7 @@ async def handle_attempt_exception(
         )
         return True
 
-    if is_transport_error(exc):
+    if is_transport_error(exc) or isinstance(exc, OSError):
         return await _handle_transport_error(
             exc,
             attempt=attempt,

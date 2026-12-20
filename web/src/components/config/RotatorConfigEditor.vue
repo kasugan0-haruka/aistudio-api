@@ -21,6 +21,29 @@ const STRATEGY_OPTIONS = [
 ]
 
 const newWeightTier = ref('')
+const switches = [
+  { key: 'repeat_429_daily_lock', label: '短冷却后再次限流，暂停至下次配额重置', initial: true },
+  { key: 'enforce_tier_quotas', label: '达到订阅等级日上限时停止派发', initial: false },
+] as const
+const networkFields = [
+  { key: 'same_account_retries', label: '同账号重试次数', initial: 1, min: 0, step: 1 },
+  { key: 'retry_backoff_seconds', label: '重试间隔（秒）', initial: 0.6, min: 0, step: 0.1 },
+  { key: 'rotate_after', label: '暂避前故障次数', initial: 1, min: 1, step: 1 },
+  { key: 'avoid_seconds', label: '暂避时长（秒）', initial: 75, min: 0, step: 0.1 },
+] as const
+
+function updateNetwork(field: typeof networkFields[number], input: HTMLInputElement) {
+  const value = input.valueAsNumber
+  if (!Number.isFinite(value)) return
+  const safe = Math.max(field.min, field.step === 1 ? Math.floor(value) : value)
+  updateField('network', { ...props.rotator.network, [field.key]: safe })
+}
+
+function updateResetTime(raw: string) {
+  if (!raw) return
+  const [hour, minute] = raw.split(':').map(Number)
+  updateField('quota_reset', { ...props.rotator.quota_reset, hour, minute })
+}
 
 function cloneRotator(): RotatorConfig {
   return deepClone(props.rotator || {})
@@ -227,6 +250,77 @@ function updateCooldown(key: 'rate_limited_short' | 'rate_limited_drip' | 'rate_
         </div>
       </div>
     </div>
+
+    <section class="p-4 bg-white border border-gray-200/90 rounded-2xl space-y-4 shadow-2xs">
+      <div class="flex items-center justify-between border-b border-gray-100 pb-3">
+        <h3 class="text-xs font-bold text-gray-900">
+          每日配额重置
+        </h3>
+        <FieldHelpTip schema-key="rotator.quota_reset" />
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <label class="space-y-1.5 text-xs font-semibold text-gray-700">
+          <span>时区（IANA）</span>
+          <input
+            type="text"
+            class="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono"
+            :value="rotator.quota_reset?.timezone ?? 'America/Los_Angeles'"
+            @change="updateField('quota_reset', { ...rotator.quota_reset, timezone: ($event.target as HTMLInputElement).value.trim() })"
+          >
+        </label>
+        <label class="space-y-1.5 text-xs font-semibold text-gray-700">
+          <span>当地时间</span>
+          <input
+            type="time"
+            class="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono"
+            :value="[rotator.quota_reset?.hour ?? 0, rotator.quota_reset?.minute ?? 0].map(n => String(n).padStart(2, '0')).join(':')"
+            @change="updateResetTime(($event.target as HTMLInputElement).value)"
+          >
+        </label>
+      </div>
+      <div
+        v-for="item in switches"
+        :key="item.key"
+        class="flex items-center justify-between gap-2 text-xs font-medium text-gray-700"
+      >
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input
+            type="checkbox"
+            class="accent-brand-600"
+            :checked="rotator[item.key] ?? item.initial"
+            @change="updateField(item.key, ($event.target as HTMLInputElement).checked)"
+          >
+          {{ item.label }}
+        </label>
+        <FieldHelpTip :schema-key="'rotator.' + item.key" />
+      </div>
+    </section>
+
+    <section class="p-4 bg-white border border-gray-200/90 rounded-2xl space-y-4 shadow-2xs">
+      <div class="flex items-center justify-between border-b border-gray-100 pb-3">
+        <h3 class="text-xs font-bold text-gray-900">
+          网络故障处理
+        </h3>
+        <FieldHelpTip schema-key="rotator.network" />
+      </div>
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <label
+          v-for="field in networkFields"
+          :key="field.key"
+          class="space-y-1.5 text-xs font-semibold text-gray-700"
+        >
+          <span>{{ field.label }}</span>
+          <input
+            type="number"
+            class="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono"
+            :min="field.min"
+            :step="field.step"
+            :value="rotator.network?.[field.key] ?? field.initial"
+            @change="updateNetwork(field, $event.target as HTMLInputElement)"
+          >
+        </label>
+      </div>
+    </section>
 
     <!-- Cooldowns -->
     <div class="p-4 bg-white border border-gray-200/90 rounded-2xl space-y-4 shadow-2xs">

@@ -21,6 +21,9 @@ export const accountsApi = {
     return request<Account>('/api/accounts/active')
   },
 
+  verify(id: string): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/verify`, { method: 'POST' })
+  },
   activate(id: string): Promise<Account> {
     return request<Account>(`/api/accounts/${encodeURIComponent(id)}/activate`, {
       method: 'POST',
@@ -116,6 +119,13 @@ export const accountsApi = {
     return request<Account>(`/api/accounts/${encodeURIComponent(id)}/notes`, {
       method: 'PUT',
       body: JSON.stringify({ notes }),
+    })
+  },
+
+  updateProxy(id: string, outbound_proxy: string, apply_to_siblings = true): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/proxy`, {
+      method: 'PUT',
+      body: JSON.stringify({ outbound_proxy, apply_to_siblings }),
     })
   },
 

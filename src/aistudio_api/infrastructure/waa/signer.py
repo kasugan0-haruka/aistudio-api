@@ -22,6 +22,7 @@ from aistudio_api.domain.errors import (
 )
 from aistudio_api.infrastructure.account.benefit_tier import get_tier_header_value
 from aistudio_api.infrastructure.account.cookie_codec import filter_minimal_cookies
+from aistudio_api.infrastructure.account.proxy_policy import format_ipc_proxy_url
 from aistudio_api.infrastructure.gateway.wire_types import (
     AistudioContent,
     encode_wire_base64_str,
@@ -33,6 +34,7 @@ from aistudio_api.infrastructure.waa.daemon import (
 )
 
 logger = get_logger("waa.signer")
+_DEFAULT_PROXY: Any = object()
 
 
 def extract_content_digest(contents: list[AistudioContent]) -> tuple[str, str]:
@@ -119,6 +121,7 @@ class LocalIpcProofSigner:
         digest: str | None = None,
         wire_contents: list[Any] | None = None,
         force_recreate: bool = False,
+        proxy_url: str | None = _DEFAULT_PROXY,
     ) -> str:
         """Request WAA proof from local waa-signer over stdio IPC."""
         min_cookies = filter_minimal_cookies(cookies)
@@ -136,8 +139,10 @@ class LocalIpcProofSigner:
             "model": normalized_model,
             "prompt": prompt,
         }
-        if settings.proxy_url:
-            payload["proxy"] = settings.proxy_url
+        raw_proxy = settings.proxy_url if proxy_url is _DEFAULT_PROXY else proxy_url
+        ipc_proxy = format_ipc_proxy_url(raw_proxy)
+        if ipc_proxy:
+            payload["proxy"] = ipc_proxy
         if page_prompt is not None:
             payload["pagePrompt"] = page_prompt
         if digest:
@@ -263,6 +268,7 @@ class WaaSigner:
         tier: str = "Free",
         model: str = "models/gemini-3.7-flash",
         force_recreate: bool = False,
+        proxy_url: str | None = _DEFAULT_PROXY,
     ) -> tuple[str, dict[str, str]]:
         """Generate fresh WAA proof token along with dynamic session headers."""
         proof = await self.generate_snapshot(
@@ -272,6 +278,7 @@ class WaaSigner:
             tier=tier,
             model=model,
             force_recreate=force_recreate,
+            proxy_url=proxy_url,
         )
         return proof, dict(self._ipc_signer.last_headers)
 
@@ -283,6 +290,7 @@ class WaaSigner:
         tier: str = "Free",
         model: str = "models/gemini-3.7-flash",
         force_recreate: bool = False,
+        proxy_url: str | None = _DEFAULT_PROXY,
     ) -> str:
         """Compute content hash and generate fresh WAA proof token."""
         prompt, content_hash = extract_content_digest(contents)
@@ -303,4 +311,5 @@ class WaaSigner:
             page_prompt=page_prompt,
             digest=content_hash,
             force_recreate=force_recreate,
+            proxy_url=proxy_url,
         )

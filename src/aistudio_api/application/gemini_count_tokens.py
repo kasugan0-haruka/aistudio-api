@@ -80,13 +80,14 @@ async def handle_gemini_count_tokens(
     last_error: Exception | None = None
     max_retries = effective_max_retries()
     for attempt in range(max_retries):
-        attempt_start = time.perf_counter()
         ensured_ctx = await ensure_fn(attempt, model=model_path)  # type: ignore[misc]
         request_ctx = (
             ensured_ctx
             if isinstance(ensured_ctx, SessionContext)
             else request_context_snapshot(client)
         )
+        started_at = time.time()
+        attempt_start = time.perf_counter()
         try:
             count_kwargs: dict[str, object] = {
                 "model": normalized.model,
@@ -138,6 +139,7 @@ async def handle_gemini_count_tokens(
             if await handle_exc_fn(  # type: ignore[misc]
                 exc,
                 attempt=attempt,
+                started_at=started_at,
                 model_path=model_path,
                 normalized_model=normalized.model,
                 request_ctx=request_ctx,

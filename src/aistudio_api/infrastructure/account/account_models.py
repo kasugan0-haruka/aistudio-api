@@ -23,14 +23,19 @@ class AccountMeta:
     tier_probe_version: int = 0
     last_rotated_at: float | None = None
     enabled: bool = True
+    needs_verification: bool = False
+    verification_reason: str | None = None
     group: str = "default"
     notes: str = ""
+    outbound_proxy: str = ""
+    proxy_version: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> AccountMeta:
+        flagged = bool(data.get("needs_verification"))
         raw_enabled = data.get("enabled")
         enabled = True if raw_enabled is None else bool(raw_enabled)
         raw_group = str(data.get("group") or "default").strip()
@@ -54,9 +59,17 @@ class AccountMeta:
             last_rotated_at=float(str(data["last_rotated_at"]))
             if data.get("last_rotated_at") is not None
             else None,
-            enabled=enabled,
+            enabled=enabled and not flagged,
+            needs_verification=flagged,
+            verification_reason=str(
+                data.get("verification_reason") or "账号需要人工验证"
+            )[:500]
+            if flagged
+            else None,
             group=raw_group or "default",
             notes=str(data.get("notes") or ""),
+            outbound_proxy=str(data.get("outbound_proxy") or "").strip(),
+            proxy_version=int(str(data.get("proxy_version") or 0)),
         )
 
 

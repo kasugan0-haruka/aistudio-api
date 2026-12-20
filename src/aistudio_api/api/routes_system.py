@@ -10,6 +10,7 @@ from .routes_metrics import (
     protected_router as metrics_protected_router,
     public_router as metrics_public_router,
 )
+from .routes_pool import router as pool_router
 from .routes_rotation import router as rotation_router
 
 public_router = APIRouter()
@@ -20,6 +21,7 @@ protected_router.include_router(metrics_protected_router)
 protected_router.include_router(rotation_router)
 protected_router.include_router(config_router)
 protected_router.include_router(api_keys_router)
+protected_router.include_router(pool_router)
 
 __all__ = [
     "protected_router",

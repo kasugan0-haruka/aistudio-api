@@ -50,8 +50,8 @@ from aistudio_api.application.retry_context import (
     prepare_content_request,
     record_call_history,
     record_request_rotator_event,
-    request_account,
     request_context_snapshot,
+    track_inflight,
 )
 from aistudio_api.application.retry_executor import handle_attempt_exception
 from aistudio_api.application.structured_antitrunc import (
@@ -324,6 +324,7 @@ def _record_stream_success(
     normalized: NormalizedGeminiRequest | None,
     model_path: str,
     request_ctx: SessionContext | None,
+    started_at: float,
     state: _StreamAttemptState,
     stream_start_time: float,
     record_event: RecordEventFn,
@@ -334,6 +335,7 @@ def _record_stream_success(
         model=target_model,
         request_ctx=request_ctx,
         usage=state.final_usage,
+        started_at=started_at,
         record_event=record_event,
     )
     elapsed_total_ms = (time.perf_counter() - stream_start_time) * 1000
@@ -477,26 +479,31 @@ def build_gemini_streaming_response(
             auth_manager = Auth403RetryManager()
             max_retries = effective_max_retries()
             total_attempts = max_retries + AUTH_403_MAX_RETRIES
+            started_at = time.time()
             ordinary_attempt = 0
 
             for stream_attempt in range(total_attempts):
                 if ordinary_attempt >= max_retries:
                     break
                 state = _StreamAttemptState()
+                request_ctx = None
                 last_stream_error = None
+                started_at = 0.0
                 attempt_start = time.perf_counter()
                 inflight_acc_id: str | None = None
                 try:
                     ensured_ctx = await ensure_fn(stream_attempt, model=model_path)  # type: ignore[misc]
-                    effective_ctx = auth_manager.resolve_pinned_context(client) or (
+                    effective_ctx = auth_manager.resolve_pinned_context(
+                        client, model=normalized.model
+                    ) or (
                         ensured_ctx
                         if isinstance(ensured_ctx, SessionContext)
                         else request_context_snapshot(client)
                     )
                     request_ctx = effective_ctx
-                    _, inflight_acc_id = request_account(request_ctx)
-                    if inflight_acc_id and runtime_state.rotator is not None:
-                        runtime_state.rotator.acquire_inflight(inflight_acc_id)
+                    started_at = time.time()
+                    attempt_start = time.perf_counter()
+                    inflight_acc_id = track_inflight(request_ctx)
                     force_recreate = auth_manager.force_recreate_signer
                     auth_manager.force_recreate_signer = False
                     prepared = await prepare_content_request(
@@ -507,6 +514,8 @@ def build_gemini_streaming_response(
                         ctx=effective_ctx,
                     )
                     request_ctx = prepared.ctx or effective_ctx
+                    if request_ctx is not effective_ctx:
+                        inflight_acc_id = track_inflight(request_ctx, inflight_acc_id)
                     auth_manager.current_prepared = prepared
                     source = client.stream_generate_content(
                         model=normalized.model, prepared=prepared
@@ -577,6 +586,7 @@ def build_gemini_streaming_response(
                         await handle_exc_fn(  # type: ignore[misc]
                             exc,
                             attempt=ordinary_attempt,
+                            started_at=started_at,
                             model_path=model_path,
                             normalized_model=normalized.model,
                             request_ctx=request_ctx,
@@ -602,6 +612,7 @@ def build_gemini_streaming_response(
                 normalized=normalized,
                 model_path=model_path,
                 request_ctx=request_ctx,
+                started_at=started_at,
                 state=state,
                 stream_start_time=stream_start_time,
                 record_event=record_fn,

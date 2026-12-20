@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import secrets
@@ -11,16 +12,30 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aistudio_api.config import resolve_data_dir, settings
 from aistudio_api.infrastructure.account.account_models import AccountMeta
 from aistudio_api.infrastructure.account.account_prober import (
+    _DEFAULT_PROXY,
     probe_account_benefit_tier,
     probe_account_email,
 )
 from aistudio_api.infrastructure.account.benefit_tier import normalize_benefit_tier
-from aistudio_api.infrastructure.account.cookie_codec import parse_cookie_string
+from aistudio_api.infrastructure.account.cookie_codec import (
+    compute_session_anchor,
+    parse_cookie_string,
+)
+from aistudio_api.infrastructure.account.credential_cache import (
+    load_cookies_from_auth_file,
+)
+from aistudio_api.infrastructure.account.proxy_policy import (
+    bind_rule_if_unset,
+    mask_proxy_url,
+    merge_proxy_input,
+    resolve_effective_proxy,
+    validate_proxy_url,
+)
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -109,6 +124,8 @@ def _extract_bundle_items(
                         raw_data.get("auth_user") or raw_data.get("authUser") or "0"
                     ),
                     "tier": raw_data.get("tier") or raw_data.get("g1Tier"),
+                    "outbound_proxy": raw_data.get("outbound_proxy")
+                    or raw_data.get("outboundProxy"),
                 }
             )
     return extracted
@@ -169,6 +186,61 @@ async def _load_bundle_items(
     return items_to_import
 
 
+def _accepts_kwarg(fn: Callable[..., object], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _resolve_import_probe_proxy(
+    *,
+    account_service: AccountService,
+    account_id: str | None = None,
+    email: str | None = None,
+    auth_user: str = "0",
+    outbound_proxy: str | None = None,
+) -> tuple[str | None, str | None]:
+    """校验导入请求的 outbound_proxy，并计算探活请求应使用的 effective proxy。"""
+    existing: AccountMeta | None = None
+    if account_id:
+        with contextlib.suppress(Exception):
+            acc = account_service.get_account(account_id)
+            if isinstance(acc, AccountMeta):
+                existing = acc
+    if existing is None and email:
+        with contextlib.suppress(Exception):
+            accs = account_service.list_accounts()
+            if isinstance(accs, list):
+                existing = next(
+                    (
+                        a
+                        for a in accs
+                        if isinstance(a, AccountMeta)
+                        and a.email == email
+                        and a.auth_user == auth_user
+                    ),
+                    None,
+                )
+    prev_proxy = existing.outbound_proxy if existing is not None else ""
+    normalized_input: str | None = None
+    if outbound_proxy is not None and str(outbound_proxy).strip():
+        normalized_input = merge_proxy_input(outbound_proxy, prev_proxy)
+    stored_candidate = normalized_input or prev_proxy
+    probe_meta = AccountMeta(
+        id=existing.id if existing else "",
+        name="",
+        email=email or (existing.email if existing else None),
+        created_at="",
+        auth_user=auth_user,
+        outbound_proxy=stored_candidate,
+    )
+    return normalized_input, resolve_effective_proxy(probe_meta)
+
+
 async def _probe_missing_account_meta(
     storage_state: dict[str, object],
     *,
@@ -177,6 +249,8 @@ async def _probe_missing_account_meta(
     tier: str | None,
     probe_email: ProbeEmailFn,
     probe_tier: ProbeTierFn,
+    proxy_url: Any = _DEFAULT_PROXY,
+    outbound_proxy_hint: str = "",
 ) -> tuple[str | None, str | None, float | None]:
     detected_email = email
     detected_tier = tier
@@ -192,14 +266,39 @@ async def _probe_missing_account_meta(
             if cookie_dict:
                 if not detected_email:
                     with contextlib.suppress(Exception):
+                        email_kwargs: dict[str, object] = {"auth_user": auth_user}
+                        if proxy_url is not _DEFAULT_PROXY and _accepts_kwarg(
+                            probe_email, "proxy_url"
+                        ):
+                            email_kwargs["proxy_url"] = proxy_url
                         detected_email = await probe_email(
-                            cookie_dict, auth_user=auth_user
+                            cookie_dict, **email_kwargs
                         )
+                eff_tier_proxy = proxy_url
+                if (
+                    detected_email
+                    and not email
+                    and not outbound_proxy_hint
+                ):
+                    temp_meta = AccountMeta(
+                        id="",
+                        name="",
+                        email=detected_email,
+                        created_at="",
+                        auth_user=auth_user,
+                    )
+                    eff_tier_proxy = resolve_effective_proxy(temp_meta)
                 if detected_tier is None:
                     with contextlib.suppress(Exception):
-                        probed = await probe_tier(
-                            cookie_dict, auth_user=auth_user, default=None
-                        )
+                        tier_kwargs: dict[str, object] = {
+                            "auth_user": auth_user,
+                            "default": None,
+                        }
+                        if eff_tier_proxy is not _DEFAULT_PROXY and _accepts_kwarg(
+                            probe_tier, "proxy_url"
+                        ):
+                            tier_kwargs["proxy_url"] = eff_tier_proxy
+                        probed = await probe_tier(cookie_dict, **tier_kwargs)
                         if probed:
                             detected_tier = probed
                             tier_checked_at = time.time()
@@ -213,23 +312,33 @@ async def import_bundle_accounts(
     accounts: Sequence[dict[str, object]] | None = None,
     content: str | None = None,
     file_path: str | None = None,
+    outbound_proxy: str | None = None,
     probe_email: ProbeEmailFn = probe_account_email,
     probe_tier: ProbeTierFn = probe_account_benefit_tier,
 ) -> list[AccountMeta]:
     """校验、探测并批量导入多个账号凭据 Bundle。"""
+    try:
+        validated_default_proxy = (
+            validate_proxy_url(outbound_proxy)
+            if outbound_proxy is not None and str(outbound_proxy).strip()
+            else None
+        )
+    except ValueError as exc:
+        raise AccountImportError(400, str(exc)) from exc
+
     items_to_import = await _load_bundle_items(
         accounts=accounts, content=content, file_path=file_path
     )
 
     had_active_account = account_service.get_active_account() is not None
-    imported_accounts: list[AccountMeta] = []
-    rotator = getattr(runtime_state, "rotator", None)
+    prepared_entries: list[dict[str, Any]] = []
     for idx, item in enumerate(items_to_import):
         raw_cookie_str = str(item.get("cookies") or "")
         if not raw_cookie_str:
             continue
         storage_state = parse_cookie_string(raw_cookie_str)
-        if not storage_state.get("cookies"):
+        raw_cookies_list = storage_state.get("cookies")
+        if not isinstance(raw_cookies_list, list) or not raw_cookies_list:
             continue
 
         acc_name = str(item.get("name") or f"Account {idx + 1}")
@@ -239,6 +348,24 @@ async def import_bundle_accounts(
         acc_tier: str | None = (
             normalize_benefit_tier(str(raw_item_tier)) if raw_item_tier else None
         )
+        raw_item_proxy = (
+            item.get("outbound_proxy")
+            or item.get("outboundProxy")
+            or validated_default_proxy
+        )
+        item_proxy_str = (
+            str(raw_item_proxy).strip() if raw_item_proxy is not None else None
+        )
+        try:
+            normalized_proxy, probe_proxy = _resolve_import_probe_proxy(
+                account_service=account_service,
+                email=acc_email,
+                auth_user=acc_auth_user,
+                outbound_proxy=item_proxy_str,
+            )
+        except ValueError as exc:
+            raise AccountImportError(400, str(exc)) from exc
+
         acc_email, acc_tier, acc_tier_checked_at = await _probe_missing_account_meta(
             storage_state,
             auth_user=acc_auth_user,
@@ -246,21 +373,168 @@ async def import_bundle_accounts(
             tier=acc_tier,
             probe_email=probe_email,
             probe_tier=probe_tier,
+            proxy_url=probe_proxy,
+            outbound_proxy_hint=normalized_proxy or "",
         )
-        cid = f"cookie_{secrets.token_hex(4)}"
+        cdict = {
+            str(c.get("name") or ""): str(c.get("value") or "")
+            for c in raw_cookies_list
+            if isinstance(c, dict) and c.get("name")
+        }
+        prepared_entries.append(
+            {
+                "name": acc_name,
+                "email": acc_email,
+                "storage_state": storage_state,
+                "auth_user": acc_auth_user,
+                "cookie_id": f"cookie_{secrets.token_hex(4)}",
+                "tier": acc_tier,
+                "tier_checked_at": acc_tier_checked_at,
+                "normalized_proxy": normalized_proxy,
+                "anchor": compute_session_anchor(cdict),
+            }
+        )
 
-        account = account_service.save_account_from_cookies(
-            name=acc_name,
-            email=acc_email,
-            storage_state=storage_state,
-            auth_user=acc_auth_user,
-            cookie_id=cid,
-            tier=acc_tier,
-            tier_checked_at=acc_tier_checked_at,
+    # 写入磁盘前预检所有共享同一登录会话锚点的子账号与存量账号生效出站代理一致性，保证冲突时零部分落盘
+    try:
+        from aistudio_api.infrastructure.config import (
+            get_configured_account_proxy_rules,
         )
+
+        rules = get_configured_account_proxy_rules()
+    except Exception:
+        rules = {}
+
+    existing_list: list[AccountMeta] = []
+    with contextlib.suppress(Exception):
+        raw_existing = account_service.list_accounts()
+        if isinstance(raw_existing, list):
+            existing_list = [a for a in raw_existing if isinstance(a, AccountMeta)]
+    existing_by_email_u = {
+        ((a.email or "").strip().lower(), str(a.auth_user or "0")): a
+        for a in existing_list
+        if a.email
+    }
+
+    by_anchor: dict[str, list[dict[str, Any]]] = {}
+    for entry in prepared_entries:
+        anc = str(entry.get("anchor") or "")
+        if anc:
+            by_anchor.setdefault(anc, []).append(entry)
+
+    for anc, group_entries in by_anchor.items():
+        same_anchor_existing: list[AccountMeta] = []
+        get_path_fn = getattr(account_service, "get_account_auth_path", None)
+        if callable(get_path_fn):
+            for ex in existing_list:
+                apath = get_path_fn(ex.id)
+                if (
+                    isinstance(apath, Path)
+                    and compute_session_anchor(load_cookies_from_auth_file(apath))
+                    == anc
+                ):
+                    same_anchor_existing.append(ex)
+
+        # 若同组无显式冲突，允许将单一规则/既有显式代理统一传播给同锚点未显式指定代理的兄弟
+        explicit_candidates: set[str] = set()
+        has_explicit_per_item = False
+        for entry in group_entries:
+            norm_px = entry["normalized_proxy"]
+            em_key = str(entry["email"] or "").strip().lower()
+            u_idx = str(entry["auth_user"])
+            matched_ex = existing_by_email_u.get((em_key, u_idx)) if em_key else None
+            if norm_px is not None and str(norm_px).strip():
+                has_explicit_per_item = True
+                explicit_candidates.add(str(norm_px))
+            elif matched_ex is not None and (matched_ex.outbound_proxy or "").strip():
+                explicit_candidates.add(validate_proxy_url(matched_ex.outbound_proxy))
+            elif em_key and em_key in rules and rules[em_key].get("outbound_proxy"):
+                explicit_candidates.add(
+                    validate_proxy_url(rules[em_key]["outbound_proxy"])
+                )
+        for ex in same_anchor_existing:
+            if (ex.outbound_proxy or "").strip():
+                explicit_candidates.add(validate_proxy_url(ex.outbound_proxy))
+
+        if len(explicit_candidates) > 1:
+            masked_list = ", ".join(
+                sorted(mask_proxy_url(px) or "direct" for px in explicit_candidates)
+            )
+            raise AccountImportError(
+                400,
+                f"同一登录会话的子账号命中了多个冲突的出站代理 ({masked_list})；"
+                "共享同一浏览器会话的多登账号必须使用相同的出站代理",
+            )
+        if len(explicit_candidates) == 1 and not has_explicit_per_item:
+            unified_px = next(iter(explicit_candidates))
+            for entry in group_entries:
+                if entry["normalized_proxy"] is None:
+                    entry["normalized_proxy"] = unified_px
+
+        overwritten_ids: set[str] = set()
+        eff_set: set[str | None] = set()
+        for entry in group_entries:
+            em_key = str(entry["email"] or "").strip().lower()
+            u_idx = str(entry["auth_user"])
+            matched_ex = existing_by_email_u.get((em_key, u_idx)) if em_key else None
+            if matched_ex is not None:
+                overwritten_ids.add(matched_ex.id)
+            prev_proxy = matched_ex.outbound_proxy if matched_ex is not None else ""
+            norm_px = entry["normalized_proxy"]
+            if norm_px is not None and str(norm_px).strip():
+                sim_px = merge_proxy_input(str(norm_px), prev_proxy)
+            elif prev_proxy:
+                sim_px = prev_proxy
+            elif em_key and em_key in rules and rules[em_key].get("outbound_proxy"):
+                sim_px = validate_proxy_url(rules[em_key]["outbound_proxy"])
+            else:
+                sim_px = ""
+            sim_meta = AccountMeta(
+                id=matched_ex.id if matched_ex is not None else "",
+                name="",
+                email=entry["email"],
+                created_at="",
+                auth_user=u_idx,
+                outbound_proxy=sim_px,
+            )
+            eff_set.add(resolve_effective_proxy(sim_meta, rules=rules))
+        for ex in same_anchor_existing:
+            if ex.id not in overwritten_ids:
+                eff_set.add(resolve_effective_proxy(ex, rules=rules))
+        if len(eff_set) > 1:
+            masked_eff = ", ".join(
+                sorted(mask_proxy_url(px) or "direct" for px in eff_set)
+            )
+            raise AccountImportError(
+                400,
+                f"同源登录会话的子账号解析到冲突的出站代理 ({masked_eff})；"
+                "共享同一浏览器会话的多登账号必须使用相同的出站代理",
+            )
+
+    imported_accounts: list[AccountMeta] = []
+    rotator = getattr(runtime_state, "rotator", None)
+    for entry in prepared_entries:
+        try:
+            save_kwargs: dict[str, object] = {
+                "name": entry["name"],
+                "email": entry["email"],
+                "storage_state": entry["storage_state"],
+                "auth_user": entry["auth_user"],
+                "cookie_id": entry["cookie_id"],
+                "tier": entry["tier"],
+                "tier_checked_at": entry["tier_checked_at"],
+            }
+            if entry["normalized_proxy"] is not None:
+                save_kwargs["outbound_proxy"] = entry["normalized_proxy"]
+            account = account_service.save_account_from_cookies(**save_kwargs)  # type: ignore[arg-type]
+            if isinstance(account, AccountMeta):
+                with contextlib.suppress(Exception):
+                    bind_rule_if_unset(account_service, account)
+        except ValueError as exc:
+            raise AccountImportError(400, str(exc)) from exc
         if rotator:
             rotator.add_account(account.id)
-            rotator.clear_cooldown(account.id)
+            rotator.clear_session_expired(account.id)
         imported_accounts.append(account)
 
     active_account = account_service.get_active_account()
@@ -292,6 +566,7 @@ async def import_single_cookies(
     account_id: str | None = None,
     auth_user: str = "0",
     tier: str | None = None,
+    outbound_proxy: str | None = None,
     probe_email: ProbeEmailFn = probe_account_email,
     probe_tier: ProbeTierFn = probe_account_benefit_tier,
 ) -> SingleCookieImportResult:
@@ -299,10 +574,13 @@ async def import_single_cookies(
     effective_auth_user = auth_user
     effective_tier = tier
     effective_email = email
+    effective_proxy = outbound_proxy
     raw_text = cookies.strip()
     if raw_text.startswith(("{", "[")):
-        with contextlib.suppress(Exception):
-            parsed_json = json.loads(raw_text)
+        with contextlib.suppress(AccountImportError):
+            parsed_json: object = None
+            with contextlib.suppress(Exception):
+                parsed_json = json.loads(raw_text)
             bundle_list: list[object] | None = None
             if (
                 isinstance(parsed_json, dict)
@@ -336,6 +614,9 @@ async def import_single_cookies(
                             if (a.get("tier") or a.get("g1Tier"))
                             else None
                         ),
+                        "outbound_proxy": a.get("outbound_proxy")
+                        or a.get("outboundProxy")
+                        or effective_proxy,
                     }
                     for a in bundle_list
                     if isinstance(a, dict) and a.get("cookies")
@@ -344,6 +625,7 @@ async def import_single_cookies(
                     account_service=account_service,
                     runtime_state=runtime_state,
                     accounts=normalized_items,
+                    outbound_proxy=effective_proxy,
                     probe_email=probe_email,
                     probe_tier=probe_tier,
                 )
@@ -363,6 +645,22 @@ async def import_single_cookies(
                     effective_tier = normalize_benefit_tier(str(raw_json_tier))
                 if "email" in parsed_json and not effective_email:
                     effective_email = str(parsed_json["email"])
+                raw_json_proxy = parsed_json.get("outbound_proxy") or parsed_json.get(
+                    "outboundProxy"
+                )
+                if raw_json_proxy and not effective_proxy:
+                    effective_proxy = str(raw_json_proxy)
+
+    try:
+        normalized_proxy, probe_proxy = _resolve_import_probe_proxy(
+            account_service=account_service,
+            account_id=account_id,
+            email=effective_email,
+            auth_user=effective_auth_user or "0",
+            outbound_proxy=effective_proxy,
+        )
+    except ValueError as exc:
+        raise AccountImportError(400, str(exc)) from exc
 
     had_active_account = account_service.get_active_account() is not None
     storage_state = parse_cookie_string(cookies)
@@ -390,21 +688,32 @@ async def import_single_cookies(
         tier=init_tier,
         probe_email=probe_email,
         probe_tier=probe_tier,
+        proxy_url=probe_proxy,
+        outbound_proxy_hint=normalized_proxy or "",
     )
-    account = account_service.save_account_from_cookies(
-        name=acc_name,
-        email=detected_email,
-        storage_state=storage_state,
-        account_id=account_id,
-        auth_user=effective_auth_user or "0",
-        cookie_id=cid,
-        tier=detected_tier,
-        tier_checked_at=tier_checked_at,
-    )
+    try:
+        save_kwargs: dict[str, object] = {
+            "name": acc_name,
+            "email": detected_email,
+            "storage_state": storage_state,
+            "account_id": account_id,
+            "auth_user": effective_auth_user or "0",
+            "cookie_id": cid,
+            "tier": detected_tier,
+            "tier_checked_at": tier_checked_at,
+        }
+        if normalized_proxy is not None:
+            save_kwargs["outbound_proxy"] = normalized_proxy
+        account = account_service.save_account_from_cookies(**save_kwargs)  # type: ignore[arg-type]
+        if isinstance(account, AccountMeta):
+            with contextlib.suppress(Exception):
+                bind_rule_if_unset(account_service, account)
+    except ValueError as exc:
+        raise AccountImportError(400, str(exc)) from exc
     rotator = getattr(runtime_state, "rotator", None)
     if rotator:
         rotator.add_account(account.id)
-        rotator.clear_cooldown(account.id)
+        rotator.clear_session_expired(account.id)
     client_obj = getattr(runtime_state, "client", None)
     gateway_session = client_obj.session if client_obj is not None else None
     active_acc = account_service.get_active_account()
@@ -428,6 +737,7 @@ async def probe_and_import_accounts(
     runtime_state: object,
     cookies: str,
     name_prefix: str | None = None,
+    outbound_proxy: str | None = None,
 ) -> list[AccountMeta]:
     """探测 Cookie 中的多个已登录账号并批量导入。"""
     from aistudio_api.infrastructure.account.account_prober import (
@@ -437,25 +747,54 @@ async def probe_and_import_accounts(
         parse_cookie_string as parse_cookies,
     )
 
+    try:
+        normalized_proxy = (
+            validate_proxy_url(outbound_proxy)
+            if outbound_proxy is not None and str(outbound_proxy).strip()
+            else None
+        )
+    except ValueError as exc:
+        raise AccountImportError(400, str(exc)) from exc
+
     had_active_account = account_service.get_active_account() is not None
-    probed = await probe_google_accounts_infinite(cookies)
+    if normalized_proxy is not None:
+        probe_eff_proxy = resolve_effective_proxy(
+            AccountMeta(
+                id="",
+                name="",
+                email=None,
+                created_at="",
+                outbound_proxy=normalized_proxy,
+            )
+        )
+        probed = await probe_google_accounts_infinite(
+            cookies, proxy_url=probe_eff_proxy
+        )
+    else:
+        probed = await probe_google_accounts_infinite(cookies)
     if not probed:
         raise AccountImportError(400, "未探测到有效已登录 Google 账号")
 
     storage_state = parse_cookies(cookies)
     prefix = name_prefix.strip() if name_prefix else "Google Account"
     cid = f"cookie_{secrets.token_hex(4)}"
-    metas = account_service.batch_import_accounts(
-        probed_list=probed,
-        storage_state=storage_state,
-        prefix=prefix,
-        cookie_id=cid,
-    )
+    try:
+        batch_kwargs: dict[str, object] = {
+            "probed_list": probed,
+            "storage_state": storage_state,
+            "prefix": prefix,
+            "cookie_id": cid,
+        }
+        if normalized_proxy is not None:
+            batch_kwargs["outbound_proxy"] = normalized_proxy
+        metas = account_service.batch_import_accounts(**batch_kwargs)  # type: ignore[arg-type]
+    except ValueError as exc:
+        raise AccountImportError(400, str(exc)) from exc
     rotator = getattr(runtime_state, "rotator", None)
     if rotator:
         for meta in metas:
             rotator.add_account(meta.id)
-            rotator.clear_cooldown(meta.id)
+            rotator.clear_session_expired(meta.id)
 
     client_obj = getattr(runtime_state, "client", None)
     active_account = account_service.get_active_account()

@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 import httpx
 
-from aistudio_api.config import settings
 from aistudio_api.infrastructure.account import (
     account_prober,
-    cookie_codec,
     credential_cache,
+)
+from aistudio_api.infrastructure.account.proxy_policy import (
+    bind_rule_if_unset,
+    resolve_effective_proxy,
 )
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -21,6 +24,7 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 if TYPE_CHECKING:
     from aistudio_api.application.account_rotator import AccountRotator
     from aistudio_api.application.account_service import AccountService
+    from aistudio_api.infrastructure.account.account_models import AccountMeta
     from aistudio_api.infrastructure.account.account_store import AccountStore
     from aistudio_api.infrastructure.gateway.client import AIStudioClient
 
@@ -56,12 +60,27 @@ async def auto_refresh_tiers(
     updated_count = 0
     checked_count = 0
     sem = asyncio.Semaphore(4)
+    clients_by_proxy: dict[str | None, httpx.AsyncClient] = {}
 
-    async with httpx.AsyncClient(
-        timeout=8.0, proxy=settings.proxy_url, follow_redirects=True, http2=True
-    ) as probe_client:
+    def _get_probe_client(eff_proxy: str | None) -> httpx.AsyncClient:
+        existing = clients_by_proxy.get(eff_proxy)
+        if existing is None or existing.is_closed:
+            existing = httpx.AsyncClient(
+                timeout=8.0,
+                proxy=eff_proxy,
+                follow_redirects=True,
+                http2=True,
+                trust_env=False,
+            )
+            clients_by_proxy[eff_proxy] = existing
+        return existing
 
-        async def _check_one(a) -> None:
+    try:
+        # 预先按当前各账号的生效出站代理分组创建隔离连接池
+        for acc in accounts_to_check:
+            _get_probe_client(resolve_effective_proxy(acc))
+
+        async def _check_one(a: AccountMeta) -> None:
             nonlocal checked_count, updated_count, upgraded_count
             apath = account_store.get_auth_path(a.id)
             if not apath:
@@ -71,18 +90,35 @@ async def auto_refresh_tiers(
                     cdict = credential_cache.load_cookies_from_auth_file(apath)
                     if not cdict:
                         return
-                    if not a.email:
+                    cur_acc = account_store.get_account(a.id) or a
+                    probe_client = _get_probe_client(resolve_effective_proxy(cur_acc))
+                    if not cur_acc.email:
                         em = await account_prober.probe_account_email(
                             cdict,
-                            auth_user=a.auth_user or "0",
+                            auth_user=cur_acc.auth_user or "0",
                             client=probe_client,
                         )
                         if em:
                             account_store.update_account_email(a.id, em)
-                    old_tier = a.tier or "Free"
+                            cur_acc = account_store.get_account(a.id) or cur_acc
+                            was_ver = cur_acc.proxy_version
+                            bind_rule_if_unset(account_store, cur_acc)
+                            cur_acc = account_store.get_account(a.id) or cur_acc
+                            probe_client = _get_probe_client(
+                                resolve_effective_proxy(cur_acc)
+                            )
+                            if (
+                                cur_acc.proxy_version != was_ver
+                                and client is not None
+                                and client.session is not None
+                            ):
+                                active_now = account_store.get_active_account()
+                                if active_now is not None and active_now.id == a.id:
+                                    await client.session.switch_auth(str(apath))
+                    old_tier = cur_acc.tier or "Free"
                     probed_tier = await account_prober.probe_account_benefit_tier(
                         cdict,
-                        auth_user=a.auth_user or "0",
+                        auth_user=cur_acc.auth_user or "0",
                         client=probe_client,
                         default=None,
                     )
@@ -90,7 +126,7 @@ async def auto_refresh_tiers(
                         logger.debug(
                             "账号 %s (u/%s) 订阅等级探测未成功，保留原等级 %s",
                             a.id,
-                            a.auth_user,
+                            cur_acc.auth_user,
                             old_tier,
                         )
                         return
@@ -121,7 +157,7 @@ async def auto_refresh_tiers(
                         logger.info(
                             "账号订阅等级更新: id=%s (u/%s) %s -> %s",
                             a.id,
-                            a.auth_user,
+                            cur_acc.auth_user,
                             old_tier,
                             resolved_tier,
                         )
@@ -129,6 +165,11 @@ async def auto_refresh_tiers(
                     logger.debug("账号 %s 订阅检测失败: %s", a.id, e)
 
         await asyncio.gather(*(_check_one(a) for a in accounts_to_check))
+    finally:
+        for cli in clients_by_proxy.values():
+            if not cli.is_closed:
+                with contextlib.suppress(Exception):
+                    await cli.aclose()
 
     logger.info(
         "账号校验完成: 已检测=%d, 等级变更=%d, 付费升级=%d",
@@ -151,92 +192,8 @@ async def cookie_rotation_loop(
     *,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
-    """后台定时轮换账号滚动 Cookie (__Secure-1PSIDTS / SIDCC)，间隔 7 分钟。"""
-    await sleep_fn(5.0)
-    while True:
-        try:
-            now_ts = time.time()
-            seen_anchors: set[tuple[str, str]] = set()
-            accounts = account_store.list_accounts()
-            async with httpx.AsyncClient(
-                timeout=15.0, proxy=settings.proxy_url, follow_redirects=False
-            ) as rot_client:
-                for acc in accounts:
-                    if not acc.enabled:
-                        continue
-                    st = rotator.get_account_stats(acc.id)
-                    if st and st.session_expired:
-                        continue
-                    last_rot = acc.last_rotated_at or 0.0
-                    if last_rot and (now_ts - last_rot < 420.0):
-                        continue
-                    apath = account_store.get_auth_path(acc.id)
-                    if not apath:
-                        continue
-                    cdict = credential_cache.load_cookies_from_auth_file(apath)
-                    if not cdict:
-                        continue
-                    cookie_id = acc.cookie_id or ""
-                    anchor = cookie_codec.compute_session_anchor(cdict)
-                    if anchor:
-                        session_key = (anchor, cookie_id)
-                        if session_key in seen_anchors:
-                            continue
-                        seen_anchors.add(session_key)
-                    before_ts = cdict.get("__Secure-1PSIDTS", "")
-                    rot_res = await account_service.rotate_account_cookies(
-                        acc.id,
-                        client.session,
-                        client=rot_client,
-                        respect_backoff=True,
-                    )
-                    if rot_res.get(
-                        "stale"
-                    ) is True or not account_service.is_cookie_generation_current(
-                        acc.id, cookie_id
-                    ):
-                        continue
-                    status_code = rot_res.get("status", 0)
-                    if (
-                        status_code == 429
-                        or rot_res.get("skipped") == "rate_limit_backoff"
-                    ):
-                        continue
-                    if status_code == 401:
-                        alive, _ = await account_prober.probe_aistudio_session(
-                            cdict, client=rot_client
-                        )
-                        if not account_service.is_cookie_generation_current(
-                            acc.id, cookie_id
-                        ):
-                            continue
-                        if not alive:
-                            rotator.record_session_expired(acc.id)
-                        continue
-                    new_cdict = rot_res.get("cookies")
-                    after_ts = (
-                        new_cdict.get("__Secure-1PSIDTS", "")
-                        if isinstance(new_cdict, dict)
-                        else ""
-                    )
-                    if (
-                        status_code == 200
-                        and before_ts
-                        and after_ts
-                        and before_ts == after_ts
-                    ):
-                        alive, _ = await account_prober.probe_aistudio_session(
-                            new_cdict if isinstance(new_cdict, dict) else cdict,
-                            client=rot_client,
-                        )
-                        if not account_service.is_cookie_generation_current(
-                            acc.id, cookie_id
-                        ):
-                            continue
-                        if not alive:
-                            rotator.record_session_expired(acc.id)
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            logger.debug("后台 Cookie 轮换巡检异常: %s", e)
-        await sleep_fn(60.0)
+    """兼容委托至统一的空闲门控后台保活循环 `cookie_keepalive.keepalive_loop`。"""
+    _ = (account_service, rotator, client)
+    from aistudio_api.application.cookie_keepalive import keepalive_loop
+
+    await keepalive_loop(account_store=account_store, sleep_fn=sleep_fn)

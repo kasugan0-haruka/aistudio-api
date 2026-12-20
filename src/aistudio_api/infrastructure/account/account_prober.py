@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aistudio_api.infrastructure.account.benefit_tier import (
     parse_benefit_tier_response,
@@ -15,6 +15,10 @@ from aistudio_api.infrastructure.account.cookie_codec import (
     filter_minimal_cookies,
     parse_raw_cookies,
 )
+from aistudio_api.infrastructure.account.proxy_policy import (
+    resolve_effective_proxy,
+    validate_proxy_url,
+)
 from aistudio_api.infrastructure.utils.common import mask_email
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -22,6 +26,22 @@ if TYPE_CHECKING:
     import httpx
 
 logger = get_logger("account_prober")
+
+_DEFAULT_PROXY: Any = object()
+
+
+def _resolve_probe_proxy(proxy_url: object = _DEFAULT_PROXY) -> str | None:
+    """Resolve optional proxy_url where omitted falls back to settings.proxy_url and None/'direct' means direct."""
+    if proxy_url is _DEFAULT_PROXY:
+        return resolve_effective_proxy(None)
+    if proxy_url is None:
+        return None
+    raw = str(proxy_url).strip()
+    if not raw:
+        return resolve_effective_proxy(None)
+    if raw.lower() == "direct":
+        return None
+    return validate_proxy_url(raw)
 
 
 def parse_emails_from_ogs_html(
@@ -50,6 +70,7 @@ async def probe_account_emails_map(
     auth_user: str = "0",
     *,
     client: httpx.AsyncClient | None = None,
+    proxy_url: str | None = _DEFAULT_PROXY,
 ) -> dict[str, str]:
     """通过 Google OneGoogleWidget / AI Studio 页面探测全部已登录子账号的邮箱映射。"""
     cookie_dict = (
@@ -62,8 +83,6 @@ async def probe_account_emails_map(
         return {}
 
     import httpx
-
-    from aistudio_api.config import settings
 
     u_index = str(auth_user or "0")
     cookie_header = "; ".join(f"{k}={v}" for k, v in cookie_dict.items())
@@ -92,8 +111,12 @@ async def probe_account_emails_map(
     try:
         if client is not None:
             return await _do_fetch(client)
+        eff_proxy = _resolve_probe_proxy(proxy_url)
         async with httpx.AsyncClient(
-            timeout=8.0, proxy=settings.proxy_url, follow_redirects=True
+            timeout=8.0,
+            proxy=eff_proxy,
+            follow_redirects=True,
+            trust_env=False,
         ) as new_client:
             return await _do_fetch(new_client)
     except Exception as e:
@@ -106,17 +129,18 @@ async def probe_account_email(
     auth_user: str = "0",
     *,
     client: httpx.AsyncClient | None = None,
+    proxy_url: str | None = _DEFAULT_PROXY,
 ) -> str | None:
     """探测单个指定 auth_user 的登录邮箱。"""
     u_index = str(auth_user or "0")
     emails_map = await probe_account_emails_map(
-        raw_or_dict, auth_user=u_index, client=client
+        raw_or_dict, auth_user=u_index, client=client, proxy_url=proxy_url
     )
     if u_index in emails_map:
         return emails_map[u_index]
     if u_index != "0":
         root_map = await probe_account_emails_map(
-            raw_or_dict, auth_user="0", client=client
+            raw_or_dict, auth_user="0", client=client, proxy_url=proxy_url
         )
         if u_index in root_map:
             return root_map[u_index]
@@ -129,6 +153,7 @@ async def probe_account_benefit_tier(
     *,
     client: httpx.AsyncClient | None = None,
     default: str | None = "Free",
+    proxy_url: str | None = _DEFAULT_PROXY,
 ) -> str | None:
     """通过 GetAiStudioBenefitTier RPC 探测指定子账号的订阅权益等级。"""
     cookie_dict = (
@@ -141,8 +166,6 @@ async def probe_account_benefit_tier(
         return default
 
     import httpx
-
-    from aistudio_api.config import settings
 
     u_index = str(auth_user or "0")
     rpc_cookies = filter_minimal_cookies(cookie_dict) or cookie_dict
@@ -164,8 +187,12 @@ async def probe_account_benefit_tier(
                 resp.text[:160],
             )
             return default
+        eff_proxy = _resolve_probe_proxy(proxy_url)
         async with httpx.AsyncClient(
-            timeout=10.0, proxy=settings.proxy_url, http2=True
+            timeout=10.0,
+            proxy=eff_proxy,
+            http2=True,
+            trust_env=False,
         ) as new_cli:
             resp = await new_cli.post(tier_url, headers=headers, content="[]")
             if resp.status_code == 200:
@@ -186,6 +213,7 @@ async def probe_aistudio_session(
     *,
     client: httpx.AsyncClient | None = None,
     user_agent: str | None = None,
+    proxy_url: str | None = _DEFAULT_PROXY,
 ) -> tuple[bool, str]:
     """探测 AI Studio 登录会话是否仍然存活。
 
@@ -205,8 +233,6 @@ async def probe_aistudio_session(
         return False, "no_cookies"
 
     import httpx
-
-    from aistudio_api.config import settings
 
     cookie_header = "; ".join(f"{k}={v}" for k, v in min_cookies.items())
     headers = {
@@ -234,12 +260,19 @@ async def probe_aistudio_session(
     try:
         if client is not None:
             return await _do_probe(client)
+        eff_proxy = _resolve_probe_proxy(proxy_url)
         async with httpx.AsyncClient(
-            timeout=10.0, proxy=settings.proxy_url, follow_redirects=False
+            timeout=10.0,
+            proxy=eff_proxy,
+            follow_redirects=False,
+            trust_env=False,
         ) as new_client:
             return await _do_probe(new_client)
     except Exception as e:
         return True, f"probe_error:{e}"
+
+
+probe_session_validity = probe_aistudio_session
 
 
 async def rotate_google_cookies(
@@ -248,6 +281,7 @@ async def rotate_google_cookies(
     client: httpx.AsyncClient | None = None,
     user_agent: str | None = None,
     timeout: float = 15.0,
+    proxy_url: str | None = _DEFAULT_PROXY,
 ) -> dict[str, object]:
     """调用 accounts.google.com/RotateCookies 刷新短效滚动凭据 (__Secure-1PSIDTS / SIDCC)。
 
@@ -271,13 +305,12 @@ async def rotate_google_cookies(
 
     import httpx
 
-    from aistudio_api.config import settings
-
     rotate_cookies_map = filter_minimal_cookies(cookies, include_account_host=True)
     cookie_header = "; ".join(f"{k}={v}" for k, v in rotate_cookies_map.items())
     if not cookie_header:
         return {"ok": False, "status": 0, "updated": []}
 
+    initial_cdict = dict(cookies)
     effective_ua = user_agent or DEFAULT_BROWSER_USER_AGENT
     headers = {
         "Cookie": cookie_header,
@@ -296,17 +329,24 @@ async def rotate_google_cookies(
         )
         set_cookies = resp.headers.get_list("set-cookie")
         updated = apply_set_cookies(cookies, set_cookies)
+        changed_cookies = {
+            k: v for k, v in cookies.items() if v and initial_cdict.get(k) != v
+        }
         return {
             "ok": resp.status_code == 200,
             "status": resp.status_code,
             "updated": updated,
+            "changed_cookies": changed_cookies,
         }
 
     try:
         if client is not None:
             return await _do_rotate(client)
+        eff_proxy = _resolve_probe_proxy(proxy_url)
         async with httpx.AsyncClient(
-            timeout=timeout, proxy=settings.proxy_url
+            timeout=timeout,
+            proxy=eff_proxy,
+            trust_env=False,
         ) as new_client:
             return await _do_rotate(new_client)
     except Exception as e:
@@ -318,6 +358,7 @@ async def probe_google_accounts_infinite(
     raw_or_dict: object,
     *,
     max_fails_in_a_row: int = 1,
+    proxy_url: str | None = _DEFAULT_PROXY,
 ) -> list[dict[str, object]]:
     """一路向下探测多账号登录索引（u/0, u/1, u/2...），直到探测失败为止。
 
@@ -332,14 +373,16 @@ async def probe_google_accounts_infinite(
 
     import httpx
 
-    from aistudio_api.config import settings
-
     valid_accounts: list[dict[str, object]] = []
 
     auth_user_idx = 0
     consecutive_failures = 0
+    eff_proxy = _resolve_probe_proxy(proxy_url)
     async with httpx.AsyncClient(
-        timeout=10.0, proxy=settings.proxy_url, http2=True
+        timeout=10.0,
+        proxy=eff_proxy,
+        http2=True,
+        trust_env=False,
     ) as client:
         emails_map = await probe_account_emails_map(
             cookie_dict, auth_user="0", client=client

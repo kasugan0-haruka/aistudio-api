@@ -109,6 +109,52 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
         set_dump_dir(
             str(raw_logging["dump_dir"]) if "dump_dir" in raw_logging else None
         )
+    from dataclasses import replace
+
+    from aistudio_api.api.state import runtime_state
+    from aistudio_api.application import cookie_keepalive
+    from aistudio_api.infrastructure.account import extension_bridge
+    from aistudio_api.infrastructure.account.proxy_policy import (
+        resolve_effective_proxy,
+    )
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    model_discovery.invalidate_cache()
+    account_svc = runtime_state.account_service
+    client = runtime_state.client
+    if client is not None and client.session is not None:
+        active_acc = (
+            account_svc.get_active_account() if account_svc is not None else None
+        )
+        active_ctx = client.session.active_context
+        if active_acc is not None:
+            new_proxy = resolve_effective_proxy(active_acc)
+            if active_ctx is not None and active_ctx.proxy_url != new_proxy:
+                auth_path = (
+                    account_svc.get_account_auth_path(active_acc.id)
+                    if account_svc is not None
+                    else None
+                )
+                if auth_path is not None and auth_path.is_file():
+                    refreshed_ctx = await client.session.transition_to_account(
+                        str(auth_path), force_refresh=True
+                    )
+                    refreshed_ctx.account_id = active_acc.id
+                    refreshed_ctx.proxy_url = new_proxy
+                    refreshed_ctx.proxy_version = active_acc.proxy_version
+                else:
+                    client.session.set_ready_context(
+                        replace(active_ctx, proxy_url=new_proxy)
+                    )
+        elif active_ctx is not None and not active_ctx.account_id:
+            new_proxy = resolve_effective_proxy(None)
+            if active_ctx.proxy_url != new_proxy:
+                client.session.set_ready_context(
+                    replace(active_ctx, proxy_url=new_proxy)
+                )
+
+    cookie_keepalive.notify_config_changed()
+    extension_bridge.notify_config_changed()
     logger.info("已更新并重载 config.yaml")
     return {"ok": True, "message": "配置已保存并重载"}
 

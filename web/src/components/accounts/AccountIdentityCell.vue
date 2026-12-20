@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import type { AccountWithStats } from '@/types/accounts.ts'
-import { Edit2, Tag, Check } from 'lucide-vue-next'
+import { Edit2, Tag, Check, Globe } from 'lucide-vue-next'
 import { tierBadgeClass } from '@/utils/tier.ts'
 
 const props = defineProps<{
@@ -23,6 +23,34 @@ const editingGroup = ref(false)
 const groupInput = ref('')
 
 const accountTier = computed(() => props.account.tier || 'Free')
+
+const proxyBadge = computed(() => {
+  const explicit = (props.account.outbound_proxy || '').trim()
+  if (explicit) {
+    const isDirect = explicit.toLowerCase() === 'direct'
+    return {
+      label: isDirect ? 'direct' : explicit,
+      isDirect,
+      isRule: false,
+      title: isDirect
+        ? '独立出站代理: direct (显式直连，点击编辑)'
+        : `独立出站代理: ${explicit} (点击编辑)`,
+    }
+  }
+  if (props.account.proxy_source === 'rule') {
+    const ruleEff = (props.account.effective_proxy || '').trim()
+    const isDirect = !ruleEff
+    return {
+      label: isDirect ? 'direct' : ruleEff,
+      isDirect,
+      isRule: true,
+      title: isDirect
+        ? '邮箱规则绑定代理: direct (显式直连，点击编辑覆盖)'
+        : `邮箱规则绑定代理: ${ruleEff} (点击编辑覆盖)`,
+    }
+  }
+  return null
+})
 
 function startEditGroup() {
   groupInput.value = props.account.group || 'default'
@@ -46,10 +74,10 @@ function submitGroup() {
       type="button"
       role="switch"
       :aria-checked="isEnabled"
-      :disabled="togglingEnabled"
+      :disabled="togglingEnabled || account.needs_verification"
       class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
       :class="[isEnabled ? 'bg-emerald-500' : 'bg-gray-300', { 'opacity-50 cursor-wait': togglingEnabled }]"
-      title="启用或禁用此账号参与调度"
+      :title="account.needs_verification ? '请先完成人工验证' : '启用或禁用此账号参与调度'"
       @click="emit('toggleEnabled')"
     >
       <span
@@ -119,6 +147,23 @@ function submitGroup() {
         <span>{{ account.group || 'default' }}</span>
       </button>
     </div>
+
+    <!-- Dedicated / Rule-bound Outbound Proxy Badge -->
+    <button
+      v-if="proxyBadge"
+      type="button"
+      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-medium shrink-0 max-w-[170px] transition-colors cursor-pointer border"
+      :class="
+        proxyBadge.isDirect
+          ? 'text-teal-700 bg-teal-50 hover:bg-teal-100/80 border-teal-200/80'
+          : 'text-indigo-700 bg-indigo-50 hover:bg-indigo-100/80 border-indigo-200/80'
+      "
+      :title="proxyBadge.title"
+      @click="emit('editName')"
+    >
+      <Globe class="w-2.5 h-2.5 shrink-0 opacity-80" />
+      <span class="truncate">{{ proxyBadge.label }}</span>
+    </button>
 
     <!-- Account Name & Memo -->
     <div class="truncate">

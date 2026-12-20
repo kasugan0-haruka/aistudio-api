@@ -12,6 +12,14 @@ from pathlib import Path
 from aistudio_api.config import settings
 
 _NOEXEC_PATH_PREFIXES = ("/sdcard/", "/storage/", "/mnt/sdcard/", "/mnt/user/")
+_STRIPPED_PROXY_ENV_KEYS = frozenset(
+    {
+        "aistudio_proxy",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    }
+)
 
 
 def _repo_root() -> Path:
@@ -190,17 +198,6 @@ def resolve_state_dir(root_dir: Path | None = None) -> Path:
 def build_signer_command(bin_path: Path, state_dir: Path) -> list[str]:
     """Construct CLI arguments for launching the local waa-signer IPC binary."""
     cmd = [str(bin_path), f"-state-dir={state_dir}"]
-    proxy = (
-        os.getenv("AISTUDIO_PROXY")
-        or os.getenv("HTTPS_PROXY")
-        or os.getenv("https_proxy")
-        or os.getenv("HTTP_PROXY")
-        or os.getenv("http_proxy")
-        or settings.proxy_url
-        or ""
-    ).strip()
-    if proxy:
-        cmd.append(f"-proxy={proxy}")
     timezone = (os.getenv("AISTUDIO_TIMEZONE") or settings.timezone or "").strip()
     if timezone:
         cmd.append(f"-timezone={timezone}")
@@ -212,7 +209,11 @@ def build_signer_command(bin_path: Path, state_dir: Path) -> list[str]:
 
 def build_child_env() -> dict[str, str]:
     """Build sanitized subprocess environment for Linux/Termux/Windows waa-signer."""
-    child_env = os.environ.copy()
+    child_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.lower() not in _STRIPPED_PROXY_ENV_KEYS
+    }
     if sys.platform == "win32":
         return child_env
     if _is_termux_env(child_env):

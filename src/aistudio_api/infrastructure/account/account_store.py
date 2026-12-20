@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
@@ -25,6 +26,12 @@ from aistudio_api.infrastructure.account.cookie_sync import (
     update_account_cookies_locked,
 )
 from aistudio_api.infrastructure.account.preset_store import PresetStoreMixin
+from aistudio_api.infrastructure.account.proxy_policy import (
+    mask_proxy_url,
+    merge_proxy_input,
+    resolve_effective_proxy,
+    validate_proxy_url,
+)
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 
 __all__ = [
@@ -101,6 +108,18 @@ class AccountStore(PresetStoreMixin):
                                 ):
                                     acc.tier = str(mdata["tier"])
                                     reconciled = True
+                                if (
+                                    not acc.outbound_proxy
+                                    and acc.proxy_version == 0
+                                    and mdata.get("outbound_proxy")
+                                ):
+                                    acc.outbound_proxy = str(
+                                        mdata["outbound_proxy"]
+                                    ).strip()
+                                    acc.proxy_version = int(
+                                        str(mdata.get("proxy_version") or 0)
+                                    )
+                                    reconciled = True
                         except Exception as meta_exc:
                             from aistudio_api.infrastructure.utils.logger import (
                                 get_logger,
@@ -163,6 +182,11 @@ class AccountStore(PresetStoreMixin):
         account = self.get_account(account_id)
         return account is not None and (account.cookie_id or "") == (cookie_id or "")
 
+    def is_proxy_version_current(self, account_id: str, proxy_version: int) -> bool:
+        """校验请求捕获的代理版本，防止代理变更后旧请求写回或重放。"""
+        account = self.get_account(account_id)
+        return account is not None and account.proxy_version == proxy_version
+
     def get_active_account(self) -> AccountMeta | None:
         """获取当前活跃账号，若未设置或已被禁用则回退到首个可用账号。"""
         with self._lock:
@@ -221,14 +245,19 @@ class AccountStore(PresetStoreMixin):
         enabled: bool = True,
         group: str = "default",
         notes: str = "",
+        outbound_proxy: str | None = None,
     ) -> AccountMeta:
         """保存新账号。tier=None 时保留已存在账号的既有订阅等级，显式传入时按新探测/指定值更新。"""
         from aistudio_api.infrastructure.account.benefit_tier import (
             normalize_benefit_tier,
         )
+        from aistudio_api.infrastructure.account.cookie_codec import (
+            compute_session_anchor,
+        )
         from aistudio_api.infrastructure.account.credential_cache import (
             invalidate_auth_cookie_cache,
             invalidate_meta_cache,
+            load_cookies_from_auth_file,
         )
 
         with self._lock:
@@ -294,6 +323,26 @@ class AccountStore(PresetStoreMixin):
             account_dir = _safe_account_dir(self._accounts_dir, account_id)
             safe_id = account_dir.name
             existing_meta = registry.accounts.get(safe_id)
+            prev_proxy = existing_meta.outbound_proxy if existing_meta else ""
+            if outbound_proxy is not None and str(outbound_proxy).strip():
+                resolved_proxy = merge_proxy_input(outbound_proxy, prev_proxy)
+            elif prev_proxy:
+                resolved_proxy = prev_proxy
+            else:
+                resolved_proxy = ""
+                email_key = (email or "").strip().lower()
+                if email_key:
+                    try:
+                        from aistudio_api.infrastructure.config import (
+                            get_configured_account_proxy_rules,
+                        )
+
+                        rule = get_configured_account_proxy_rules().get(email_key)
+                        if isinstance(rule, dict) and rule.get("outbound_proxy"):
+                            resolved_proxy = validate_proxy_url(rule["outbound_proxy"])
+                    except Exception:
+                        resolved_proxy = ""
+
             resolved_checked_at = (
                 tier_checked_at
                 if tier_checked_at is not None
@@ -304,7 +353,7 @@ class AccountStore(PresetStoreMixin):
                 if tier_checked_at is not None
                 else (existing_meta.tier_probe_version if existing_meta else 0)
             )
-            meta = AccountMeta(
+            candidate_meta = AccountMeta(
                 id=safe_id,
                 name=name,
                 email=email,
@@ -319,10 +368,74 @@ class AccountStore(PresetStoreMixin):
                 last_rotated_at=existing_meta.last_rotated_at
                 if existing_meta
                 else None,
-                enabled=resolved_enabled,
+                enabled=resolved_enabled
+                and not (existing_meta and existing_meta.needs_verification),
+                needs_verification=existing_meta.needs_verification
+                if existing_meta
+                else False,
+                verification_reason=existing_meta.verification_reason
+                if existing_meta
+                else None,
                 group=resolved_group,
                 notes=resolved_notes,
+                outbound_proxy=resolved_proxy,
+                proxy_version=existing_meta.proxy_version if existing_meta else 0,
             )
+            candidate_eff = resolve_effective_proxy(candidate_meta)
+
+            raw_cookies_list = storage_state.get("cookies")
+            incoming_cookies: dict[str, str] = {}
+            if isinstance(raw_cookies_list, list):
+                incoming_cookies = {
+                    str(c.get("name") or ""): str(c.get("value") or "")
+                    for c in raw_cookies_list
+                    if isinstance(c, dict) and c.get("name")
+                }
+            elif isinstance(raw_cookies_list, dict):
+                incoming_cookies = {
+                    str(k): str(v) for k, v in raw_cookies_list.items() if k
+                }
+            incoming_anchor = compute_session_anchor(incoming_cookies)
+            if incoming_anchor:
+                for other_id, other in registry.accounts.items():
+                    if other_id == safe_id:
+                        continue
+                    try:
+                        other_path = (
+                            _safe_account_dir(self._accounts_dir, other_id)
+                            / "auth.json"
+                        )
+                    except ValueError:
+                        continue
+                    if not other_path.is_file():
+                        continue
+                    other_anchor = compute_session_anchor(
+                        load_cookies_from_auth_file(other_path)
+                    )
+                    if other_anchor != incoming_anchor:
+                        continue
+                    other_eff = resolve_effective_proxy(other)
+                    if other_eff != candidate_eff:
+                        raise ValueError(
+                            f"同源登录会话账号 {other.name or other.id} 已绑定冲突的出站代理 "
+                            f"({mask_proxy_url(other_eff) or 'direct'})，"
+                            f"与当前导入代理 ({mask_proxy_url(candidate_eff) or 'direct'}) 不一致；"
+                            "共享同一浏览器会话的多登账号必须使用相同的出站代理"
+                        )
+
+            prev_eff = (
+                resolve_effective_proxy(existing_meta)
+                if existing_meta is not None
+                else None
+            )
+            if existing_meta is not None and (
+                resolved_proxy != prev_proxy or candidate_eff != prev_eff
+            ):
+                meta = replace(
+                    candidate_meta, proxy_version=existing_meta.proxy_version + 1
+                )
+            else:
+                meta = candidate_meta
             account_dir.mkdir(parents=True, exist_ok=True)
             auth_file_path = account_dir / "auth.json"
             _atomic_write_json(auth_file_path, storage_state)
@@ -434,9 +547,11 @@ class AccountStore(PresetStoreMixin):
         new_cookies: dict[str, str],
         rotated_at: float | None = None,
         expected_cookie_id: str | None = None,
+        expected_proxy_version: int | None = None,
+        expected_anchor: str | None = None,
     ) -> list[str]:
         """将更新后的 Cookie 写回目标账号及其同源多登兄弟账号 (u/0..u/N) 的 auth.json。"""
-        if not new_cookies:
+        if not new_cookies and rotated_at is None:
             return []
 
         with self._lock:
@@ -446,6 +561,8 @@ class AccountStore(PresetStoreMixin):
                 new_cookies=new_cookies,
                 rotated_at=rotated_at,
                 expected_cookie_id=expected_cookie_id,
+                expected_proxy_version=expected_proxy_version,
+                expected_anchor=expected_anchor,
             )
 
     def _update_account_cookies_locked(
@@ -456,6 +573,8 @@ class AccountStore(PresetStoreMixin):
         new_cookies: dict[str, str],
         rotated_at: float | None = None,
         expected_cookie_id: str | None = None,
+        expected_proxy_version: int | None = None,
+        expected_anchor: str | None = None,
     ) -> list[str]:
         registry = self._load_registry()
         return update_account_cookies_locked(
@@ -468,6 +587,8 @@ class AccountStore(PresetStoreMixin):
             new_cookies=new_cookies,
             rotated_at=rotated_at,
             expected_cookie_id=expected_cookie_id,
+            expected_proxy_version=expected_proxy_version,
+            expected_anchor=expected_anchor,
         )
 
     def get_auth_path(self, account_id: str) -> Path | None:
@@ -488,6 +609,42 @@ class AccountStore(PresetStoreMixin):
                 return None
             return path
 
+    def _set_verification(
+        self, account_id: str, reason: str | None
+    ) -> AccountMeta | None:
+        with self._lock:
+            registry = self._load_registry()
+            previous = self._find_registered_account(registry, account_id)
+            if previous is None or (reason is None and not previous.needs_verification):
+                return previous
+            updated = replace(
+                previous,
+                needs_verification=reason is not None,
+                verification_reason=reason,
+                enabled=reason is None,
+            )
+            pending = replace(
+                registry, accounts={**registry.accounts, account_id: updated}
+            )
+            self._write_meta_and_invalidate(updated)
+            try:
+                _atomic_write_json(self._registry_path, pending.to_dict())
+            except Exception:
+                self._write_meta_and_invalidate(previous)
+                raise
+            self._registry = pending
+            return updated
+
+    def mark_needs_verification(
+        self, account_id: str, reason: str | None
+    ) -> AccountMeta | None:
+        return self._set_verification(
+            account_id, mask_proxy_url(reason or "账号需要人工验证")[:500]
+        )
+
+    def clear_needs_verification(self, account_id: str) -> AccountMeta | None:
+        return self._set_verification(account_id, None)
+
     def toggle_account_enabled(
         self, account_id: str, enabled: bool | None = None
     ) -> AccountMeta | None:
@@ -497,6 +654,8 @@ class AccountStore(PresetStoreMixin):
             acc = self._find_registered_account(registry, account_id)
             if acc is None:
                 return None
+            if acc.needs_verification:
+                return acc
             acc.enabled = not acc.enabled if enabled is None else bool(enabled)
             self._write_meta_and_invalidate(acc)
             self._save_registry(registry)
@@ -527,6 +686,121 @@ class AccountStore(PresetStoreMixin):
             self._save_registry(registry)
             return acc
 
+    def update_account_proxy(
+        self,
+        account_id: str,
+        outbound_proxy: str,
+        *,
+        apply_to_siblings: bool = True,
+    ) -> AccountMeta | None:
+        """更新账号出站代理；共享会话锚点或 cookie_id 的兄弟账号保持一致代理，变更时递增 proxy_version。"""
+        from aistudio_api.infrastructure.account.cookie_codec import (
+            compute_session_anchor,
+        )
+        from aistudio_api.infrastructure.account.credential_cache import (
+            load_cookies_from_auth_file,
+        )
+
+        with self._lock:
+            registry = self._load_registry()
+            acc = self._find_registered_account(registry, account_id)
+            if acc is None:
+                return None
+
+            new_proxy = merge_proxy_input(outbound_proxy, acc.outbound_proxy)
+            target_path = self.get_auth_path_optional(acc.id, require_exists=True)
+            target_anchor = (
+                compute_session_anchor(load_cookies_from_auth_file(target_path))
+                if target_path is not None
+                else ""
+            )
+            target_cid = (acc.cookie_id or "").strip()
+
+            siblings: list[AccountMeta] = []
+            for other in registry.accounts.values():
+                if other.id == acc.id:
+                    continue
+                same_cid = bool(
+                    target_cid and (other.cookie_id or "").strip() == target_cid
+                )
+                other_anchor = ""
+                if target_anchor and not same_cid:
+                    other_path = self.get_auth_path_optional(
+                        other.id, require_exists=True
+                    )
+                    if other_path is not None:
+                        other_anchor = compute_session_anchor(
+                            load_cookies_from_auth_file(other_path)
+                        )
+                elif target_anchor:
+                    other_anchor = target_anchor
+                same_anchor = bool(target_anchor and other_anchor == target_anchor)
+                if same_cid or same_anchor:
+                    siblings.append(other)
+
+            candidate_acc = replace(acc, outbound_proxy=new_proxy)
+            new_eff = resolve_effective_proxy(candidate_acc)
+            if not apply_to_siblings:
+                for sib in siblings:
+                    sib_eff = resolve_effective_proxy(sib)
+                    if sib_eff != new_eff:
+                        raise ValueError(
+                            f"同源兄弟账号 {sib.name or sib.id} 使用了不同的出站代理 "
+                            f"({mask_proxy_url(sib_eff) or 'direct'})；"
+                            "共享同一登录会话的账号必须保持相同出站代理，请启用同步更新同源账号"
+                        )
+            else:
+                for sib in siblings:
+                    sib_eff = resolve_effective_proxy(
+                        replace(sib, outbound_proxy=new_proxy)
+                    )
+                    if sib_eff != new_eff:
+                        raise ValueError(
+                            f"更新后同源兄弟账号 {sib.name or sib.id} 的生效出站代理 "
+                            f"({mask_proxy_url(sib_eff) or 'direct'}) 与当前账号 "
+                            f"({mask_proxy_url(new_eff) or 'direct'}) 不一致（可能命中了不同的邮箱代理规则）；"
+                            "共享同一登录会话的账号必须解析到相同的出站代理，请显式指定统一的代理地址或 direct"
+                        )
+
+            targets = [acc, *siblings] if apply_to_siblings else [acc]
+            updated_map: dict[str, AccountMeta] = {}
+            previous_map: dict[str, AccountMeta] = {}
+
+            for item in targets:
+                old_stored = item.outbound_proxy
+                old_eff = resolve_effective_proxy(item)
+                updated_item = replace(item, outbound_proxy=new_proxy)
+                updated_eff = resolve_effective_proxy(updated_item)
+                if new_proxy != old_stored or updated_eff != old_eff:
+                    updated_item = replace(
+                        updated_item,
+                        proxy_version=item.proxy_version + 1,
+                    )
+                    previous_map[item.id] = item
+                    updated_map[item.id] = updated_item
+
+            if not updated_map:
+                return acc
+
+            pending = replace(
+                registry,
+                accounts={**registry.accounts, **updated_map},
+            )
+            written_ids: list[str] = []
+            try:
+                for uid, updated_item in updated_map.items():
+                    self._write_meta_and_invalidate(updated_item)
+                    written_ids.append(uid)
+                _atomic_write_json(self._registry_path, pending.to_dict())
+            except Exception:
+                for uid in written_ids:
+                    prev = previous_map.get(uid)
+                    if prev is not None:
+                        self._write_meta_and_invalidate(prev)
+                raise
+            self._registry = pending
+            return self._registry.accounts[acc.id]
+
     def list_groups(self) -> list[str]:
         """获取当前所有账号中存在的不重复分组列表。"""
         with self._lock:
@@ -542,7 +816,7 @@ class AccountStore(PresetStoreMixin):
             registry = self._load_registry()
             modified: list[AccountMeta] = []
             for acc in registry.accounts.values():
-                if acc.group == group:
+                if acc.group == group and not acc.needs_verification:
                     acc.enabled = enabled
                     account_dir = _safe_account_dir(self._accounts_dir, acc.id)
                     meta_path = account_dir / "meta.json"

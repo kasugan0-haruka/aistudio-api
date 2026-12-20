@@ -75,7 +75,7 @@ def test_reassigned_member_does_not_link_unrelated_family_cooldowns(
     assert stats.is_available("model-c")
 
 
-def test_record_success_on_sibling_clears_shared_family_cooldown(
+def test_record_success_on_sibling_preserves_unexpired_shared_family_cooldown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _install([_family("shared", "model-a", "model-b")], monkeypatch)
@@ -85,5 +85,5 @@ def test_record_success_on_sibling_clears_shared_family_cooldown(
     assert not stats.is_available("model-b")
 
     stats.record_success(model="model-b")
-    assert stats.is_available("model-a")
-    assert stats.is_available("model-b")
+    assert not stats.is_available("model-a")
+    assert not stats.is_available("model-b")

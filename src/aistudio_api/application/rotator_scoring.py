@@ -85,7 +85,7 @@ def get_eligible_candidates(
             continue
         stats = stats_map.setdefault(account.id, AccountStats(account_id=account.id))
         # 4. 登录态与真 429 冷却检查
-        if not stats.is_available(model):
+        if not stats.is_available(model, tier=account.tier):
             continue
 
         candidates.append((account, stats))
@@ -105,11 +105,13 @@ def get_eligible_candidates(
                 )
             ]
             if tier_matched or model_discovery.is_paid_model(model):
-                return tier_matched
+                candidates = tier_matched
         except Exception:
             pass
 
-    return candidates
+    now = time.time()
+    healthy = [item for item in candidates if not item[1].is_network_avoided(now)]
+    return healthy or candidates
 
 
 def candidate_exhaustion_rate(

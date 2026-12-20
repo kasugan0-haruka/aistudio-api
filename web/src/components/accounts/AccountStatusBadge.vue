@@ -33,7 +33,15 @@ const cooldownTooltip = computed(() => {
 
 <template>
   <div
-    v-if="!isEnabled"
+    v-if="account.needs_verification"
+    class="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200"
+    :title="account.verification_reason || '请先在 Google 完成人工验证'"
+  >
+    <AlertCircle class="w-3 h-3" />
+    需要人工验证
+  </div>
+  <div
+    v-else-if="!isEnabled"
     class="inline-flex items-center gap-1 text-[11px] font-semibold text-gray-500 bg-gray-100 px-2 py-0.5 rounded-full border border-gray-200"
   >
     <span>已停用</span>
@@ -45,6 +53,14 @@ const cooldownTooltip = computed(() => {
   >
     <AlertCircle class="w-3 h-3 text-rose-600" />
     <span>登录态失效</span>
+  </div>
+  <div
+    v-else-if="(account.network_avoid_until || 0) * 1000 > Date.now()"
+    class="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200"
+    title="最近发生连接或上游服务故障，优先使用其他可用账号"
+  >
+    <Clock class="w-3 h-3" />
+    网络暂避
   </div>
   <div
     v-else-if="active"

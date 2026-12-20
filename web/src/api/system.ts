@@ -12,6 +12,13 @@ import type {
   HealthCheckResponse,
   CallRecordsResponse,
   CallRecordsQuery,
+  PoolCookiesResponse,
+  UpdatePoolCookiesRequest,
+  UpdatePoolCookiesResponse,
+  PoolCookiesRefreshResponse,
+  ExtensionStatusResponse,
+  ExtensionTriggerRequest,
+  ExtensionTriggerResponse,
 } from '@/types'
 import type { SystemConfigDefaults } from '@/components/config/types.ts'
 
@@ -111,6 +118,35 @@ export const systemApi = {
   clearCallRecords(): Promise<{ ok: boolean; cleared: number }> {
     return request<{ ok: boolean; cleared: number }>('/api/call-records', {
       method: 'DELETE',
+    })
+  },
+
+  getPoolCookies(): Promise<PoolCookiesResponse> {
+    return request<PoolCookiesResponse>('/pool/cookies')
+  },
+
+  updatePoolCookies(req: UpdatePoolCookiesRequest): Promise<UpdatePoolCookiesResponse> {
+    return request<UpdatePoolCookiesResponse>('/pool/cookies', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    })
+  },
+
+  refreshPoolCookies(accountIds?: string[]): Promise<PoolCookiesRefreshResponse> {
+    return request<PoolCookiesRefreshResponse>('/pool/cookies/refresh', {
+      method: 'POST',
+      body: JSON.stringify(accountIds && accountIds.length ? { account_ids: accountIds } : null),
+    })
+  },
+
+  getExtensionStatus(): Promise<ExtensionStatusResponse> {
+    return request<ExtensionStatusResponse>('/pool/extension/status')
+  },
+
+  triggerExtension(req: ExtensionTriggerRequest = {}): Promise<ExtensionTriggerResponse> {
+    return request<ExtensionTriggerResponse>('/pool/extension/trigger', {
+      method: 'POST',
+      body: JSON.stringify(req),
     })
   },
 }

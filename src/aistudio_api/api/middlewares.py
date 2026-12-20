@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from fastapi import Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from aistudio_api.api.state import runtime_state
 from aistudio_api.infrastructure.utils.logger import (
@@ -21,6 +21,51 @@ from aistudio_api.infrastructure.utils.logger import (
 )
 
 logger = get_logger("server")
+
+_COOKIE_SENSITIVE_PATH_PREFIXES: tuple[str, ...] = (
+    "/pool/extension/sync",
+    "/pool/extension/import-all",
+    "/pool/import",
+    "/accounts/import",
+    "/api/accounts/import",
+    "/accounts/probe-import",
+    "/api/accounts/probe-import",
+)
+_QUIET_LOG_PATHS: tuple[str, ...] = (
+    "/pool/extension/wait",
+    "/pool/extension/status",
+    "/pool/cookies",
+)
+
+
+def is_cookie_sensitive_path(path: str) -> bool:
+    return path.startswith(_COOKIE_SENSITIVE_PATH_PREFIXES)
+
+
+async def extension_cors_middleware(request: Request, call_next):
+    """仅向本机浏览器扩展 (chrome-extension:// / moz-extension://) 开放 /pool/* 跨域访问。"""
+    origin = (request.headers.get("origin") or "").strip()
+    path = request.url.path
+    is_ext = origin.startswith(("chrome-extension://", "moz-extension://"))
+    is_pool = path == "/pool" or path.startswith("/pool/")
+
+    if is_ext and is_pool and request.method == "OPTIONS":
+        return Response(
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization, x-goog-api-key, x-api-key",
+                "Access-Control-Max-Age": "600",
+                "Vary": "Origin",
+            },
+        )
+
+    response = await call_next(request)
+    if is_ext and is_pool:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
 
 
 def safe_log_path(path: str) -> str:
@@ -65,11 +110,14 @@ async def logging_and_dump_middleware(request: Request, call_next):
         )
         headers_dict = dict(request.headers)
         query_dict = dict(request.query_params)
-        try:
-            body_bytes = await request.body()
-            body_text = body_bytes.decode("utf-8", errors="replace")
-        except Exception:
-            body_text = "(failed to read request body)"
+        if is_cookie_sensitive_path(path):
+            body_text = '"[REDACTED: cookie payload omitted]"'
+        else:
+            try:
+                body_bytes = await request.body()
+                body_text = body_bytes.decode("utf-8", errors="replace")
+            except Exception:
+                body_text = "(failed to read request body)"
 
     set_current_request_account(None, None)
     try:
@@ -181,7 +229,12 @@ async def logging_and_dump_middleware(request: Request, call_next):
 
         response.body_iterator = _tee_stream()
         if not console_dump:
-            logger.info(
+            log_fn = (
+                logger.debug
+                if response.status_code < 400 and path.startswith(_QUIET_LOG_PATHS)
+                else logger.info
+            )
+            log_fn(
                 "HTTP %s %s -> %d (%.1fms)",
                 request.method,
                 log_path,
@@ -189,7 +242,12 @@ async def logging_and_dump_middleware(request: Request, call_next):
                 elapsed_ms,
             )
     elif not is_static:
-        logger.info(
+        log_fn = (
+            logger.debug
+            if response.status_code < 400 and path.startswith(_QUIET_LOG_PATHS)
+            else logger.info
+        )
+        log_fn(
             "HTTP %s %s -> %d (%.1fms)",
             request.method,
             log_path,
@@ -216,6 +274,7 @@ async def spa_navigation_middleware(
     is_api = request.url.path.startswith(
         (
             "/api",
+            "/pool",
             "/models",
             "/v1beta",
             "/v1",
@@ -240,7 +299,10 @@ async def spa_navigation_middleware(
 
     response = await call_next(request)
 
-    if request.url.path.startswith("/api/accounts") or is_html_nav:
+    if (
+        request.url.path.startswith(("/api/accounts", "/accounts", "/pool"))
+        or is_html_nav
+    ):
         existing_vary = response.headers.get("Vary")
         if existing_vary:
             if "Accept" not in [v.strip() for v in existing_vary.split(",")]:

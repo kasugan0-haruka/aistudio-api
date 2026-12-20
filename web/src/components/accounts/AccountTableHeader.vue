@@ -10,7 +10,7 @@ defineProps<{
   cleaningGhosts: boolean
   searchKeyword: string
   statusFilter: AccountStatusFilter
-  hoursUntilPacificMidnight: string
+  quotaCountdown: string
 }>()
 
 const emit = defineEmits<{
@@ -115,7 +115,7 @@ const filterOptions: Array<{ key: AccountStatusFilter; label: string; activeClas
       <!-- Quota Reset Functional Info -->
       <div class="flex items-center gap-1.5 text-xs text-gray-500 font-mono shrink-0">
         <Clock class="w-3.5 h-3.5 text-gray-400" />
-        <span>每日配额刷新 (00:00 PST): 还剩 {{ hoursUntilPacificMidnight }}</span>
+        <span>每日配额刷新 · {{ quotaCountdown }}</span>
       </div>
     </div>
   </div>

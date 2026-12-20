@@ -106,6 +106,7 @@ def _is_session_bound_to_account(account_id: str) -> bool:
         context.cookie_id == (account.cookie_id or "")
         and context.auth_user == (account.auth_user or "0")
         and normalize_benefit_tier(context.tier) == normalize_benefit_tier(account.tier)
+        and context.proxy_version == account.proxy_version
     )
 
 
@@ -183,10 +184,39 @@ def _resolve_allowed_tiers(
     return (inferred_tiers or required_tiers), allowed_tier_keys
 
 
+def _is_avoided_with_healthy_alternative(
+    account_id: str,
+    rotator: AccountRotator,
+    *,
+    model: str | None,
+    required_tiers: tuple[str, ...] | list[str] | None,
+    failed_account_id: str | None = None,
+    is_session_expired: bool = False,
+) -> bool:
+    """若目标账号正处于网络软规避窗口且号池存在其他非规避可用候选，则不短路复用该规避账号。"""
+    now = time.time()
+    cur_stats = rotator.get_account_stats(account_id)
+    if cur_stats is None or not cur_stats.is_network_avoided(now):
+        return False
+    get_cands = getattr(rotator, "_get_eligible_candidates", None)
+    if not callable(get_cands):
+        return False
+    candidates = get_cands(model=model, required_tiers=required_tiers)
+    if not isinstance(candidates, list):
+        return False
+    return any(
+        a.id != account_id
+        and not (is_session_expired and failed_account_id and a.id == failed_account_id)
+        and not s.is_network_avoided(now)
+        for a, s in candidates
+    )
+
+
 def _can_fast_reuse_active_account(
     *,
     model: str | None,
     failed_account_id: str | None,
+    required_tiers: tuple[str, ...] | list[str] | None,
     allowed_tier_keys: set[str],
     entry_time: float,
 ) -> bool:
@@ -205,6 +235,13 @@ def _can_fast_reuse_active_account(
             model=model,
             allowed_tier_keys=allowed_tier_keys,
         )
+        and not _is_avoided_with_healthy_alternative(
+            cur_active.id,
+            rotator,
+            model=model,
+            required_tiers=required_tiers,
+            failed_account_id=failed_account_id,
+        )
         and _is_session_bound_to_account(cur_active.id)
     )
 
@@ -215,6 +252,7 @@ def _should_reuse_under_lock(
     *,
     model: str | None,
     failed_account_id: str | None,
+    required_tiers: tuple[str, ...] | list[str] | None,
     allowed_tier_keys: set[str],
     entry_time: float,
     is_session_expired: bool,
@@ -228,6 +266,15 @@ def _should_reuse_under_lock(
         return False
     assert current_active is not None
     current_id = current_active.id
+    if _is_avoided_with_healthy_alternative(
+        current_id,
+        rotator,
+        model=model,
+        required_tiers=required_tiers,
+        failed_account_id=failed_account_id,
+        is_session_expired=is_session_expired,
+    ):
+        return False
     switched_after_entry = _last_switch_time >= entry_time and (
         not is_session_expired or current_id != failed_account_id
     )
@@ -352,6 +399,7 @@ async def try_switch_account(
         and _can_fast_reuse_active_account(
             model=model,
             failed_account_id=failed_account_id,
+            required_tiers=required_tiers,
             allowed_tier_keys=allowed_tier_keys,
             entry_time=entry_time,
         )
@@ -406,6 +454,7 @@ async def try_switch_account(
             rotator,
             model=model,
             failed_account_id=failed_account_id,
+            required_tiers=required_tiers,
             allowed_tier_keys=allowed_tier_keys,
             entry_time=entry_time,
             is_session_expired=is_session_expired,
@@ -457,9 +506,17 @@ async def _resolve_active_session_context() -> SessionContext | None:
         if active_acc is not None:
             auth_path = account_svc.get_account_auth_path(active_acc.id)
             if auth_path is not None:
-                return await session.transition_to_account(
+                from aistudio_api.infrastructure.account.proxy_policy import (
+                    resolve_effective_proxy,
+                )
+
+                ctx = await session.transition_to_account(
                     str(auth_path), force_refresh=False
                 )
+                ctx.account_id = active_acc.id
+                ctx.proxy_url = resolve_effective_proxy(active_acc)
+                ctx.proxy_version = active_acc.proxy_version
+                return ctx
     if session.is_ready:
         return session.active_context
     return None
@@ -490,8 +547,13 @@ def _summarize_pool_unavailability(
             continue
         if stats.session_expired:
             expired_count += 1
-        elif not stats.is_available(model):
-            cooling_remaining.append(stats.get_cooldown_remaining(model))
+        elif not stats.is_available(model, tier=acc.tier):
+            remaining = stats.get_cooldown_remaining(model)
+            if model and stats.tier_quota_reached(model, acc.tier):
+                from aistudio_api.application.rotator_stats import seconds_until_reset
+
+                remaining = max(remaining, seconds_until_reset())
+            cooling_remaining.append(remaining)
     return cooling_remaining, expired_count
 
 
@@ -502,7 +564,7 @@ def _raise_all_cooling_error(model: str | None, min_cd: float) -> None:
     if min_cd > 600:
         msg = (
             f"All accounts reached daily quota for model '{model or 'default'}'. "
-            "Quota resets at 00:00 PST."
+            f"Retry after {retry_after}s."
         )
     else:
         msg = (
@@ -652,6 +714,7 @@ def record_rotator_event(
     *,
     daily: bool = False,
     quota_info: QuotaErrorInfo | None = None,
+    started_at: float | None = None,
 ) -> None:
     """记录指定账号事件；未指定时沿用活跃账号，显式未知目标不能回退。"""
     rotator = runtime_state.rotator
@@ -671,14 +734,23 @@ def record_rotator_event(
             return
         target_account_id = account.id
     if event == "success":
-        rotator.record_success(target_account_id, model=model, usage=usage)
+        if started_at is None:
+            rotator.record_success(target_account_id, model=model, usage=usage)
+        else:
+            rotator.record_success(
+                target_account_id, model=model, usage=usage, started_at=started_at
+            )
     elif event == "rate_limited":
         kwargs: dict[str, object] = {"model": model}
+        if started_at is not None:
+            kwargs["started_at"] = started_at
         if daily:
             kwargs["daily"] = True
         if quota_info is not None:
             kwargs["quota_info"] = quota_info
         rotator.record_rate_limited(target_account_id, **kwargs)  # type: ignore[arg-type]
+    elif event == "network_fault":
+        rotator.record_network_fault(target_account_id, model=model)
     elif event == "auth_error":
         rotator.record_auth_error(target_account_id, model=model)
     elif event == "error":

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from aistudio_api.infrastructure.account.account_models import AccountMeta, Registry
 from aistudio_api.infrastructure.account.account_paths import _safe_account_dir
+from aistudio_api.infrastructure.account.proxy_policy import resolve_effective_proxy
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 
 
@@ -31,14 +32,23 @@ def sync_sibling_cookies_locked(
     )
 
     preferred_anchor = ""
+    preferred_proxy: str | None = None
     if preferred_account_id is not None:
+        preferred_acc = registry.accounts.get(preferred_account_id)
+        preferred_proxy = (
+            resolve_effective_proxy(preferred_acc)
+            if preferred_acc is not None
+            else None
+        )
         preferred_path = (
             _safe_account_dir(accounts_dir, preferred_account_id) / "auth.json"
         )
         preferred_anchor = compute_session_anchor(
             load_cookies_from_auth_file(preferred_path)
         )
-    groups: dict[tuple[str, str], list[tuple[AccountMeta, Path, dict[str, str]]]] = {}
+    groups: dict[
+        tuple[str, str, str | None], list[tuple[AccountMeta, Path, dict[str, str]]]
+    ] = {}
     for acc_id, acc in registry.accounts.items():
         try:
             auth_path = _safe_account_dir(accounts_dir, acc_id) / "auth.json"
@@ -52,9 +62,16 @@ def sync_sibling_cookies_locked(
         anchor = compute_session_anchor(cdict)
         if not anchor:
             continue
-        # 加载时按导入代际隔离；手动导入才允许新快照优先同步同会话。
-        generation = "" if anchor == preferred_anchor else (acc.cookie_id or "")
-        groups.setdefault((anchor, generation), []).append((acc, auth_path, cdict))
+        eff_proxy = resolve_effective_proxy(acc)
+        # 加载时按导入代际与生效出站代理隔离；手动导入才允许新快照优先同步同会话同代理账号。
+        generation = (
+            ""
+            if (anchor == preferred_anchor and eff_proxy == preferred_proxy)
+            else (acc.cookie_id or "")
+        )
+        groups.setdefault((anchor, generation, eff_proxy), []).append(
+            (acc, auth_path, cdict)
+        )
 
     meta_changed = False
     for group in groups.values():
@@ -117,6 +134,8 @@ def update_account_cookies_locked(
     new_cookies: dict[str, str],
     rotated_at: float | None = None,
     expected_cookie_id: str | None = None,
+    expected_proxy_version: int | None = None,
+    expected_anchor: str | None = None,
 ) -> list[str]:
     """Write updated cookies to the target account and its same-session siblings."""
     from aistudio_api.infrastructure.account.cookie_codec import (
@@ -143,7 +162,16 @@ def update_account_cookies_locked(
 
                     if get_cookie_id_from_meta(p) != expected_cookie_id:
                         return []
+                if expected_proxy_version is not None:
+                    from aistudio_api.infrastructure.account.credential_cache import (
+                        get_proxy_version_from_meta,
+                    )
+
+                    if get_proxy_version_from_meta(p) != expected_proxy_version:
+                        return []
                 cur = load_cookies_from_auth_file(p)
+                if expected_anchor and compute_session_anchor(cur) != expected_anchor:
+                    return []
                 merged = {**cur, **{k: v for k, v in new_cookies.items() if v}}
                 if merged != cur:
                     _atomic_write_json(
@@ -165,11 +193,27 @@ def update_account_cookies_locked(
         target_acc is None or (target_cid or "") != expected_cookie_id
     ):
         return []
-    anchor = compute_session_anchor(new_cookies)
-    if not anchor and target_id:
+    if expected_proxy_version is not None and (
+        target_acc is None or target_acc.proxy_version != expected_proxy_version
+    ):
+        return []
+    target_proxy = (
+        resolve_effective_proxy(target_acc) if target_acc is not None else None
+    )
+    target_disk_anchor = ""
+    if target_id:
         t_path = get_auth_path_optional(target_id, require_exists=True)
         if t_path:
-            anchor = compute_session_anchor(load_cookies_from_auth_file(t_path))
+            target_disk_anchor = compute_session_anchor(
+                load_cookies_from_auth_file(t_path)
+            )
+    if expected_anchor and target_disk_anchor != expected_anchor:
+        return []
+    anchor = (
+        compute_session_anchor(new_cookies)
+        or expected_anchor
+        or target_disk_anchor
+    )
 
     updated_ids: list[str] = []
     meta_changed = False
@@ -183,11 +227,15 @@ def update_account_cookies_locked(
             continue
         cur_cookies = load_cookies_from_auth_file(apath)
         cur_anchor = compute_session_anchor(cur_cookies)
+        if expected_anchor and cur_anchor != expected_anchor:
+            continue
 
         is_target = bool(target_id and acc_id == target_id)
         is_same_cid = bool(target_cid and acc.cookie_id == target_cid)
         is_same_anchor = bool(anchor and cur_anchor == anchor)
         if not (is_target or is_same_cid or is_same_anchor):
+            continue
+        if target_acc is not None and resolve_effective_proxy(acc) != target_proxy:
             continue
         # 带代际的异步回写仅同步同一导入批次，不能覆盖单独重导的兄弟账号。
         if (

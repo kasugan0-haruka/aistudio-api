@@ -10,6 +10,8 @@ import logging
 import sys
 from contextvars import ContextVar
 
+from aistudio_api.infrastructure.account.proxy_policy import mask_proxy_url
+
 from .request_dumper import (
     _SENSITIVE_FIELD_RE,
     _mask_headers,
@@ -59,7 +61,7 @@ class UnifiedFormatter(logging.Formatter):
             record.levelname = record.levelname
 
         try:
-            return super().format(record)
+            return mask_proxy_url(super().format(record))
         finally:
             record.levelname = orig_levelname
 

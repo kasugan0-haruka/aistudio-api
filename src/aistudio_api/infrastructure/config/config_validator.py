@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import math
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from aistudio_api.infrastructure.account.proxy_policy import validate_proxy_url
+
 VARIANT_ALIASES = {
     "流式": "流式",
     "stream": "流式",
@@ -39,11 +44,120 @@ def normalize_model_catalog(value: object) -> dict[str, object]:
     return result
 
 
+def normalize_cookie_keepalive(value: object) -> dict[str, object]:
+    """校验并规范化 cookie_keepalive 配置段。"""
+    defaults: dict[str, object] = {
+        "enabled": True,
+        "interval_minutes": 7,
+        "extension_interval_minutes": 5,
+        "refresh_on_expired": True,
+    }
+    if value is None:
+        return dict(defaults)
+    if not isinstance(value, dict):
+        raise ValueError("cookie_keepalive 必须是字典结构")
+
+    allowed_fields = {
+        "enabled",
+        "interval_minutes",
+        "extension_interval_minutes",
+        "refresh_on_expired",
+    }
+    unknown_keys = set(value.keys()) - allowed_fields
+    if unknown_keys:
+        bad_key = sorted(str(k) for k in unknown_keys)[0]
+        raise ValueError(f"cookie_keepalive 包含不支持的字段: {bad_key}")
+
+    result = dict(defaults)
+    for flag in ("enabled", "refresh_on_expired"):
+        if flag in value:
+            if not isinstance(value[flag], bool):
+                raise ValueError(f"cookie_keepalive.{flag} 必须是布尔值")
+            result[flag] = value[flag]
+
+    for num_key in ("interval_minutes", "extension_interval_minutes"):
+        if num_key in value:
+            raw_num = value[num_key]
+            if (
+                not isinstance(raw_num, (int, float))
+                or isinstance(raw_num, bool)
+                or not math.isfinite(float(raw_num))
+                or not (1.0 <= float(raw_num) <= 240.0)
+            ):
+                raise ValueError(
+                    f"cookie_keepalive.{num_key} 必须是 1 到 240 之间的数字（分钟）"
+                )
+            fval = float(raw_num)
+            result[num_key] = int(fval) if fval.is_integer() else fval
+
+    return result
+
+
+def normalize_account_proxy_rules(
+    value: object,
+) -> dict[str, dict[str, str]]:
+    """校验并规范化 account_proxy_rules（小写邮箱键 -> {name, outbound_proxy, desktop_proxy_url}）。"""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("account_proxy_rules 必须是字典结构")
+
+    allowed_fields = {"name", "outbound_proxy", "desktop_proxy_url"}
+    normalized: dict[str, dict[str, str]] = {}
+    for raw_email, raw_rule in value.items():
+        if not isinstance(raw_email, str) or not raw_email.strip():
+            raise ValueError("account_proxy_rules 的键必须是非空邮箱字符串")
+        email_key = raw_email.strip().lower()
+        if raw_rule is None:
+            raw_rule = {}
+        if not isinstance(raw_rule, dict):
+            raise ValueError(f"account_proxy_rules.{email_key} 必须是字典结构")
+        unknown_keys = set(raw_rule.keys()) - allowed_fields
+        if unknown_keys:
+            bad_key = sorted(str(k) for k in unknown_keys)[0]
+            raise ValueError(
+                f"account_proxy_rules.{email_key} 包含不支持的字段: {bad_key}"
+            )
+        for field_name in ("name", "outbound_proxy", "desktop_proxy_url"):
+            if (
+                field_name in raw_rule
+                and raw_rule[field_name] is not None
+                and not isinstance(raw_rule[field_name], str)
+            ):
+                raise ValueError(
+                    f"account_proxy_rules.{email_key}.{field_name} 必须是字符串"
+                )
+        try:
+            outbound = validate_proxy_url(raw_rule.get("outbound_proxy"))
+        except ValueError as exc:
+            raise ValueError(
+                f"account_proxy_rules.{email_key}.outbound_proxy 无效: {exc}"
+            ) from exc
+        try:
+            desktop = validate_proxy_url(raw_rule.get("desktop_proxy_url"))
+        except ValueError as exc:
+            raise ValueError(
+                f"account_proxy_rules.{email_key}.desktop_proxy_url 无效: {exc}"
+            ) from exc
+        normalized[email_key] = {
+            "name": str(raw_rule.get("name") or "").strip(),
+            "outbound_proxy": outbound,
+            "desktop_proxy_url": desktop,
+        }
+    return normalized
+
+
 def validate_config_sections(parsed: dict[str, object]) -> None:
     """校验关键配置段结构合法性，防止非法数值或类型写入 config.yaml。"""
 
     if "model_catalog" in parsed:
         normalize_model_catalog(parsed["model_catalog"])
+
+    if "account_proxy_rules" in parsed and parsed["account_proxy_rules"] is not None:
+        normalize_account_proxy_rules(parsed["account_proxy_rules"])
+
+    if "cookie_keepalive" in parsed and parsed["cookie_keepalive"] is not None:
+        normalize_cookie_keepalive(parsed["cookie_keepalive"])
 
     def _is_pos_int(v: object) -> bool:
         return isinstance(v, int) and not isinstance(v, bool) and v > 0
@@ -141,6 +255,38 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
         rot = parsed["rotator"]
         if not isinstance(rot, dict):
             raise ValueError("rotator 必须是字典结构")
+        for flag in ("repeat_429_daily_lock", "enforce_tier_quotas"):
+            if flag in rot and not isinstance(rot[flag], bool):
+                raise ValueError(f"rotator.{flag} 必须是布尔值")
+        reset = rot.get("quota_reset", {})
+        if not isinstance(reset, dict):
+            raise ValueError("rotator.quota_reset 必须是字典结构")
+        tz = reset.get("timezone", "America/Los_Angeles")
+        try:
+            if not isinstance(tz, str):
+                raise ValueError
+            ZoneInfo(tz)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError(
+                "rotator.quota_reset.timezone 必须是有效的 IANA 时区"
+            ) from exc
+        for key, maximum in (("hour", 23), ("minute", 59)):
+            value = reset.get(key, 0)
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise ValueError(
+                    f"rotator.quota_reset.{key} 必须是 0 到 {maximum} 的整数"
+                )
+        network = rot.get("network", {})
+        if not isinstance(network, dict):
+            raise ValueError("rotator.network 必须是字典结构")
+        for key, lower in (("same_account_retries", 0), ("rotate_after", 1)):
+            value = network.get(key, lower)
+            if type(value) is not int or value < lower:
+                raise ValueError(f"rotator.network.{key} 必须是大于等于 {lower} 的整数")
+        for key in ("retry_backoff_seconds", "avoid_seconds"):
+            value = network.get(key, 0)
+            if not _is_nonneg_num(value) or not math.isfinite(value):
+                raise ValueError(f"rotator.network.{key} 必须是非负有限数字")
         for num_field in (
             "max_retries",
             "stickiness_bonus",

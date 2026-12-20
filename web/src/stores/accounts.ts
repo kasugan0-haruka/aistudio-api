@@ -129,6 +129,15 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
+  async function verifyAccount(id: string) {
+    const toast = useToastStore()
+    await runStoreAction(() => accountsApi.verify(id), {
+      fallbackError: '恢复账号失败',
+      onSuccess: () => toast.success('已解除人工验证标记，原有配额冷却保持不变'),
+      refresh: 'all',
+    })
+  }
+
   async function toggleAccountEnabled(id: string, enabled?: boolean) {
     const toast = useToastStore()
     const res = await runStoreAction(() => accountsApi.toggle(id, enabled), {
@@ -339,6 +348,25 @@ export const useAccountsStore = defineStore('accounts', () => {
     return res.ok ? res.value : null
   }
 
+  async function updateAccountProxy(id: string, outboundProxy: string, applyToSiblings = true) {
+    const toast = useToastStore()
+    const res = await runStoreAction(
+      () => accountsApi.updateProxy(id, outboundProxy, applyToSiblings),
+      {
+        fallbackError: '更新出站代理失败',
+        onSuccess: (updated) => {
+          toast.success(
+            updated.outbound_proxy
+              ? `出站代理已更新: ${updated.outbound_proxy}`
+              : '已清除独立代理，恢复继承全局/规则代理',
+          )
+        },
+        refresh: 'all',
+      },
+    )
+    return res.ok ? res.value : null
+  }
+
   async function rotateAccountCookies(id: string) {
     const toast = useToastStore()
     const res = await runStoreAction(() => accountsApi.rotateCookies(id), {
@@ -382,12 +410,14 @@ export const useAccountsStore = defineStore('accounts', () => {
     detectAccountTier,
     refreshAllTiers,
     updateAccountTier,
+    updateAccountProxy,
     rotateAccountCookies,
     presets,
     groups,
     applyingPresetId,
     fetchPresets,
     fetchGroups,
+    verifyAccount,
     toggleAccountEnabled,
     updateAccountGroup,
     applyPreset,
