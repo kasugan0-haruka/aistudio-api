@@ -67,7 +67,7 @@ const footprints = computed(() => {
   if (!data) return []
   return [
     { title: 'IP 足迹', count: `${data.player.distinct_ip_count} 个有效 IP`, records: data.ip_records },
-    { title: '浏览器设备信标', count: `${data.player.device_count} 个信标`, records: data.device_records },
+    { title: '设备与客户端线索', count: `${data.player.device_count} 个信标`, records: data.device_records },
   ]
 })
 const actionBusy = ref(false)
@@ -114,6 +114,7 @@ watch(
   (masked) => {
     if (masked) {
       expandedSampleId.value = null
+      sampleDetailMap.value = {}
     }
   }
 )
@@ -138,7 +139,10 @@ async function loadPlayerDetail() {
   expandedSlotId.value = null
   expandedSampleId.value = null
   try {
-    detail.value = await distributionApi.getPlayerDetail(props.playerId)
+    const target = props.playerId
+    const data = await distributionApi.getPlayerDetail(target)
+    if (props.playerId !== target || !props.modelValue) return
+    detail.value = data
     if (detail.value.visible_models?.length && !simModel.value) {
       simModel.value = detail.value.visible_models[0]
     }
@@ -153,6 +157,8 @@ watch(
   () => [props.modelValue, props.playerId] as const,
   ([open, pid]) => {
     if (open && pid) {
+      detail.value = null
+      sampleDetailMap.value = {}
       quickGrantOpen.value = Boolean(props.autoOpenGrant)
       document.body.style.overflow = 'hidden'
       void loadPlayerDetail()
@@ -210,7 +216,7 @@ async function handleQuickGrant() {
       source_type: 'direct',
       title: grantForm.title.trim() || '管理员快捷赠额',
       target_mode: 'players',
-      player_identifiers: [p.discord_id || p.player_id || p.token_key],
+      player_identifiers: [p.player_id],
       allowed_models: [grantForm.model.trim()],
       quota_requests: qty,
       ttl_hours: Math.max(0.5, Number(grantForm.ttlHours) || 24),
@@ -233,7 +239,7 @@ async function handleRotateKey() {
   const display = privacyStore.maskPlayerName(p.display_name, p.discord_id)
   const ok = await confirm({
     title: '旋转换 Key（保留全部额度）',
-    message: `确定为「${display}」重新签发新 sk-kasu-* 密钥吗？旧密钥将立刻作废，原 Discord 绑定与名下全部生效中的额度包均 100% 无损保留。`,
+    message: `确定为「${display}」重新签发新 sk-kasu-* 密钥吗？旧密钥将立刻作废，账号、用量与生效中的额度包将保留。`,
     confirmText: '确认换新 Key',
     variant: 'primary',
   })
@@ -241,7 +247,7 @@ async function handleRotateKey() {
 
   actionBusy.value = true
   try {
-    await distributionApi.rotateToken(p.token_key)
+    await distributionApi.rotateAccount(p.player_id)
     toast.success('已成功旋转换发新密钥，原有全部额度包均已保留')
     await loadPlayerDetail()
     emit('updated')
@@ -255,13 +261,13 @@ async function handleRotateKey() {
 async function handleToggleBan() {
   const p = detail.value?.player
   if (!p || !p.token_key) return
-  const nextEnabled = !p.enabled
+  const nextEnabled = !p.token_enabled
   const display = privacyStore.maskPlayerName(p.display_name, p.discord_id)
   if (!nextEnabled) {
     const ok = await confirm({
-      title: '封禁该玩家凭据',
+      title: '停用账号',
       message: `确定停用「${display}」的网关访问权限吗？停用后该玩家所有调用将立即拦截，随时可在此解封。`,
-      confirmText: '确认封禁',
+      confirmText: '确认停用',
       variant: 'danger',
     })
     if (!ok) return
@@ -269,8 +275,8 @@ async function handleToggleBan() {
 
   actionBusy.value = true
   try {
-    await distributionApi.updateToken(p.token_key, { enabled: nextEnabled })
-    toast.success(nextEnabled ? '已解封恢复访问' : '已封禁该玩家访问权限')
+    await distributionApi.updateAccount(p.player_id, { enabled: nextEnabled })
+    toast.success(nextEnabled ? '账号已启用' : '账号已停用')
     await loadPlayerDetail()
     emit('updated')
   } catch (err: unknown) {
@@ -334,7 +340,7 @@ async function handleSimulate() {
   if (!props.playerId || !simModel.value.trim()) return
   simulating.value = true
   try {
-    simResult.value = await distributionApi.simulatePlayerCall(props.playerId, {
+    simResult.value = await distributionApi.simulatePlayerCall(detail.value?.player.player_id || props.playerId, {
       model: simModel.value.trim(),
     })
   } catch (err: unknown) {
@@ -377,7 +383,9 @@ async function toggleRpSample(sampleId: string) {
 
   sampleLoadingId.value = sampleId
   try {
-    const res = await distributionApi.getPlayerRpSampleDetail(props.playerId, sampleId)
+    const target = detail.value?.player.player_id || props.playerId
+    const res = await distributionApi.getPlayerRpSampleDetail(target, sampleId)
+    if (privacyStore.screenshotMode || target !== detail.value?.player.player_id) return
     sampleDetailMap.value = { ...sampleDetailMap.value, [sampleId]: res }
   } catch (err: unknown) {
     toast.error(err instanceof Error ? err.message : '加载 RP 请求原文失败')
@@ -423,11 +431,14 @@ function formatJsonPayload(payload: unknown): string {
                   <h3 class="text-base font-bold text-gray-900 truncate">
                     {{ privacyStore.maskPlayerName(detail.player.display_name, detail.player.discord_id) }}
                   </h3>
+                  <Badge size="sm" variant="blue">
+                    {{ detail.player.source === 'config' ? '常驻' : detail.player.source === 'admin' ? '手动' : 'Discord' }}
+                  </Badge>
                   <Badge
                     size="sm"
                     :variant="detail.player.enabled ? 'green' : 'red'"
                   >
-                    {{ detail.player.enabled ? '正常启用' : '已封禁' }}
+                    {{ detail.player.enabled ? '正常启用' : detail.player.token_enabled ? '已过期或分组停用' : '已停用' }}
                   </Badge>
                   <span class="px-2 py-0.5 rounded-md bg-gray-100 text-gray-700 text-[11px] font-medium">
                     {{ detail.player.group_name || detail.player.group_id }}
@@ -459,6 +470,13 @@ function formatJsonPayload(payload: unknown): string {
                         class="w-3 h-3"
                       />
                     </button>
+                  </span>
+                </div>
+                <div class="flex flex-wrap gap-1.5 text-xs">
+                  <span v-for="(entry, index) in detail.player.available_summary" :key="index"
+                    :title="entry.remaining === -1 ? '不限次数' : '剩余次数'"
+                    class="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-800">
+                    {{ entry.model }} · {{ entry.remaining === -1 ? '∞' : entry.remaining }}
                   </span>
                 </div>
               </div>
@@ -503,13 +521,13 @@ function formatJsonPayload(payload: unknown): string {
               </Button>
 
               <Button
-                :variant="detail.player.enabled ? 'danger' : 'outline'"
+                :variant="detail.player.token_enabled ? 'danger' : 'outline'"
                 size="sm"
                 :loading="actionBusy"
                 @click="handleToggleBan"
               >
                 <Ban class="w-3.5 h-3.5" />
-                <span>{{ detail.player.enabled ? '封禁' : '解封恢复' }}</span>
+                <span>{{ detail.player.token_enabled ? '停用' : '启用' }}</span>
               </Button>
             </div>
           </div>
@@ -652,7 +670,9 @@ function formatJsonPayload(payload: unknown): string {
                       <div
                         v-if="'device_id' in record"
                         class="font-mono break-all text-indigo-800"
-                      >{{ privacyStore.maskDeviceId(record.device_id) }}</div>
+                      >{{ privacyStore.maskDeviceId(record.device_id) }}
+                        <span v-if="record.device_id.startsWith('ipua_')" class="text-gray-500">（按 IP 与客户端推测）</span>
+                      </div>
                       <FootprintIp
                         :ip="'ip' in record ? record.ip : record.last_ip"
                         :country="'country' in record ? record.country : record.last_country"
@@ -892,7 +912,8 @@ function formatJsonPayload(payload: unknown): string {
                     <span>基座: {{ simResult.base_model }}</span>
                     <span>· 渠道: {{ simResult.channel.toUpperCase() }}</span>
                     <span v-if="simResult.grant_title">· 命中包: {{ simResult.grant_title }}</span>
-                    <span v-if="simResult.remaining_in_source !== null">· 余 {{ simResult.remaining_in_source }} 次</span>
+                    <span v-if="simResult.remaining_in_source === -1" title="不限次数">· ∞</span>
+                    <span v-else-if="simResult.remaining_in_source !== null">· 余 {{ simResult.remaining_in_source }} 次</span>
                     <span>· 状态码: {{ simResult.reason_code }}</span>
                   </div>
                 </div>

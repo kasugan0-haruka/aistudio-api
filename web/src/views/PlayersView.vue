@@ -40,10 +40,8 @@ import {
   Eye,
   EyeOff,
   Gift,
-  KeyRound,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Shield,
   Sparkles,
@@ -52,7 +50,7 @@ import {
   Zap,
 } from 'lucide-vue-next'
 
-type SubView = 'players' | 'groups' | 'credentials'
+type SubView = 'players' | 'groups'
 
 const route = useRoute()
 const router = useRouter()
@@ -63,7 +61,7 @@ const { copy, copied } = useClipboard()
 
 const activeSubView = ref<SubView>('players')
 
-// ─── 主视图：Discord 玩家一等公民账本 ───
+// ─── 主视图：统一账号账本 ───
 const players = ref<PlayerListItem[]>([])
 const playersTotal = ref(0)
 const playersLoading = ref(false)
@@ -77,12 +75,14 @@ const drawerPlayerId = ref<string | null>(null)
 const drawerAutoGrant = ref(false)
 
 const filterOptions: Array<{ key: PlayerListFilter; label: string }> = [
-  { key: 'all', label: '全部玩家' },
+  { key: 'all', label: '全部账号' },
+  { key: 'external', label: '长期 / 手动' },
+  { key: 'discord', label: 'Discord 玩家' },
   { key: 'has_quota', label: '有可用额度' },
   { key: 'exhausted', label: '额度已耗尽' },
   { key: 'recent_error', label: '近期报错' },
   { key: 'shared_ip', label: '同 IP / 同设备' },
-  { key: 'disabled', label: '已封禁' },
+  { key: 'disabled', label: '已停用' },
 ]
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined
@@ -122,54 +122,45 @@ function selectFilter(f: PlayerListFilter) {
 const totalPages = computed(() => Math.max(1, Math.ceil(playersTotal.value / pageSize)))
 
 function openPlayerDrawer(p: PlayerListItem, openGrant = false) {
-  drawerPlayerId.value = p.player_id || p.discord_id || p.token_key
+  drawerPlayerId.value = p.player_id
   drawerAutoGrant.value = openGrant
   drawerOpen.value = true
 }
 
-// ─── 子视图 2 & 3：身份组规则 & 管理员与外部凭据（完整保留原 /distribution 能力） ───
+// ─── 身份组与账号规则 ───
 const groups = ref<IdentityGroup[]>([])
-const tokens = ref<UnifiedToken[]>([])
 const catalog = ref<AvailableModelsCatalog | null>(null)
 const catalogLoading = ref(false)
 const syncingGe = ref(false)
-const credSearch = ref('')
 const revealedKeys = ref<Set<string>>(new Set())
 const busyKey = ref<string | null>(null)
 const busyGrantId = ref<string | null>(null)
 
-const externalCredentials = computed(() => {
-  const q = credSearch.value.trim().toLowerCase()
-  return tokens.value.filter((t) => {
-    // 优先展示 config/admin 外部凭据，同时也允许搜索查看任意底层密钥
-    const isExternal = t.source !== 'user' || Boolean(q)
-    if (!isExternal) return false
-    if (!q) return true
-    return (
-      t.name.toLowerCase().includes(q) ||
-      t.masked_key.toLowerCase().includes(q) ||
-      t.group_id.toLowerCase().includes(q) ||
-      (t.discord_id && t.discord_id.toLowerCase().includes(q))
-    )
-  })
+watch(() => privacyStore.screenshotMode, (masked) => {
+  if (masked) {
+    revealedKeys.value.clear()
+    tokenModalOpen.value = false
+  }
 })
 
-const groupMap = computed(() => {
-  const m = new Map<string, IdentityGroup>()
-  for (const g of groups.value) m.set(g.id, g)
-  return m
-})
-
-async function fetchGroupsAndTokens() {
+async function fetchGroups() {
   try {
-    const [grpRes, tokRes] = await Promise.all([
-      distributionApi.listGroups(),
-      distributionApi.listTokens(),
-    ])
-    groups.value = grpRes
-    tokens.value = tokRes
+    groups.value = await distributionApi.listGroups()
   } catch (err: unknown) {
-    toast.error(err instanceof Error ? err.message : '加载身份组与外部凭据失败')
+    toast.error(err instanceof Error ? err.message : '加载身份组失败')
+  }
+}
+
+async function editAccount(p: PlayerListItem) {
+  if (p.source === 'user' || privacyStore.screenshotMode) return
+  busyKey.value = p.player_id
+  try {
+    const tok = await distributionApi.getAccount(p.player_id)
+    if (!privacyStore.screenshotMode) openEditTokenModal(tok)
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '加载账号失败')
+  } finally {
+    busyKey.value = null
   }
 }
 
@@ -190,7 +181,7 @@ usePolling(
     if (activeSubView.value === 'players') {
       await fetchPlayers()
     } else {
-      await fetchGroupsAndTokens()
+      await fetchGroups()
     }
   },
   12000,
@@ -199,11 +190,11 @@ usePolling(
 
 function onGlobalRefresh() {
   void fetchPlayers()
-  void fetchGroupsAndTokens()
+  void fetchGroups()
 }
 
 onMounted(() => {
-  void fetchGroupsAndTokens()
+  void fetchGroups()
   if (route.query.inspect && typeof route.query.inspect === 'string') {
     drawerPlayerId.value = route.query.inspect
     drawerAutoGrant.value = false
@@ -309,7 +300,7 @@ async function handleSaveGroup() {
       toast.success(`已创建身份组「${cleanName}」`)
     }
     groupModalOpen.value = false
-    await fetchGroupsAndTokens()
+    await fetchGroups()
   } catch (err: unknown) {
     toast.error(err instanceof Error ? err.message : '保存身份组失败')
   } finally {
@@ -330,7 +321,7 @@ async function handleDeleteGroup(grp: IdentityGroup) {
   try {
     await distributionApi.deleteGroup(grp.id)
     toast.success(`已删除身份组「${grp.name}」`)
-    await fetchGroupsAndTokens()
+    await fetchGroups()
   } catch (err: unknown) {
     toast.error(err instanceof Error ? err.message : '删除身份组失败')
   } finally {
@@ -338,7 +329,7 @@ async function handleDeleteGroup(grp: IdentityGroup) {
   }
 }
 
-// ─── 管理员与外部凭据 Modal CRUD ───
+// ─── 账号配置 ───
 const tokenModalOpen = ref(false)
 const editingToken = ref<UnifiedToken | null>(null)
 const savingToken = ref(false)
@@ -385,6 +376,7 @@ function openCreateTokenModal() {
 
 function openEditTokenModal(tok: UnifiedToken) {
   editingToken.value = tok
+  tokenForm.ttlHours = 24
   tokenForm.name = tok.name
   tokenForm.customKey = ''
   tokenForm.groupId = tok.group_id || 'default'
@@ -420,6 +412,10 @@ async function handleSaveToken() {
     toast.error('自定义模型白名单至少需要勾选 1 项')
     return
   }
+  if (!tokenForm.unlimitedQuota && tokenForm.quotaRequests <= 0 && !Object.values(tokenForm.modelQuotas).some(n => n > 0)) {
+    toast.error('有限额度需要设置总次数或至少一个分模型配额桶')
+    return
+  }
   const allowedModelsValue = tokenForm.overrideModels ? tokenForm.allowedModels : null
 
   savingToken.value = true
@@ -439,17 +435,15 @@ async function handleSaveToken() {
         enabled: tokenForm.enabled,
         reset_usage: tokenForm.resetUsage,
       }
-      if (editingToken.value.storage === 'sqlite') {
-        if (tokenForm.expiryMode === 'never') {
-          payload.expires_at = null
-        } else if (tokenForm.expiryMode === 'datetime') {
-          payload.expires_at = beijingDatetimeLocalToIso(tokenForm.expiresAtLocal)
-        } else {
-          payload.expires_at = Date.now() / 1000 + Math.max(0.5, Number(tokenForm.ttlHours) || 24) * 3600
-        }
+      if (tokenForm.expiryMode === 'never') {
+        payload.expires_at = null
+      } else if (tokenForm.expiryMode === 'datetime') {
+        payload.expires_at = beijingDatetimeLocalToIso(tokenForm.expiresAtLocal)
+      } else {
+        payload.expires_at = Date.now() / 1000 + Math.max(0.1, Number(tokenForm.ttlHours) || 24) * 3600
       }
-      await distributionApi.updateToken(editingToken.value.key, payload)
-      toast.success(`已更新凭据「${cleanName}」`)
+      await distributionApi.updateAccount(editingToken.value.player_id, payload)
+      toast.success(`已更新账号「${cleanName}」`)
     } else {
       const payload: CreateTokenPayload = {
         name: cleanName,
@@ -466,60 +460,25 @@ async function handleSaveToken() {
         enabled: tokenForm.enabled,
         persist_to_config: tokenForm.persistToConfig,
       }
-      if (!tokenForm.persistToConfig) {
-        if (tokenForm.expiryMode === 'ttl') {
-          payload.ttl_hours = Math.max(0.5, Number(tokenForm.ttlHours) || 24)
-        } else if (tokenForm.expiryMode === 'datetime') {
-          payload.expires_at = beijingDatetimeLocalToIso(tokenForm.expiresAtLocal)
-        }
+      if (tokenForm.expiryMode === 'ttl') {
+        payload.ttl_hours = Math.max(0.1, Number(tokenForm.ttlHours) || 24)
+      } else if (tokenForm.expiryMode === 'datetime') {
+        payload.expires_at = beijingDatetimeLocalToIso(tokenForm.expiresAtLocal)
       }
       await distributionApi.createToken(payload)
-      toast.success(`已签发外部/管理凭据「${cleanName}」`)
+      toast.success(`已新建账号「${cleanName}」`)
     }
     tokenModalOpen.value = false
-    await Promise.all([fetchGroupsAndTokens(), fetchPlayers()])
+    await Promise.all([fetchGroups(), fetchPlayers()])
   } catch (err: unknown) {
-    toast.error(err instanceof Error ? err.message : '保存凭据失败')
+    toast.error(err instanceof Error ? err.message : '保存账号失败')
   } finally {
     savingToken.value = false
   }
 }
 
-async function handleToggleToken(tok: UnifiedToken) {
-  busyKey.value = tok.key
-  try {
-    await distributionApi.updateToken(tok.key, { enabled: !tok.enabled })
-    toast.success(`已${!tok.enabled ? '启用' : '停用'}凭据`)
-    await fetchGroupsAndTokens()
-  } catch (err: unknown) {
-    toast.error(err instanceof Error ? err.message : '更新状态失败')
-  } finally {
-    busyKey.value = null
-  }
-}
-
-async function handleRotateToken(tok: UnifiedToken) {
-  if (tok.storage !== 'sqlite') return
-  const ok = await confirm({
-    title: '旋转重置密钥',
-    message: `确定重新生成「${privacyStore.maskPlayerName(tok.name, tok.discord_id)}」的密钥串吗？`,
-    confirmText: '确认旋转',
-    variant: 'primary',
-  })
-  if (!ok) return
-  busyKey.value = tok.key
-  try {
-    await distributionApi.rotateToken(tok.key)
-    toast.success('已生成新密钥串')
-    await fetchGroupsAndTokens()
-  } catch (err: unknown) {
-    toast.error(err instanceof Error ? err.message : '旋转密钥失败')
-  } finally {
-    busyKey.value = null
-  }
-}
-
 async function handleDeleteToken(tok: UnifiedToken) {
+  if (tok.source === 'user') return
   const ok = await confirm({
     title: '删除凭据',
     message: `确定吊销并删除凭据「${privacyStore.maskPlayerName(tok.name, tok.discord_id)}」吗？`,
@@ -527,11 +486,12 @@ async function handleDeleteToken(tok: UnifiedToken) {
     variant: 'danger',
   })
   if (!ok) return
-  busyKey.value = tok.key
+  busyKey.value = tok.player_id
   try {
-    await distributionApi.deleteToken(tok.key)
-    toast.success('已删除凭据')
-    await fetchGroupsAndTokens()
+    await distributionApi.deleteAccount(tok.player_id)
+    tokenModalOpen.value = false
+    toast.success('已删除账号')
+    await fetchPlayers()
   } catch (err: unknown) {
     toast.error(err instanceof Error ? err.message : '删除凭据失败')
   } finally {
@@ -544,11 +504,10 @@ async function handleRevokeGrantInModal(g: TokenGrant) {
   try {
     await distributionApi.revokeGrant(g.id)
     toast.success('已撤回活动奖励包')
-    await fetchGroupsAndTokens()
     if (editingToken.value) {
-      editingToken.value =
-        tokens.value.find((t) => t.key === editingToken.value?.key) || editingToken.value
+      editingToken.value = await distributionApi.getAccount(editingToken.value.player_id)
     }
+    await fetchPlayers()
   } catch (err: unknown) {
     toast.error(err instanceof Error ? err.message : '撤回失败')
   } finally {
@@ -585,14 +544,14 @@ function toggleKeyReveal(key: string) {
 
 <template>
   <div class="space-y-5">
-    <!-- Top Header & 3 Sub-view Switcher -->
+    <!-- 账号与身份组 -->
     <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
       <div>
         <h2 class="text-xl font-bold text-gray-900 tracking-tight">
-          玩家与访问权限管理
+          账号与访问权限管理
         </h2>
         <p class="text-xs text-gray-500 mt-0.5">
-          一人一固定 Key 统一账本：3 秒查清任一成员可用模型、优先扣减包、模拟调用排障与最近 2 条去重 RP 请求原文。
+          点击账号查看调用记录、足迹与额度，或模拟模型准入。
         </p>
       </div>
 
@@ -614,7 +573,7 @@ function toggleKeyReveal(key: string) {
           @click="activeSubView = 'players'"
         >
           <Users class="w-3.5 h-3.5" />
-          <span>👤 Discord 玩家账本</span>
+          <span>👤 统一账号账本</span>
           <span class="px-1.5 py-0.2 rounded-full bg-gray-100 text-gray-600 text-[10px] font-mono">
             {{ playersTotal }}
           </span>
@@ -639,26 +598,11 @@ function toggleKeyReveal(key: string) {
           </span>
         </button>
 
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="activeSubView === 'credentials'"
-          class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer"
-          :class="
-            activeSubView === 'credentials'
-              ? 'bg-brand-50 text-brand-700 ring-1 ring-brand-200/80'
-              : 'text-gray-600 hover:text-gray-900 hover:bg-gray-50'
-          "
-          @click="activeSubView = 'credentials'"
-        >
-          <KeyRound class="w-3.5 h-3.5" />
-          <span>🔑 管理员与外部凭据</span>
-        </button>
       </div>
     </div>
 
     <!-- ═════════════════════════════════════════════════════════════════════ -->
-    <!-- 子视图 1：👤 Discord 玩家账本（主视图）                                 -->
+    <!-- 子视图 1：👤 统一账号账本（主视图）                                 -->
     <!-- ═════════════════════════════════════════════════════════════════════ -->
     <template v-if="activeSubView === 'players'">
       <!-- Search & Filter Capsules Toolbar -->
@@ -673,7 +617,7 @@ function toggleKeyReveal(key: string) {
               autocorrect="off"
               autocapitalize="none"
               spellcheck="false"
-              placeholder="搜昵称、Discord ID、历史 IP、国家码、设备 ID、Key 尾号或分组…"
+              placeholder="搜昵称、账号 ID、历史 IP、国家码、设备 ID、Key 尾号或分组…"
               class="w-full pl-9 pr-3 py-1.5 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500"
             >
           </div>
@@ -696,9 +640,15 @@ function toggleKeyReveal(key: string) {
           </div>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <Button variant="primary" size="sm" :disabled="privacyStore.screenshotMode" @click="openCreateTokenModal">
+            <Plus class="w-3.5 h-3.5" /> 新建账号
+          </Button>
+          <Button variant="secondary" size="sm" :loading="syncingGe" @click="handleSyncGe">
+            <RefreshCw class="w-3.5 h-3.5" /> 同步 GE 密钥
+          </Button>
           <Button
-            variant="primary"
+            variant="secondary"
             size="sm"
             @click="router.push({ path: '/issuance', query: { tab: 'direct' } })"
           >
@@ -714,7 +664,7 @@ function toggleKeyReveal(key: string) {
           v-if="!playersLoading && players.length === 0"
           class="py-14 text-center text-xs text-gray-400"
         >
-          没有匹配的 Discord 玩家记录
+          没有匹配的账号
         </div>
 
         <div
@@ -724,9 +674,9 @@ function toggleKeyReveal(key: string) {
           <table class="w-full text-left border-collapse text-xs">
             <thead>
               <tr class="bg-gray-50/85 border-b border-gray-100 text-[11px] font-semibold text-gray-500 whitespace-nowrap">
-                <th class="py-3 px-4">玩家昵称 / 凭据尾号</th>
+                <th class="py-3 px-4">账号 / 密钥</th>
                 <th class="py-3 px-3">身份组</th>
-                <th class="py-3 px-3">可用模型额度胶囊</th>
+                <th class="py-3 px-3">模型可用额度</th>
                 <th class="py-3 px-3 text-center">在途 / 并发</th>
                 <th class="py-3 px-3 text-right">今日实扣</th>
                 <th class="py-3 px-3 text-center">24h 报错</th>
@@ -737,7 +687,7 @@ function toggleKeyReveal(key: string) {
             <tbody class="divide-y divide-gray-100">
               <tr
                 v-for="p in players"
-                :key="p.player_id || p.token_key"
+                :key="p.player_id"
                 class="hover:bg-brand-50/25 transition-colors cursor-pointer"
                 :class="{ 'opacity-60 bg-gray-50/60': !p.enabled }"
                 @click="openPlayerDrawer(p, false)"
@@ -748,12 +698,15 @@ function toggleKeyReveal(key: string) {
                     <span class="font-bold text-gray-900">
                       {{ privacyStore.maskPlayerName(p.display_name, p.discord_id) }}
                     </span>
+                    <Badge size="sm" :variant="p.source === 'config' ? 'blue' : p.source === 'admin' ? 'green' : 'purple'">
+                      {{ p.source === 'config' ? '常驻' : p.source === 'admin' ? '手动' : 'Discord' }}
+                    </Badge>
                     <Badge
                       v-if="!p.enabled"
                       size="sm"
                       variant="red"
                     >
-                      已封禁
+                      已停用
                     </Badge>
                   </div>
                   <div class="text-[11px] font-mono text-gray-400 mt-0.5 flex flex-wrap items-center gap-x-2">
@@ -763,11 +716,18 @@ function toggleKeyReveal(key: string) {
                     <span v-if="p.discord_id && !privacyStore.screenshotMode">
                       {{ p.discord_id }}
                     </span>
-                    <span
-                      v-if="p.key_suffix && !privacyStore.screenshotMode"
-                      class="px-1.5 py-0.1 rounded bg-gray-100 text-gray-600"
-                    >
-                      ••••{{ p.key_suffix }}
+                    <span v-if="!privacyStore.screenshotMode" class="inline-flex items-center gap-1.5" @click.stop>
+                      <code class="text-gray-600 break-all select-all">{{ revealedKeys.has(p.token_key) ? p.token_key : '••••' + p.key_suffix }}</code>
+                      <button type="button" :title="revealedKeys.has(p.token_key) ? '隐藏 Key' : '显示完整 Key'"
+                        class="p-1 hover:text-brand-600" @click="toggleKeyReveal(p.token_key)">
+                        <EyeOff v-if="revealedKeys.has(p.token_key)" class="w-3.5 h-3.5" />
+                        <Eye v-else class="w-3.5 h-3.5" />
+                      </button>
+                      <button type="button" title="复制完整 Key" class="p-1 hover:text-brand-600"
+                        @click="copy(p.token_key, p.player_id, '已复制完整 Key')">
+                        <Check v-if="copied === p.player_id" class="w-3.5 h-3.5 text-emerald-600" />
+                        <Copy v-else class="w-3.5 h-3.5" />
+                      </button>
                     </span>
                   </div>
                   <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500">
@@ -802,26 +762,26 @@ function toggleKeyReveal(key: string) {
                   </span>
                 </td>
 
-                <!-- 3. 可用模型额度胶囊 -->
+                <!-- 3. 模型可用额度 -->
                 <td class="py-3 px-3">
                   <div
                     v-if="p.available_summary && p.available_summary.length > 0"
                     class="flex flex-wrap gap-1.5"
                   >
                     <span
-                      v-for="av in p.available_summary"
-                      :key="av.model"
+                      v-for="(av, index) in p.available_summary"
+                      :key="index"
                       class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-mono font-semibold border"
                       :class="
                         av.model.startsWith('ge/') || av.model === 'ge/*'
                           ? 'bg-blue-50 text-blue-700 border-blue-200/80'
                           : 'bg-emerald-50 text-emerald-800 border-emerald-200/80'
                       "
-                      :title="`${av.model}: 剩余 ${av.remaining} 次${av.expires_at ? ` (${formatBeijingTime(av.expires_at)} 到期)` : ''}`"
+                      :title="av.remaining === -1 ? '不限次数' : `${av.model}: 剩余 ${av.remaining} 次${av.expires_at ? ` (${formatBeijingTime(av.expires_at)} 到期)` : ''}`"
                     >
                       <span>{{ shortModelTag(av.model) }}</span>
                       <span class="opacity-50">·</span>
-                      <strong>{{ av.remaining }}</strong>
+                      <strong>{{ av.remaining === -1 ? '∞' : av.remaining }}</strong>
                     </span>
                   </div>
                   <span
@@ -877,6 +837,11 @@ function toggleKeyReveal(key: string) {
                   @click.stop
                 >
                   <div class="inline-flex items-center gap-1.5">
+                    <Button v-if="p.source !== 'user'" variant="ghost" size="sm"
+                      title="编辑账号配置" :disabled="privacyStore.screenshotMode"
+                      :loading="busyKey === p.player_id" @click="editAccount(p)">
+                      <Edit3 class="w-3.5 h-3.5" /> 编辑
+                    </Button>
                     <Button
                       variant="secondary"
                       size="sm"
@@ -1028,191 +993,6 @@ function toggleKeyReveal(key: string) {
       </div>
     </template>
 
-    <!-- ═════════════════════════════════════════════════════════════════════ -->
-    <!-- 子视图 3：🔑 管理员与外部凭据（完整保留手动签发 / 常驻配置凭据能力）        -->
-    <!-- ═════════════════════════════════════════════════════════════════════ -->
-    <template v-else>
-      <div class="bg-white border border-gray-200/85 rounded-2xl p-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div class="relative flex-1 max-w-md">
-          <Search class="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            v-model="credSearch"
-            type="search"
-            placeholder="检索管理签发/常驻配置密钥（输入关键词亦可定位任意底层凭据）…"
-            class="w-full pl-9 pr-3 py-1.5 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:border-brand-500"
-          >
-        </div>
-
-        <div class="flex items-center gap-2 flex-wrap">
-          <Button
-            variant="outline"
-            size="sm"
-            :loading="syncingGe"
-            @click="handleSyncGe"
-          >
-            <RefreshCw class="w-3.5 h-3.5 text-blue-600" />
-            <span>同步密钥至 GE (:8800)</span>
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            @click="openCreateTokenModal"
-          >
-            <Plus class="w-3.5 h-3.5" />
-            <span>签发管理/外部密钥</span>
-          </Button>
-        </div>
-      </div>
-
-      <div class="bg-white border border-gray-200/85 rounded-2xl shadow-xs overflow-hidden">
-        <div
-          v-if="externalCredentials.length === 0"
-          class="py-12 text-center text-xs text-gray-400"
-        >
-          当前无匹配的外部或管理签发凭据
-        </div>
-
-        <div
-          v-else
-          class="overflow-x-auto"
-        >
-          <table class="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr class="bg-gray-50/85 border-b border-gray-100 text-[11px] font-semibold text-gray-500">
-                <th class="py-3 px-4">备注名称 / 来源</th>
-                <th class="py-3 px-3">密钥 (Token)</th>
-                <th class="py-3 px-3">分组 / 配额</th>
-                <th class="py-3 px-3">限流 / 到期</th>
-                <th class="py-3 px-3 text-center">启用</th>
-                <th class="py-3 px-4 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-gray-100">
-              <tr
-                v-for="tok in externalCredentials"
-                :key="`${tok.storage}:${tok.key}`"
-                class="hover:bg-gray-50/60"
-              >
-                <td class="py-3 px-4">
-                  <div class="flex items-center gap-2">
-                    <span class="font-bold text-gray-900">
-                      {{ privacyStore.maskPlayerName(tok.name, tok.discord_id) }}
-                    </span>
-                    <Badge
-                      size="sm"
-                      :variant="tok.source === 'config' ? 'blue' : tok.source === 'admin' ? 'green' : 'purple'"
-                    >
-                      {{ tok.source === 'config' ? 'config常驻' : tok.source === 'admin' ? '管理签发' : tok.source }}
-                    </Badge>
-                  </div>
-                </td>
-
-                <td class="py-3 px-3 font-mono">
-                  <div class="inline-flex items-center gap-1.5">
-                    <span class="px-2 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-800">
-                      {{
-                        privacyStore.screenshotMode
-                          ? 'sk-••••-HIDDEN'
-                          : revealedKeys.has(tok.key)
-                            ? tok.key
-                            : tok.masked_key
-                      }}
-                    </span>
-                    <button
-                      v-if="!privacyStore.screenshotMode"
-                      type="button"
-                      class="p-1 text-gray-400 hover:text-gray-700 cursor-pointer"
-                      @click="toggleKeyReveal(tok.key)"
-                    >
-                      <EyeOff
-                        v-if="revealedKeys.has(tok.key)"
-                        class="w-3.5 h-3.5"
-                      />
-                      <Eye
-                        v-else
-                        class="w-3.5 h-3.5"
-                      />
-                    </button>
-                    <button
-                      v-if="!privacyStore.screenshotMode"
-                      type="button"
-                      class="p-1 text-gray-400 hover:text-brand-600 cursor-pointer"
-                      @click="copy(tok.key, tok.key, '已复制密钥')"
-                    >
-                      <Check
-                        v-if="copied === tok.key"
-                        class="w-3.5 h-3.5 text-emerald-500"
-                      />
-                      <Copy
-                        v-else
-                        class="w-3.5 h-3.5"
-                      />
-                    </button>
-                  </div>
-                </td>
-
-                <td class="py-3 px-3 font-mono text-[11px]">
-                  <div>分组: {{ groupMap.get(tok.group_id)?.name || tok.group_id }}</div>
-                  <div class="text-gray-500">
-                    {{
-                      tok.unlimited_quota
-                        ? `常驻不限 (已用 ${tok.used_requests})`
-                        : `常驻 ${tok.used_requests}/${tok.quota_requests}`
-                    }}
-                  </div>
-                </td>
-
-                <td class="py-3 px-3 font-mono text-[11px] text-gray-500">
-                  <div>RPM {{ tok.rpm_limit || '∞' }} · 并发 {{ tok.max_concurrency || '∞' }}</div>
-                  <div>{{ tok.expires_at ? formatBeijingTime(tok.expires_at, { withYear: true }) : '永久有效' }}</div>
-                </td>
-
-                <td class="py-3 px-3 text-center">
-                  <input
-                    type="checkbox"
-                    :checked="tok.enabled"
-                    :disabled="busyKey === tok.key"
-                    class="w-4 h-4 rounded accent-emerald-600 cursor-pointer"
-                    @change="handleToggleToken(tok)"
-                  >
-                </td>
-
-                <td class="py-3 px-4 text-right">
-                  <div class="inline-flex items-center gap-1">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      @click="openEditTokenModal(tok)"
-                    >
-                      <Edit3 class="w-3.5 h-3.5" />
-                      <span>编辑</span>
-                    </Button>
-                    <Button
-                      v-if="tok.storage === 'sqlite'"
-                      variant="outline"
-                      size="sm"
-                      :disabled="busyKey === tok.key"
-                      @click="handleRotateToken(tok)"
-                    >
-                      <RotateCcw class="w-3.5 h-3.5" />
-                    </Button>
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      :disabled="busyKey === tok.key"
-                      @click="handleDeleteToken(tok)"
-                    >
-                      <Trash2 class="w-3.5 h-3.5" />
-                    </Button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </template>
-
     <!-- 右侧滑出：玩家透视抽屉 -->
     <PlayerDrawer
       v-model="drawerOpen"
@@ -1335,7 +1115,7 @@ function toggleKeyReveal(key: string) {
     <!-- 签发/编辑外部与管理密钥弹窗 -->
     <Modal
       v-model="tokenModalOpen"
-      :title="editingToken ? `编辑凭据 · ${editingToken.name}` : '签发管理 / 外部常驻凭据'"
+      :title="editingToken ? `编辑账号配置 · ${editingToken.name}` : '新建账号'"
       max-width="2xl"
     >
       <form
@@ -1391,7 +1171,7 @@ function toggleKeyReveal(key: string) {
                 type="checkbox"
                 class="rounded accent-emerald-600"
               >
-              <span>写入 <code>config.yaml</code> 作为永久常驻密钥</span>
+              <span>写入 <code>config.yaml</code> 作为常驻账号</span>
             </label>
           </div>
         </div>
@@ -1462,6 +1242,28 @@ function toggleKeyReveal(key: string) {
 
           <ModelQuotaBucketsField v-model="tokenForm.modelQuotas" />
         </div>
+        <div class="space-y-3 p-3.5 border border-gray-200 rounded-xl text-xs text-gray-700">
+          <div class="flex flex-wrap gap-4 items-center">
+            <label class="inline-flex items-center gap-2">
+              <input v-model="tokenForm.enabled" type="checkbox" class="accent-emerald-600"> 启用账号
+            </label>
+            <label v-if="editingToken" class="inline-flex items-center gap-2 text-amber-800">
+              <input v-model="tokenForm.resetUsage" type="checkbox" class="accent-amber-600"> 保存时清零基础配额已用计数
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <label for="account-validity">有效期</label>
+            <select id="account-validity" v-model="tokenForm.expiryMode" class="border border-gray-200 rounded-lg px-2 py-1.5">
+              <option value="never">长期有效</option>
+              <option value="ttl">从保存起算（小时）</option>
+              <option value="datetime">指定时间（北京时间）</option>
+            </select>
+            <input v-if="tokenForm.expiryMode === 'ttl'" v-model.number="tokenForm.ttlHours"
+              type="number" required min="0.1" step="any" class="w-24 border border-gray-200 rounded-lg px-2 py-1.5">
+            <input v-if="tokenForm.expiryMode === 'datetime'" v-model="tokenForm.expiresAtLocal"
+              type="datetime-local" required class="border border-gray-200 rounded-lg px-2 py-1.5">
+          </div>
+        </div>
 
         <div
           v-if="editingToken?.active_grants?.length"
@@ -1490,6 +1292,10 @@ function toggleKeyReveal(key: string) {
       </form>
 
       <template #footer>
+        <Button v-if="editingToken && editingToken.source !== 'user'" variant="danger" class="mr-auto"
+          :disabled="savingToken" :loading="busyKey === editingToken.player_id" @click="handleDeleteToken(editingToken)">
+          <Trash2 class="w-3.5 h-3.5" /> 删除账号
+        </Button>
         <Button
           variant="secondary"
           @click="tokenModalOpen = false"
@@ -1502,7 +1308,7 @@ function toggleKeyReveal(key: string) {
           form="players-token-form"
           :loading="savingToken"
         >
-          保存凭据
+          保存账号
         </Button>
       </template>
     </Modal>

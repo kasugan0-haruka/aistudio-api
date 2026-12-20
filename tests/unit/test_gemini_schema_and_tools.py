@@ -443,14 +443,23 @@ def test_normalize_gemini_request_deduplicates_and_covers_builtin_tools():
 
 def test_normalize_gemini_request_rejects_unsupported_thinking_level():
     """Verify unsupported thinkingLevel values raise ValueError instead of silent coercion."""
-    req_max = GeminiGenerateContentRequest.model_validate(
-        {
-            "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
-            "generationConfig": {"thinkingConfig": {"thinkingLevel": "MAX"}},
-        }
+
+    def normalize(level):
+        req = GeminiGenerateContentRequest.model_validate(
+            {
+                "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+                "generationConfig": {"thinkingConfig": {"thinkingLevel": level}},
+            }
+        )
+        return normalize_gemini_request(req, "gemini-4-hydrogen")
+
+    # MAX is a supported compatibility alias. Unknown labels must still fail.
+    assert (
+        normalize("MAX").generation_config_overrides
+        == normalize("HIGH").generation_config_overrides
     )
     with pytest.raises(ValueError, match="Unsupported thinkingLevel"):
-        normalize_gemini_request(req_max, "gemini-4-hydrogen")
+        normalize("INVALID_LEVEL")
 
 
 def test_normalize_gemini_request_enforces_gemini4_thinking_and_cached_content_and_max_tokens(

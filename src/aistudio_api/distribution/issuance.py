@@ -156,14 +156,18 @@ def _grant(conn, uid, reward, source, source_id, batch, now, expires):
 
 
 def _targets(conn, req, now):
-    players = conn.execute(
-        """SELECT t.discord_id,t.key,t.group_id,v.username FROM managed_tokens t
-        LEFT JOIN verified_users v ON t.discord_id=v.discord_id JOIN identity_groups g ON g.id=t.group_id
-        WHERE t.source='user' AND t.enabled=1 AND g.enabled=1 AND (t.expires_at IS NULL OR t.expires_at>?)""",
-        (now,),
-    ).fetchall()
+    groups = {
+        r["id"] for r in conn.execute("SELECT id FROM identity_groups WHERE enabled=1")
+    }
+    players = [
+        t
+        for t in db.list_unified_tokens()
+        if t["enabled"]
+        and t["group_id"] in groups
+        and (t["expires_at"] is None or t["expires_at"] > now)
+    ]
     if req.target_mode == "group":
-        return {p["discord_id"] for p in players if p["group_id"] == req.group_id}
+        return {p["player_id"] for p in players if p["group_id"] == req.group_id}
     if req.target_mode == "fault_window":
         start, end = req.fault_window_start, req.fault_window_end
         if start is None or end is None or end < start:
@@ -180,17 +184,18 @@ def _targets(conn, req, now):
                 or "超时" in str(e["error_message"])
             )
         }
-        return affected & {p["discord_id"] for p in players}
+        return affected & {p["player_id"] for p in players}
     ids = set()
     for name in req.player_identifiers:
-        matches = [p for p in players if name in (p["discord_id"], p["key"])] or [
+        matches = [p for p in players if name in (p["player_id"], p["key"])] or [
             p
             for p in players
-            if p["username"] and p["username"].casefold() == name.casefold()
+            if p["discord_username"]
+            and p["discord_username"].casefold() == name.casefold()
         ]
         if len(matches) != 1:
             raise HTTPException(400, "存在未找到、停用或重名的玩家")
-        ids.add(matches[0]["discord_id"])
+        ids.add(matches[0]["player_id"])
     return ids
 
 

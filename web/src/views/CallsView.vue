@@ -96,7 +96,7 @@ const currentPage = ref(1)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
 const windowOptions: Array<{ key: CallsWindow; label: string }> = [
-  { key: 'quota_day', label: '16:00 配额日' },
+  { key: 'quota_day', label: '各渠道配额日' },
   { key: 'bjt_day', label: '北京自然日' },
   { key: '1h', label: '近 1h' },
   { key: '24h', label: '近 24h' },

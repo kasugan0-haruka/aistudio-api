@@ -11,29 +11,34 @@ from fastapi import HTTPException, Request
 
 from . import call_journal as journal, enforcer, issuance
 from .client_meta import summarize_user_agent
+from .diagnostics import _known_secrets, safe_caller_label
 from .store import distribution_store as db, is_player_ip, normalize_client_ip
 
 
 def token_for(identifier):
-    token = db.get_managed_token(identifier)
-    if not token:
-        with db.connect() as conn:
-            row = conn.execute(
-                "SELECT key FROM managed_tokens WHERE source='user' AND discord_id=?",
-                (identifier,),
-            ).fetchone()
-        if row:
-            token = db.get_managed_token(row[0])
-    if not token or token["source"] != "user":
-        raise HTTPException(404, "未找到该玩家")
-    return token
+    tokens = db.list_unified_tokens()
+    for field in ("player_id", "key"):
+        for token in tokens:
+            if token[field] == identifier:
+                return token
+    blocked = _known_secrets()
+    for token in sorted(tokens, key=lambda t: bool(t["discord_id"])):
+        if identifier in (
+            token["name"],
+            token["discord_display_name"],
+            safe_caller_label(token["name"], blocked=blocked),
+        ):
+            return token
+    raise HTTPException(404, "未找到该账号")
 
 
 def _player(token, group, stats):
     key = token["key"]
-    uid = token["discord_id"]
+    uid = token["player_id"]
     grants = [g for g in token["active_grants"] if not g["is_exhausted"]]
     expiry = [g["expires_at"] for g in grants if g["expires_at"] is not None]
+    if token["expires_at"] is not None:
+        expiry.append(token["expires_at"])
     summary = []
     for source in [*grants, token]:
         patterns = source["allowed_models"] or group["allowed_models"]
@@ -60,7 +65,10 @@ def _player(token, group, stats):
                 )
     return {
         "player_id": uid,
-        "discord_id": uid,
+        "discord_id": token["discord_id"],
+        "created_at": token["created_at"],
+        "unlimited_quota": token["unlimited_quota"],
+        "token_enabled": token["enabled"],
         "display_name": token["discord_display_name"] or token["name"],
         "discord_username": token["discord_username"],
         "last_ip": stats.get("last_ip"),
@@ -100,18 +108,36 @@ def _player(token, group, stats):
 def _stats(uid=None, query=""):
     now = time.time()
     start = journal.window_start("quota_day", now)
+    ge_start, _ = journal.ge_quota_window(now)
     values = defaultdict(dict)
     clause = "WHERE discord_id=?" if uid else ""
     params = (uid,) if uid else ()
     with db.connect() as conn:
+        labels = journal.legacy_callers(conn)
+        call_clause = ""
+        call_params = ()
+        if uid:
+            label = next((name for name, owner in labels.items() if owner == uid), None)
+            call_clause = (
+                "WHERE discord_id=? OR (COALESCE(discord_id,'')='' AND caller=?)"
+            )
+            call_params = (uid, label)
         for r in conn.execute(
-            f"""SELECT discord_id,MAX(started_at),
-        SUM(CASE WHEN started_at>=? THEN -json_extract(event_json,'$.settlement_delta') ELSE 0 END),
-        SUM(CASE WHEN started_at>=? AND json_extract(event_json,'$.status')!='ok' THEN 1 ELSE 0 END)
-        FROM call_events {clause} GROUP BY discord_id""",
-            (start, now - 86400, *params),
+            f"""SELECT discord_id, CASE WHEN COALESCE(discord_id,'')='' THEN caller END AS legacy,
+                MAX(started_at),
+                SUM(CASE WHEN started_at >= (CASE WHEN channel='ge' THEN ? ELSE ? END) THEN -json_extract(event_json,'$.settlement_delta') ELSE 0 END),
+                SUM(CASE WHEN started_at>=? AND json_extract(event_json,'$.status')!='ok' THEN 1 ELSE 0 END)
+                FROM call_events {call_clause} GROUP BY discord_id,legacy""",
+            (ge_start, start, now - 86400, *call_params),
         ):
-            values[r[0]].update(last=r[1], used=r[2], errors=r[3])
+            owner = r[0] or labels.get(r[1])
+            if owner:
+                stats = values[owner]
+                stats.update(
+                    last=max(r[2], stats.get("last", 0)),
+                    used=stats.get("used", 0) + (r[3] or 0),
+                    errors=stats.get("errors", 0) + r[4],
+                )
         for r in conn.execute(
             f"SELECT discord_id,SUM(used_requests) FROM token_grants {clause} GROUP BY discord_id",
             params,
@@ -121,8 +147,16 @@ def _stats(uid=None, query=""):
             f"""SELECT u.discord_id,u.last_ip,u.last_ip_at,r.country,r.last_ua,r.last_source
                 FROM verified_users u LEFT JOIN user_ip_records r
                     ON r.discord_id=u.discord_id AND r.ip=u.last_ip
-                {"WHERE u.discord_id=?" if uid else ""}""",
-            params,
+                {"WHERE u.discord_id=?" if uid else ""}
+                UNION ALL
+                SELECT discord_id,ip,last_seen_at,country,last_ua,last_source FROM (
+                    SELECT r.*, ROW_NUMBER() OVER (
+                        PARTITION BY discord_id ORDER BY last_seen_at DESC, ip
+                    ) AS seq FROM user_ip_records r
+                    WHERE NOT EXISTS (SELECT 1 FROM verified_users u WHERE u.discord_id=r.discord_id)
+                    {"AND r.discord_id=?" if uid else ""}
+                ) WHERE seq=1""",
+            params * 2,
         ):
             values[r[0]].update(
                 last_ip=r[1],
@@ -183,22 +217,21 @@ def players(q, filter_by, limit, offset):
     stats = _stats(query=ip if ip != "unknown" else q)
     rows = []
     for t in db.list_unified_tokens():
-        if t["source"] != "user":
-            continue
-        row = _player(
-            t, groups.get(t["group_id"], groups["default"]), stats[t["discord_id"]]
-        )
+        info = stats[t["player_id"]]
+        row = _player(t, groups.get(t["group_id"], groups["default"]), info)
         last_ip = row["last_ip"] or ""
-        footprint_match = stats[t["discord_id"]].get("footprint_match") or (
+        footprint_match = info.get("footprint_match") or (
             ip == last_ip if ip != "unknown" else q in last_ip
         )
         if (
             q
+            and q not in t["name"].casefold()
             and not footprint_match
             and not any(
                 q in str(row[k] or "").casefold()
                 for k in (
                     "display_name",
+                    "player_id",
                     "discord_username",
                     "discord_id",
                     "group_id",
@@ -211,12 +244,18 @@ def players(q, filter_by, limit, offset):
         if {
             "all": True,
             "disabled": not row["enabled"],
-            "has_quota": bool(row["available_summary"]),
-            "exhausted": not row["available_summary"],
+            "external": t["source"] != "user",
+            "discord": t["source"] == "user",
+            "has_quota": row["enabled"] and bool(row["available_summary"]),
+            "exhausted": row["enabled"] and not row["available_summary"],
             "recent_error": row["errors_24h"] > 0,
             "shared_ip": row["related_user_count"] > 0,
         }[filter_by]:
             rows.append(row)
+    rows.sort(
+        key=lambda r: (r["last_used_at"] or 0, r["source"] != "user", r["created_at"]),
+        reverse=True,
+    )
     return {"total": len(rows), "items": rows[offset : offset + limit]}
 
 
@@ -287,7 +326,7 @@ def simulate(token, model):
 
 
 def detail(token, visible):
-    uid = token["discord_id"]
+    uid = token["player_id"]
     player = _player(token, db.get_group(token["group_id"]), _stats(uid)[uid])
     with db.connect() as conn:
         ip_records = [
@@ -347,6 +386,10 @@ def detail(token, visible):
                 (uid,),
             )
         ]
+        external = {uid: label for label, uid in journal.legacy_callers(conn).items()}
+        for peer in [*shared_ip_accounts, *shared_device_accounts]:
+            if peer["discord_id"] in external:
+                peer["display_name"] = external[peer["discord_id"]]
     now = time.time()
     next_id = next(
         (g["id"] for g in token["active_grants"] if not g["is_exhausted"]), None

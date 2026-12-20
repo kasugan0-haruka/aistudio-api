@@ -9,7 +9,13 @@ from pydantic import BaseModel
 
 from aistudio_api.api.dependencies import get_runtime_state
 from aistudio_api.application.model_catalog import ModelCatalog
-from aistudio_api.distribution import diagnostics, ge_channel, lottery
+from aistudio_api.distribution import (
+    diagnostics,
+    enforcer,
+    ge_channel,
+    lottery,
+    players,
+)
 from aistudio_api.distribution.store import distribution_store
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
@@ -159,10 +165,40 @@ async def create_distribution_token(req: TokenCreateRequest) -> dict[str, Any]:
     return created
 
 
+# The management UI uses stable IDs so credentials stay out of access logs.
+@router.get("/accounts/{player_id}")
+def account_config(player_id: str) -> dict[str, Any]:
+    token = players.token_for(player_id)
+    if token["player_id"] != player_id:
+        raise HTTPException(404, "未找到该账号")
+    return token
+
+
+@router.put("/accounts/{player_id}")
+async def update_account(player_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    token = account_config(player_id)
+    if token["source"] == "user" and set(payload) - {"enabled"}:
+        raise HTTPException(403, "Discord 验证账号仅支持停启用或换 Key")
+    return await update_distribution_token(token["key"], payload)
+
+
+@router.post("/accounts/{player_id}/rotate")
+async def rotate_account(player_id: str) -> dict[str, Any]:
+    return await rotate_distribution_token(account_config(player_id)["key"])
+
+
+@router.delete("/accounts/{player_id}")
+async def delete_account(player_id: str) -> dict[str, bool]:
+    return await delete_distribution_token(account_config(player_id)["key"])
+
+
 @router.post("/tokens/{token_key:path}/rotate")
 async def rotate_distribution_token(token_key: str) -> dict[str, Any]:
     try:
-        rotated = distribution_store.rotate_managed_token_key(token_key)
+        with enforcer._ENFORCER_LOCK:
+            if enforcer.active_concurrency_for_key(token_key):
+                raise HTTPException(409, "该账号尚有在途调用，请结算后换 Key")
+            rotated = distribution_store.rotate_managed_token_key(token_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if rotated is None:
@@ -196,7 +232,11 @@ async def update_distribution_token(
 
 @router.delete("/tokens/{token_key:path}")
 async def delete_distribution_token(token_key: str) -> dict[str, bool]:
-    if not distribution_store.delete_unified_token(token_key):
+    try:
+        deleted = distribution_store.delete_unified_token(token_key)
+    except ValueError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    if not deleted:
         raise HTTPException(status_code=404, detail="未找到该 API Key")
     ge_channel.sync_keys_to_ge()
     return {"ok": True}

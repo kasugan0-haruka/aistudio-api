@@ -342,10 +342,13 @@ def test_list_models_includes_decision_and_quota_family_cooldowns(
         "aistudio_api.infrastructure.gateway.model_discovery.model_discovery", svc
     )
     store = AccountStore(accounts_dir=tmp_path / "accounts")
+    # Free has no Pro Preview quota. Both families must start available.
     acc = store.save_account(
-        name="acc1", email="u1@test.com", storage_state={"cookies": []}
+        name="acc1", email="u1@test.com", storage_state={"cookies": []}, tier="Pro"
     )
     rotator = AccountRotator(store)
+    assert rotator.is_account_available(acc.id, model="gemini-3.1-pro-preview")
+    assert rotator.is_account_available(acc.id, model="gemini-3.8-flash")
     rotator.record_rate_limited(acc.id, model="gemini-3.8-flash")
 
     assert rotator.is_account_available(acc.id, model="gemini-3.8-flash") is False

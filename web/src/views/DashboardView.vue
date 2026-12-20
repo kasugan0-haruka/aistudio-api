@@ -42,7 +42,7 @@ const drawerOpen = ref(false)
 const drawerPlayerId = ref<string | null>(null)
 
 const windowOptions: Array<{ key: OverviewWindow; label: string }> = [
-  { key: 'quota_day', label: '16:00 配额日' },
+  { key: 'quota_day', label: '各渠道配额日' },
   { key: 'bjt_day', label: '北京自然日' },
   { key: '1h', label: '近 1h' },
   { key: '24h', label: '近 24h' },

@@ -89,7 +89,11 @@ def _ge_admin():
         return None
     with _ge_lock:
         now = time.monotonic()
-        if _ge_cache[0] == base and now < _ge_cache[1]:
+        if (
+            _ge_cache[0] == base
+            and now < _ge_cache[1]
+            and (not _ge_cache[2] or _ge_cache[2]["next_reset_at"] > time.time())
+        ):
             return _ge_cache[2]
         result = None
         try:
@@ -119,9 +123,6 @@ def _ge_admin():
             server_sec = (
                 data.get("server") if isinstance(data.get("server"), dict) else {}
             )
-            settings_sec = (
-                data.get("settings") if isinstance(data.get("settings"), dict) else {}
-            )
             stats = {**data, **data.get("stats", {}), **data.get("quota", {})}
             raw_quota = stats.get("quota_daily", stats.get("daily_limit"))
             if raw_quota is None and today_total:
@@ -148,16 +149,8 @@ def _ge_admin():
                 skipped = int(stats.get("skipped_today", stats.get("skipped", 0)))
                 answered_default = max(0, used - skipped)
             reset = float(stats.get("next_reset_at") or 0)
-            if reset == 0 and settings_sec.get("timezone"):
-                from datetime import timedelta
-                from zoneinfo import ZoneInfo
-
-                tz = ZoneInfo(str(settings_sec["timezone"]))
-                local_dt = datetime.fromtimestamp(time.time(), tz)
-                next_mid = local_dt.replace(
-                    hour=0, minute=0, second=0, microsecond=0
-                ) + timedelta(days=1)
-                reset = next_mid.timestamp()
+            if reset <= 0:
+                reset = journal.ge_quota_window(time.time())[1]
             if not math.isfinite(reset) or quota < 0 or used < 0:
                 raise ValueError
             result = {
@@ -193,10 +186,14 @@ def _ge_admin():
         return result
 
 
-def ge_state(rows, now, reset):
+def ge_state(rows, now):
+    _, reset = journal.ge_quota_window(now)
     state = _ge_admin()
     if state is None:
-        answered = sum(r["status"] == "ok" for r in rows)
+        answered = sum(
+            r["status"] == "ok" and r["settlement_status"] != "free_ge_skipped"
+            for r in rows
+        )
         skipped = sum(r["settlement_status"] == "free_ge_skipped" for r in rows)
         used = answered + skipped
         state = {
@@ -212,8 +209,14 @@ def ge_state(rows, now, reset):
             "next_reset_at": reset,
             "stale": True,
         }
-    reset = state["next_reset_at"] or reset
-    return dict(state, next_reset_at=reset, seconds_remaining=max(0, int(reset - now)))
+    if state.get("next_reset_at", 0) > 0:
+        reset = state["next_reset_at"]
+    return dict(
+        state,
+        quota_timezone=journal.GE_QUOTA_TZ.key,
+        next_reset_at=reset,
+        seconds_remaining=max(0, int(reset - now)),
+    )
 
 
 def account_stats(state):
@@ -404,7 +407,11 @@ def liabilities(model, rows, rewards):
         amount = issuance.exposure(r, model) * n
         if not amount:
             continue
-        if kind.endswith("_unspent") and r["quota_requests"] and _is_multi_family_grant(r):
+        if (
+            kind.endswith("_unspent")
+            and r["quota_requests"]
+            and _is_multi_family_grant(r)
+        ):
             kind = "shared_max_exposure"
         amounts[kind] += amount
     total = sum(amounts.values())
@@ -452,10 +459,10 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
         k503 = params.k503
     if reserve_ratio is None:
         reserve_ratio = params.reserve_ratio
-    events = journal.events(start, now)
+    events = journal.window_events("quota_day", now)
     stats = account_stats(state)
     rewards = list(_obligations(now, exclude))
-    ge = ge_state([r for r in events if r["channel"] == "ge"], now, reset)
+    ge = ge_state([r for r in events if r["channel"] == "ge"], now)
     models = []
     attention = set()
     for model in (*MODELS, "ge/*"):
@@ -611,10 +618,8 @@ def preview(state, req):
     )
     if end <= start:
         raise HTTPException(400, "到期时间必须晚于发放时间")
-    fraction = min(1, max(0, reset["next_reset_at"] - start) / (end - start))
-    note = None
-    if fraction < 1:
-        note = f"距离 {reset['hour']:02d}:{reset['minute']:02d} 重置约 {reset['seconds_remaining'] / 3600:.1f} 小时，约 {fraction:.0%} 落在当前周期，{1 - fraction:.0%} 结转"
+    fractions = {}
+    notes = []
     targets = []
     warnings = []
     reward = req.model_dump()
@@ -622,6 +627,21 @@ def preview(state, req):
         per = issuance.exposure(reward, m["model"])
         if not per:
             continue
+        channel = m["channel"]
+        if channel not in fractions:
+            boundary = snap["ge_status"] if channel == "ge" else reset
+            fraction = min(1, max(0, boundary["next_reset_at"] - start) / (end - start))
+            fractions[channel] = fraction
+            if fraction < 1:
+                title = (
+                    "GE 太平洋零点"
+                    if channel == "ge"
+                    else f"PG {reset['hour']:02d}:{reset['minute']:02d}"
+                )
+                notes.append(
+                    f"距离 {title} 重置约 {boundary['seconds_remaining'] / 3600:.1f} 小时，约 {fraction:.0%} 落在当前周期，{1 - fraction:.0%} 结转"
+                )
+        fraction = fractions[channel]
         s, d = m["supply"], m["liabilities"]
         existing = d["outstanding_total"]
         new = req.recipient_count * per
@@ -662,9 +682,9 @@ def preview(state, req):
         warning = "有效期不足一小时且超出安全容量，可能集中排队"
     return {
         "projected_issuance": req.recipient_count * issuance.remaining(reward),
-        "crosses_reset": fraction < 1,
-        "today_window_fraction": fraction,
-        "cross_reset_note": note,
+        "crosses_reset": bool(notes),
+        "today_window_fraction": min(fractions.values(), default=1),
+        "cross_reset_note": "。".join(notes) or None,
         "throughput_warning": warning,
         "targets": targets,
         "warnings": warnings,

@@ -89,6 +89,29 @@ export const distributionApi = {
     })
   },
 
+  getAccount(playerId: string): Promise<UnifiedToken> {
+    return request<UnifiedToken>(`/api/distribution/accounts/${encodeURIComponent(playerId)}`)
+  },
+
+  updateAccount(playerId: string, payload: UpdateTokenPayload): Promise<UnifiedToken> {
+    return request<UnifiedToken>(`/api/distribution/accounts/${encodeURIComponent(playerId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  deleteAccount(playerId: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/api/distribution/accounts/${encodeURIComponent(playerId)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  rotateAccount(playerId: string): Promise<UnifiedToken> {
+    return request<UnifiedToken>(`/api/distribution/accounts/${encodeURIComponent(playerId)}/rotate`, {
+      method: 'POST',
+    })
+  },
+
   updateToken(tokenKey: string, payload: UpdateTokenPayload): Promise<UnifiedToken> {
     return request<UnifiedToken>(`/api/distribution/tokens/${encodeURIComponent(tokenKey)}`, {
       method: 'PUT',

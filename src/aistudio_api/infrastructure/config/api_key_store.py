@@ -211,6 +211,7 @@ def add_configured_api_key(
     max_concurrency: int | None = None,
     quota_requests: int | None = None,
     model_quotas: dict[str, int] | None = None,
+    expires_at: float | None = None,
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Thread-safely append a new API key entry to config.yaml. Raises ValueError on duplicate."""
@@ -233,6 +234,8 @@ def add_configured_api_key(
             "key": new_key,
             "created_at": created_at,
         }
+        if expires_at is not None:
+            new_entry["expires_at"] = expires_at
         _apply_optional_fields(
             new_entry,
             allowed_models=allowed_models
@@ -283,6 +286,9 @@ def update_configured_api_key(
     key_value: str,
     *,
     new_name: str | None = None,
+    new_key: str | None = None,
+    account_uid: str | None = None,
+    expires_at: object = _UNSET_FIELD,
     allowed_models: object = _UNSET_FIELD,
     group_id: object = _UNSET_FIELD,
     enabled: object = _UNSET_FIELD,
@@ -305,6 +311,17 @@ def update_configured_api_key(
         updated_item: dict[str, Any] | None = None
         for item in existing_items:
             if item["key"] == key_value:
+                if new_key is not None:
+                    if any(other["key"] == new_key for other in existing_items):
+                        raise ValueError("该 API Key 已存在")
+                    item["key"] = new_key
+                    if account_uid:
+                        item["account_uid"] = account_uid
+                if expires_at is not _UNSET_FIELD:
+                    if expires_at is None:
+                        item.pop("expires_at", None)
+                    else:
+                        item["expires_at"] = expires_at
                 if new_name is not None:
                     item["name"] = new_name.strip() if new_name.strip() else "API Key"
                 _apply_optional_fields(

@@ -110,7 +110,14 @@ def delete_code(campaign_id: str):
 def list_players(
     q: str = Query("", description="玩家资料、历史 IP、国家码或设备 ID"),
     filter_by: Literal[
-        "all", "has_quota", "exhausted", "recent_error", "disabled", "shared_ip"
+        "all",
+        "external",
+        "discord",
+        "has_quota",
+        "exhausted",
+        "recent_error",
+        "disabled",
+        "shared_ip",
     ] = Query(
         "all", alias="filter", description="shared_ip 匹配同 IP 或同设备的关联账号"
     ),
@@ -120,7 +127,24 @@ def list_players(
     return players.players(q, filter_by, limit, offset)
 
 
-@router.get("/players/{player_id}")
+@router.get("/players/{player_id:path}/rp-samples/{sample_id}")
+def sample(player_id: str, sample_id: str):
+    for row in journal.samples(players.token_for(player_id)["player_id"]):
+        if row["sample_id"] == sample_id:
+            return row
+    raise HTTPException(404, "未找到该请求原文")
+
+
+class Simulation(BaseModel):
+    model: str = Field(min_length=1)
+
+
+@router.post("/players/{player_id:path}/simulate")
+def simulate(player_id: str, req: Simulation):
+    return players.simulate(players.token_for(player_id), req.model)
+
+
+@router.get("/players/{player_id:path}")
 async def player_detail(player_id: str, state=Depends(get_runtime_state)):
     token = players.token_for(player_id)
     try:
@@ -133,23 +157,6 @@ async def player_detail(player_id: str, state=Depends(get_runtime_state)):
             raise
         visible = []
     return players.detail(token, visible)
-
-
-@router.get("/players/{player_id}/rp-samples/{sample_id}")
-def sample(player_id: str, sample_id: str):
-    for row in journal.samples(players.token_for(player_id)["discord_id"]):
-        if row["sample_id"] == sample_id:
-            return row
-    raise HTTPException(404, "未找到该请求原文")
-
-
-class Simulation(BaseModel):
-    model: str = Field(min_length=1)
-
-
-@router.post("/players/{player_id}/simulate")
-def simulate(player_id: str, req: Simulation):
-    return players.simulate(players.token_for(player_id), req.model)
 
 
 @router.get("/calls")
@@ -166,8 +173,8 @@ def calls(
     offset: int = Query(0, ge=0),
 ):
     now = time.time()
-    rows = journal.events(
-        journal.window_start(window, now),
+    rows = journal.window_events(
+        window,
         now,
         channel=channel,
         model=model,
@@ -201,7 +208,9 @@ def overview(window: Window = "quota_day", state=Depends(get_runtime_state)):
     snap = capacity.snapshot(state)
     now = snap["as_of"]
     start = journal.window_start(window, now)
-    rows = journal.events(start, now)
+    rows = journal.window_events(window, now)
+    if window == "quota_day":
+        start = min(start, journal.ge_quota_window(now)[0])
     groups = journal.groups(rows)
     hours = {}
     failures = []

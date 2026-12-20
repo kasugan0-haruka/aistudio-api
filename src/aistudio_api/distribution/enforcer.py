@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import secrets
@@ -185,6 +186,7 @@ class ResolvedTokenPolicy:
     caller: str
     source: str = "config"
     discord_id: str | None = None
+    account_uid: str | None = None
     group_id: str = "default"
     base_allowed_models: list[str] = field(default_factory=lambda: ["*"])
     allowed_models: list[str] = field(default_factory=lambda: ["*"])
@@ -233,7 +235,7 @@ def _union_model_patterns(
     return merged or ["*"]
 
 
-_ip_throttle: OrderedDict[tuple[str, str], float] = OrderedDict()
+_ip_throttle: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 _ip_lock = threading.Lock()
 
 
@@ -248,7 +250,15 @@ def _record_api_ip(conn: HTTPConnection, uid: str, now: float) -> None:
     ip, country, ua = extract_client_metadata(conn)
     if not is_player_ip(ip):
         return
-    key = (uid, ip)
+    # API clients cannot send the browser's /claim-scoped device cookie.
+    # Label fallback observations separately: IP + UA is not proof of a device.
+    client_id = conn.headers.get("x-device-id", "").strip()[:256]
+    signal = client_id or (ip + "\0" + ua if ua else "")
+    device = ""
+    if signal:
+        prefix = "api_" if client_id else "ipua_"
+        device = prefix + hashlib.sha256(signal.encode()).hexdigest()[:24]
+    key = (uid, ip, device if client_id else "")
     with _ip_lock:
         last = _ip_throttle.get(key)
         if last is not None and now - last < 3600:
@@ -260,7 +270,14 @@ def _record_api_ip(conn: HTTPConnection, uid: str, now: float) -> None:
     try:
         with distribution_store.connect() as db, db:
             record_user_ip_in_tx(
-                db, uid, ip, "api_call", now, country=country, user_agent=ua
+                db,
+                uid,
+                ip,
+                "api_call",
+                now,
+                country=country,
+                user_agent=ua,
+                device_id=device,
             )
     except sqlite3.Error as exc:
         get_logger("auth").warning("API 足迹写入失败: %s", exc)
@@ -320,8 +337,13 @@ def authenticate_connection(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # 4. Managed token in distribution.db
+    # YAML and SQLite credentials share admission, grants, and accounting.
     managed = distribution_store.get_managed_token(token, now_ts=now)
+    if managed is None:
+        for item in yaml_items:
+            if secrets.compare_digest(token, str(item.get("key") or "")):
+                managed = distribution_store.get_yaml_token(item, now_ts=now)
+                break
     if managed is not None and secrets.compare_digest(token, str(managed["key"])):
         if not managed["enabled"] or (
             managed["expires_at"] is not None and float(managed["expires_at"]) <= now
@@ -352,11 +374,7 @@ def authenticate_connection(
             else list(grp["allowed_models"])
         )
         active_grants = list(managed.get("active_grants") or [])
-        effective_am = (
-            _union_model_patterns(base_am, active_grants)
-            if source == "user"
-            else list(base_am)
-        )
+        effective_am = _union_model_patterns(base_am, active_grants)
         tok_rpm = int(managed["rpm_limit"] or 0)
         grp_rpm = int(grp["rpm_limit"] or 0)
         tok_conc = int(managed["max_concurrency"] or 0)
@@ -365,6 +383,7 @@ def authenticate_connection(
             key=token,
             caller=str(managed["name"] or "managed-key"),
             source=source,
+            account_uid=managed["player_id"],
             discord_id=str(managed["discord_id"])
             if managed.get("discord_id")
             else None,
@@ -384,82 +403,14 @@ def authenticate_connection(
             max_concurrency=_combine_positive_limit(tok_conc, grp_conc),
             daily_request_limit=int(grp["daily_request_limit"] or 0),
             active_grants=active_grants,
-            is_managed=True,
+            is_managed=managed["storage"] == "sqlite",
             track_usage=True,
         )
-        if not simulate and policy.discord_id:
-            _record_api_ip(conn, policy.discord_id, now)
+        if not simulate and policy.account_uid:
+            _record_api_ip(conn, policy.account_uid, now)
         return policy
 
-    # 5. Static / policy-enriched key in config.yaml
-    for item in yaml_items:
-        item_key = str(item.get("key") or "")
-        if item_key and secrets.compare_digest(token, item_key):
-            if item.get("enabled", True) is False:
-                raise HTTPException(
-                    status_code=401,
-                    detail={
-                        "message": "API Key 已过期或已停用",
-                        "type": "authentication_error",
-                    },
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            gid = str(item.get("group_id") or "default")
-            grp = distribution_store.get_group(gid)
-            if not grp["enabled"]:
-                raise HTTPException(
-                    status_code=401,
-                    detail={
-                        "message": "API Key 所属分组已停用",
-                        "type": "authentication_error",
-                    },
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            item_am = item.get("allowed_models")
-            effective_am = (
-                list(item_am)
-                if isinstance(item_am, list) and item_am
-                else list(grp["allowed_models"])
-            )
-            q_req = int(item.get("quota_requests") or 0)
-            mq = (
-                dict(item["model_quotas"])
-                if isinstance(item.get("model_quotas"), dict)
-                else {}
-            )
-            unlimited = bool(item.get("unlimited_quota")) or (q_req == 0 and not mq)
-            tok_rpm = int(item.get("rpm_limit") or 0)
-            grp_rpm = int(grp["rpm_limit"] or 0)
-            tok_conc = int(item.get("max_concurrency") or 0)
-            grp_conc = int(grp["max_concurrency"] or 0)
-            daily_lim = int(grp["daily_request_limit"] or 0)
-            return ResolvedTokenPolicy(
-                key=token,
-                caller=str(item.get("name") or "API Key"),
-                source="config",
-                group_id=str(grp["id"]),
-                base_allowed_models=list(effective_am),
-                allowed_models=effective_am,
-                unlimited_quota=unlimited,
-                quota_requests=q_req,
-                model_quotas=mq,
-                token_rpm_limit=tok_rpm,
-                group_rpm_limit=grp_rpm,
-                rpm_limit=_combine_positive_limit(tok_rpm, grp_rpm),
-                token_max_concurrency=tok_conc,
-                group_max_concurrency=grp_conc,
-                max_concurrency=_combine_positive_limit(tok_conc, grp_conc),
-                daily_request_limit=daily_lim,
-                is_managed=False,
-                track_usage=bool(
-                    q_req > 0
-                    or mq
-                    or daily_lim > 0
-                    or distribution_store.exists_on_disk()
-                ),
-            )
-
-    # 6. Environment / settings.api_keys
+    # 5. Environment / settings.api_keys
     if any(secrets.compare_digest(token, ek) for ek in env_keys if ek):
         return ResolvedTokenPolicy(
             key=token,
@@ -503,7 +454,7 @@ def get_request_policy(request: Request) -> ResolvedTokenPolicy:
 def _user_has_usable_quota_for_model(
     policy: ResolvedTokenPolicy, requested_model: str
 ) -> bool:
-    """Return True iff a `source == 'user'` token currently has usable quota (grant or base) for `requested_model`."""
+    """Return True iff an account currently has usable quota (grant or base) for `requested_model`."""
     if not requested_model.strip():
         return False
 
@@ -552,7 +503,7 @@ def check_model_allowed(request: Request, requested_model: str) -> ResolvedToken
     policy = get_request_policy(request)
     if policy.is_admin or policy.is_anonymous:
         return policy
-    if policy.source == "user" and request.method == "GET":
+    if policy.account_uid and request.method == "GET":
         if not _user_has_usable_quota_for_model(policy, requested_model):
             raise HTTPException(
                 status_code=403,
@@ -565,7 +516,7 @@ def check_model_allowed(request: Request, requested_model: str) -> ResolvedToken
         return policy
     if not matches_model_patterns(policy.allowed_models, requested_model):
         if (
-            policy.source == "user"
+            policy.account_uid
             and request.method != "GET"
             and any(
                 g.get("is_exhausted")
@@ -598,7 +549,7 @@ def filter_model_items(
     policy = get_request_policy(request)
     if policy.is_admin or policy.is_anonymous:
         return items
-    if policy.source == "user":
+    if policy.account_uid:
         return [
             item
             for item in items
@@ -912,8 +863,18 @@ def acquire_token_lease(
         selected_base_bucket: str | None = None
         funded_by_base = False
 
-        if policy.is_managed and policy.source == "user":
-            m_row = distribution_store.get_managed_token(key, now_ts=now)
+        if policy.account_uid:
+            if policy.is_managed:
+                m_row = distribution_store.get_managed_token(key, now_ts=now)
+            else:
+                item = next(
+                    (t for t in get_configured_api_key_items() if t["key"] == key), None
+                )
+                m_row = (
+                    distribution_store.get_yaml_token(item, now_ts=now)
+                    if item
+                    else None
+                )
             if (
                 m_row is None
                 or not m_row["enabled"]
@@ -931,13 +892,8 @@ def acquire_token_lease(
                     headers={"WWW-Authenticate": "Bearer"},
                 )
 
-            discord_id = str(m_row.get("discord_id") or "").strip()
-            active_grants = (
-                distribution_store.list_active_grants_for_user(discord_id, now_ts=now)
-                if discord_id
-                else []
-            )
-
+            active_grants = m_row["active_grants"]
+            policy.active_grants = active_grants
             saw_matching_exhausted_grant = False
             for g in active_grants:
                 if not matches_model_patterns(g["allowed_models"], requested_model):
@@ -1017,7 +973,7 @@ def acquire_token_lease(
                     used_requests=int(m_row["used_requests"] or 0),
                     model_quotas=dict(m_row["model_quotas"] or {}),
                     used_model_quotas=dict(m_row["used_model_quotas"] or {}),
-                    is_user_token=True,
+                    is_user_token=policy.source == "user",
                     saw_matching_exhausted_grant=saw_matching_exhausted_grant,
                 )
                 funded_by_base = True
@@ -1047,47 +1003,6 @@ def acquire_token_lease(
                         "type": "permission_error",
                         "code": "model_not_allowed",
                     },
-                )
-
-            if not policy.unlimited_quota or bool(policy.model_quotas):
-                if policy.is_managed:
-                    m_row = distribution_store.get_managed_token(key, now_ts=now)
-                    if (
-                        m_row is None
-                        or not m_row["enabled"]
-                        or (
-                            m_row["expires_at"] is not None
-                            and float(m_row["expires_at"]) <= now
-                        )
-                    ):
-                        raise HTTPException(
-                            status_code=401,
-                            detail={
-                                "message": "API Key 已过期或已停用",
-                                "type": "authentication_error",
-                            },
-                            headers={"WWW-Authenticate": "Bearer"},
-                        )
-                    base_unlimited = bool(m_row["unlimited_quota"])
-                    base_q = int(m_row["quota_requests"] or 0)
-                    used_total = int(m_row["used_requests"] or 0)
-                    base_mq = dict(m_row["model_quotas"] or {})
-                    used_mq = dict(m_row["used_model_quotas"] or {})
-                else:
-                    used_total, used_mq = distribution_store.get_yaml_token_usage(key)
-                    base_unlimited = policy.unlimited_quota
-                    base_q = policy.quota_requests
-                    base_mq = policy.model_quotas
-
-                selected_base_bucket = _validate_base_quota_locked(
-                    token_key=key,
-                    requested_model=requested_model,
-                    unlimited_quota=base_unlimited,
-                    quota_requests=base_q,
-                    used_requests=used_total,
-                    model_quotas=base_mq,
-                    used_model_quotas=used_mq,
-                    is_user_token=False,
                 )
 
             funded_by_base = True

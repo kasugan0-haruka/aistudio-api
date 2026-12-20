@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -19,10 +19,11 @@ import anyio
 
 from aistudio_api.application.rotator_stats import quota_window
 from aistudio_api.config import get_effective_data_dir
+from aistudio_api.infrastructure.config import get_configured_api_key_items
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 from . import diagnostics
-from .store import distribution_store as db
+from .store import account_uid, distribution_store as db
 
 logger = get_logger("distribution.journal")
 _current: ContextVar[dict | None] = ContextVar("journal", default=None)
@@ -30,6 +31,15 @@ _active = {}
 _lock = threading.RLock()
 _sample_lock = threading.RLock()
 BJT = ZoneInfo("Asia/Shanghai")
+GE_QUOTA_TZ = ZoneInfo("America/Los_Angeles")
+
+
+def ge_quota_window(now: float) -> tuple[float, float]:
+    """Pacific calendar days can span 23, 24 or 25 hours."""
+    start = datetime.fromtimestamp(now, GE_QUOTA_TZ).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return start.timestamp(), (start + timedelta(days=1)).timestamp()
 
 
 def window_start(window, now):
@@ -61,16 +71,21 @@ def base_model(model):
 
 def bind(request, model, payload, stream):
     event = _current.get()
-    if event is None or "channel" in event:
+    if event is None:
         return
     policy = getattr(getattr(request, "state", None), "token_policy", None)
     if not policy:
+        return
+    uid = None if policy.is_admin else policy.account_uid
+    if uid and isinstance(payload, dict):
+        event["_payload"] = payload
+    if "channel" in event:
         return
     model = diagnostics.redact_secrets(model)
     ge = model.removeprefix("models/").lower().startswith("ge/")
     event.update(
         caller=diagnostics.safe_caller_label(policy.caller),
-        discord_id=policy.discord_id,
+        discord_id=uid,
         key_suffix=policy.key[-4:] if policy.key and not policy.is_admin else "",
         requested_model=model,
         base_model=base_model(model),
@@ -80,8 +95,6 @@ def bind(request, model, payload, stream):
         account_name="GE-VPS" if ge else "",
         stage="waiting",
     )
-    if policy.discord_id and policy.source == "user" and isinstance(payload, dict):
-        event["_payload"] = payload
     with _lock:
         _active[event["request_id"]] = event
 
@@ -356,7 +369,7 @@ def _finish(e, status):
         attempt_count=len(attempts),
     )
     persist({k: v for k, v in e.items() if not k.startswith("_")})
-    if "_payload" in e:
+    if e.get("discord_id") and "_payload" in e:
         save_sample(e["discord_id"], e, e["_payload"])
 
 
@@ -484,6 +497,35 @@ def _history(start, end):
                 continue
 
 
+def legacy_callers(conn):
+    """Caller-only events predate account IDs. Never claim another Discord ID."""
+    labels = {}
+    blocked = diagnostics._known_secrets()
+    for item in get_configured_api_key_items():
+        label = diagnostics.safe_caller_label(item["name"], blocked=blocked)
+        labels.setdefault(
+            label, account_uid(item["key"], saved=item.get("account_uid"))
+        )
+    for row in conn.execute(
+        "SELECT name, key, account_uid FROM managed_tokens WHERE COALESCE(discord_id,'')='' ORDER BY created_at DESC"
+    ):
+        label = diagnostics.safe_caller_label(row["name"], blocked=blocked)
+        labels.setdefault(label, account_uid(row["key"], saved=row["account_uid"]))
+    return labels
+
+
+def window_events(window, now, **filters):
+    start = window_start(window, now)
+    if window != "quota_day":
+        return events(start, now, **filters)
+    ge_start, _ = ge_quota_window(now)
+    return [
+        r
+        for r in events(min(start, ge_start), now, **filters)
+        if r["started_at"] >= (ge_start if r["channel"] == "ge" else start)
+    ]
+
+
 def events(
     start,
     end,
@@ -497,15 +539,20 @@ def events(
 ):
     clauses = ["started_at BETWEEN ? AND ?"]
     args = [start, end]
-    if uid:
-        clauses.append("discord_id=?")
-        args.append(uid)
     if channel:
         clauses.append("channel=?")
         args.append(channel)
     with db.connect() as conn:
+        labels = legacy_callers(conn)
+        if uid:
+            label = next((name for name, owner in labels.items() if owner == uid), None)
+            clauses.append(
+                "(discord_id=? OR (COALESCE(discord_id,'')='' AND caller=?))"
+            )
+            args.extend([uid, label])
+        blocked = diagnostics._known_secrets()
         names_by_uid = {
-            r[0]: diagnostics.safe_caller_label(r[1])
+            r[0]: diagnostics.safe_caller_label(r[1], blocked=blocked)
             for r in conn.execute(
                 "SELECT discord_id, name FROM managed_tokens WHERE source='user' AND discord_id IS NOT NULL"
             )
@@ -523,7 +570,13 @@ def events(
         ]
     for r in rows:
         uid_val = r.get("discord_id")
-        if uid_val and r.get("caller") in (None, "", "default") and uid_val in names_by_uid:
+        if not uid_val and r["caller"] in labels:
+            r["discord_id"] = labels[r["caller"]]
+        if (
+            uid_val
+            and r.get("caller") in (None, "", "default")
+            and uid_val in names_by_uid
+        ):
             r["caller"] = names_by_uid[uid_val]
     if not uid and start < (first or end):
         history = _history(start, min(first or end, end + 0.001))

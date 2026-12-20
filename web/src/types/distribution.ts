@@ -53,6 +53,7 @@ export interface TokenGrant {
 }
 
 export interface UnifiedToken {
+  player_id: string
   key: string
   masked_key: string
   name: string
@@ -590,7 +591,7 @@ export type MethodBudgetsConfig = Record<string, MethodBudgetRule>
 
 // ─── 2.3 玩家管理、模拟排障与去重全量 RP 请求原文 ───
 
-export type PlayerListFilter = 'all' | 'has_quota' | 'exhausted' | 'recent_error' | 'disabled' | 'shared_ip'
+export type PlayerListFilter = 'all' | 'external' | 'discord' | 'has_quota' | 'exhausted' | 'recent_error' | 'disabled' | 'shared_ip'
 
 export interface PlayerAvailableSummaryItem {
   model: string
@@ -600,9 +601,11 @@ export interface PlayerAvailableSummaryItem {
 
 export interface PlayerListItem {
   player_id: string
-  discord_id: string
+  discord_id: string | null
   display_name: string
-  discord_username: string
+  discord_username: string | null
+  token_enabled: boolean
+  unlimited_quota: boolean
   last_ip: string | null
   last_ip_at: number | null
   last_ip_country: string

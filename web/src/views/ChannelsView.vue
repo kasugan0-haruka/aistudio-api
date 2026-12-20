@@ -281,11 +281,12 @@ function openCalibrateModal(acc: CapacityAccountBreakdown) {
                 v-if="geStatus"
                 class="text-[11px] font-mono text-gray-400"
               >
-                距重置 {{ capacityStore.geCountdownText }}
+                距太平洋零点重置 {{ capacityStore.geCountdownText }}
               </span>
             </div>
             <p class="text-xs text-gray-500 mt-0.5">
-              权威对齐 <code>/admin/api/state</code>：成功回答与跳过请求均计入物理日配额消耗
+              美国太平洋时间每日零点重置（北京时间夏季 15:00、冬季 16:00）。回答与跳过均计入配额。
+              <span v-if="geStatus?.stale" class="text-amber-700">当前为网关流水估算。</span>
             </p>
           </div>
         </div>

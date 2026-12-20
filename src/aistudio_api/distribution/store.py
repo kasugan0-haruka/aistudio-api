@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import ipaddress
 import json
 import os
@@ -213,6 +214,22 @@ CREATE TABLE IF NOT EXISTS lottery_entries (
 CREATE INDEX IF NOT EXISTS idx_lottery_entries_discord
     ON lottery_entries(discord_id);
 """
+
+
+def account_uid(
+    key: str, discord_id: str | None = None, saved: str | None = None
+) -> str:
+    """Derive once from the original credential. Persist the ID on key rotation."""
+    if discord_id:
+        return discord_id
+    if (
+        saved
+        and saved.startswith("acct:")
+        and len(saved) == 17
+        and all(c in "0123456789abcdef" for c in saved[5:])
+    ):
+        return saved
+    return "acct:" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
 def normalize_client_ip(value: str | None) -> str:
@@ -632,6 +649,7 @@ class DistributionStore:
         with conn:
             conn.executescript(_SCHEMA_SQL)
             for table, columns in {
+                "managed_tokens": {"account_uid": "TEXT"},
                 "verified_users": {"last_ip": "TEXT", "last_ip_at": "REAL"},
                 "user_ip_records": {
                     "country": "TEXT NOT NULL DEFAULT ''",
@@ -1077,11 +1095,8 @@ class DistributionStore:
             )
         expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
         u_info = (verified_users_map or {}).get(discord_id) if discord_id else None
-        active_grants = (
-            list((grants_by_user or {}).get(discord_id, []))
-            if source == "user" and discord_id
-            else []
-        )
+        uid = account_uid(key_val, discord_id, row["account_uid"])
+        active_grants = list((grants_by_user or {}).get(uid, []))
         return {
             "key": key_val,
             "masked_key": mask_api_key(key_val),
@@ -1090,6 +1105,7 @@ class DistributionStore:
             "storage": "sqlite",
             "pool_id": pool_id,
             "pool_title": (pool_titles or {}).get(pool_id) if pool_id else None,
+            "player_id": uid,
             "discord_id": discord_id,
             "discord_username": u_info[0] if u_info else None,
             "discord_display_name": u_info[1] if u_info else None,
@@ -1139,8 +1155,8 @@ class DistributionStore:
                 uname = str(v_row["username"] or "").strip() or None
                 dname = str(v_row["display_name"] or "").strip() or None
                 verified_map[uid] = (uname, dname)
-            if str(row["source"] or "") == "user":
-                grants_map[uid] = cls._list_active_grants_in_conn(conn, uid, ts)
+        uid = account_uid(row["key"], row["discord_id"], row["account_uid"])
+        grants_map[uid] = cls._list_active_grants_in_conn(conn, uid, ts)
 
         return cls._row_to_managed_token(
             row,
@@ -1252,47 +1268,54 @@ class DistributionStore:
         if not clean_key:
             return None
 
-        yaml_keys = {str(x["key"]) for x in get_configured_api_key_items()}
-        with self.connect(create=False) as conn:
-            existing = (
-                conn.execute(
-                    "SELECT * FROM managed_tokens WHERE key=?", (clean_key,)
-                ).fetchone()
-                if conn is not None
-                else None
-            )
-
-        if existing is None:
-            if clean_key in yaml_keys:
-                raise ValueError("config.yaml 常驻密钥请在配置文件或删除重建中更换")
-            return None
-
-        with self.connect(create=True) as conn:
-            assert conn is not None
+        with self.connect() as conn:
+            yaml_items = {item["key"]: item for item in get_configured_api_key_items()}
             row = conn.execute(
                 "SELECT * FROM managed_tokens WHERE key=?", (clean_key,)
             ).fetchone()
-            if row is None:
+            if row is None and clean_key not in yaml_items:
                 return None
-
             new_key = generate_kasu_token()
             while (
-                new_key == clean_key
-                or new_key in yaml_keys
+                new_key in yaml_items
                 or conn.execute(
-                    "SELECT 1 FROM managed_tokens WHERE key=?", (new_key,)
+                    "SELECT 1 FROM managed_tokens WHERE key=? UNION ALL "
+                    "SELECT 1 FROM yaml_token_usage WHERE key=?",
+                    (new_key, new_key),
                 ).fetchone()
-                is not None
             ):
                 new_key = generate_kasu_token()
 
-            uid = str(row["discord_id"]) if row["discord_id"] else None
+            if row is None:
+                item = yaml_items[clean_key]
+                uid = account_uid(clean_key, saved=item.get("account_uid"))
+                # The YAML writer uses a locked atomic replace. Roll back the SQL
+                # migration if it fails, and undo the replace on SQL commit failure.
+                changed = None
+                try:
+                    with conn:
+                        conn.execute(
+                            "UPDATE yaml_token_usage SET key=? WHERE key=?",
+                            (new_key, clean_key),
+                        )
+                        changed = update_configured_api_key(
+                            clean_key, new_key=new_key, account_uid=uid
+                        )
+                        if changed is None:
+                            raise ValueError("常驻账号已变更，请刷新")
+                except Exception:
+                    if changed is not None:
+                        update_configured_api_key(new_key, new_key=clean_key)
+                    raise
+                return self.get_yaml_token(changed)
+
+            uid = account_uid(clean_key, row["discord_id"], row["account_uid"])
             with conn:
                 conn.execute(
-                    "UPDATE managed_tokens SET key=? WHERE key=?",
-                    (new_key, clean_key),
+                    "UPDATE managed_tokens SET key=?, account_uid=? WHERE key=?",
+                    (new_key, uid, clean_key),
                 )
-                if uid:
+                if row["discord_id"]:
                     conn.execute(
                         "UPDATE lottery_entries SET issued_key=? WHERE discord_id=? AND issued_key=?",
                         (new_key, uid, clean_key),
@@ -1483,6 +1506,7 @@ class DistributionStore:
                 max_concurrency=max(0, int(max_concurrency)),
                 quota_requests=norm_quota_req,
                 model_quotas=norm_mq or None,
+                expires_at=expires_at,
             )
             return self._yaml_item_to_unified(created_yaml, 0, {})
 
@@ -1557,8 +1581,10 @@ class DistributionStore:
             if isinstance(item.get("model_quotas"), dict)
             else {}
         )
+        expires = item.get("expires_at")
         return {
             "key": key_val,
+            "player_id": account_uid(key_val, saved=item.get("account_uid")),
             "masked_key": mask_api_key(key_val),
             "name": str(item.get("name") or "API Key"),
             "source": "config",
@@ -1581,16 +1607,28 @@ class DistributionStore:
             "enabled": bool(item.get("enabled", True)),
             "created_at": created_ts,
             "created_at_text": created_raw or None,
-            "expires_at": None,
-            "is_expired": False,
+            "expires_at": expires,
+            "is_expired": expires is not None and expires <= time.time(),
             "active_grants": [],
         }
+
+    def get_yaml_token(
+        self, item: dict[str, Any], *, now_ts: float | None = None
+    ) -> dict[str, Any]:
+        token = self._yaml_item_to_unified(
+            item, *self.get_yaml_token_usage(item["key"])
+        )
+        token["active_grants"] = self.list_active_grants_for_user(
+            token["player_id"], now_ts=now_ts
+        )
+        return token
 
     def list_unified_tokens(self) -> list[dict[str, Any]]:
         now = time.time()
         yaml_items = get_configured_api_key_items()
         usage_map: dict[str, tuple[int, dict[str, int]]] = {}
         managed_list: list[dict[str, Any]] = []
+        grants_by_user: dict[str, list[dict[str, Any]]] = {}
 
         with self.connect(create=False) as conn:
             if conn is not None:
@@ -1616,7 +1654,6 @@ class DistributionStore:
                         "SELECT discord_id, username, display_name FROM verified_users"
                     ).fetchall()
                 }
-                grants_by_user: dict[str, list[dict[str, Any]]] = {}
                 for g_row in conn.execute(
                     """
                     SELECT * FROM token_grants
@@ -1652,12 +1689,41 @@ class DistributionStore:
                 continue
             seen_keys.add(k)
             used_req, used_mq = usage_map.get(k, (0, {}))
-            unified.append(self._yaml_item_to_unified(y_item, used_req, used_mq))
+            token = self._yaml_item_to_unified(y_item, used_req, used_mq)
+            token["active_grants"] = grants_by_user.get(token["player_id"], [])
+            unified.append(token)
 
         for m_item in managed_list:
             if m_item["key"] not in seen_keys:
                 unified.append(m_item)
         return unified
+
+    def _claim_before_label_change(self, key: str) -> None:
+        """Preserve caller-only history when a label is renamed or freed."""
+        from .call_journal import legacy_callers
+
+        with self.connect() as conn, conn:
+            row = conn.execute(
+                "SELECT discord_id, account_uid FROM managed_tokens WHERE key=?", (key,)
+            ).fetchone()
+            if row is None:
+                item = next(
+                    (i for i in get_configured_api_key_items() if i["key"] == key), None
+                )
+                if item is None:
+                    return
+                uid = account_uid(key, saved=item.get("account_uid"))
+            elif row["discord_id"]:
+                return
+            else:
+                uid = account_uid(key, saved=row["account_uid"])
+            for label, owner in legacy_callers(conn).items():
+                if owner == uid:
+                    conn.execute(
+                        """UPDATE call_events SET discord_id=?, event_json=json_set(event_json, '$.discord_id', ?)
+                           WHERE caller=? AND COALESCE(discord_id,'')=''""",
+                        (uid, uid, label),
+                    )
 
     def update_unified_token(
         self, token_key: str, updates: dict[str, Any]
@@ -1665,6 +1731,9 @@ class DistributionStore:
         clean_key = (token_key or "").strip()
         if not clean_key:
             return None
+
+        if updates.get("name"):
+            self._claim_before_label_change(clean_key)
 
         # 1. Check managed_tokens first
         with self.connect(create=False) as conn:
@@ -1815,6 +1884,7 @@ class DistributionStore:
             max_concurrency=updates.get("max_concurrency", _UNSET_FIELD),
             quota_requests=updates.get("quota_requests", _UNSET_FIELD),
             model_quotas=updates.get("model_quotas", _UNSET_FIELD),
+            expires_at=updates.get("expires_at", _UNSET_FIELD),
         )
         if updated_yaml is None:
             return None
@@ -1825,19 +1895,25 @@ class DistributionStore:
                         conn.execute(
                             "DELETE FROM yaml_token_usage WHERE key=?", (clean_key,)
                         )
-        used_req, used_mq = self.get_yaml_token_usage(clean_key)
-        return self._yaml_item_to_unified(updated_yaml, used_req, used_mq)
+        return self.get_yaml_token(updated_yaml)
 
     def delete_unified_token(self, token_key: str) -> bool:
         clean_key = (token_key or "").strip()
         if not clean_key:
             return False
+        self._claim_before_label_change(clean_key)
         deleted = False
         with self.connect(create=False) as conn:
             if conn is not None:
                 with conn:
+                    if conn.execute(
+                        "SELECT 1 FROM managed_tokens WHERE key=? AND source='user'",
+                        (clean_key,),
+                    ).fetchone():
+                        raise ValueError("Discord 验证账号不可删除，请停用或换 Key")
                     cur = conn.execute(
-                        "DELETE FROM managed_tokens WHERE key=?", (clean_key,)
+                        "DELETE FROM managed_tokens WHERE key=? AND source!='user'",
+                        (clean_key,),
                     )
                     conn.execute(
                         "DELETE FROM yaml_token_usage WHERE key=?", (clean_key,)

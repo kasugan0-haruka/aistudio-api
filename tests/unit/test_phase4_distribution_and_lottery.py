@@ -1470,7 +1470,14 @@ async def test_batch4b_admin_spa_routes_and_built_chunks_coexist_with_portal():
     assert any(assets_dir.glob("CallsView-*.js"))
 
     async with _client() as client:
-        for spa_path in ("/issuance", "/players", "/channels", "/calls", "/lottery", "/distribution"):
+        for spa_path in (
+            "/issuance",
+            "/players",
+            "/channels",
+            "/calls",
+            "/lottery",
+            "/distribution",
+        ):
             res = await client.get(spa_path, headers={"Accept": "text/html"})
             assert res.status_code == 200
             assert "Kasugano · 公益站" not in res.text
@@ -2697,7 +2704,7 @@ def test_ge_sync_excludes_zero_quota_idle_users_and_refreshes_quota_total_zero_o
 async def test_db_migration_grant_cases_abcd_concurrency_and_unlimited_toggle(
     tmp_path, monkeypatch
 ):
-    """Verify legacy DB ALTER TABLE migration, grant cases A/B/C/D, concurrent anti-overspend on grants, config.yaml rotate rejection, and unlimited_quota toggle."""
+    """Verify legacy DB ALTER TABLE migration, grant cases A/B/C/D, concurrent anti-overspend on grants, config.yaml rotation, and unlimited_quota toggle."""
     data_dir = tmp_path / "migration_and_cases_data"
     data_dir.mkdir(parents=True)
     cfg_path = tmp_path / "cfg_rotate.yaml"
@@ -2826,13 +2833,15 @@ async def test_db_migration_grant_cases_abcd_concurrency_and_unlimited_toggle(
     admin_headers = {"Authorization": "Bearer admin-mig"}
     try:
         async with _client() as client:
-            # 2. Rotating a config.yaml key must be rejected with HTTP 400
+            # 2. Rotating a config.yaml key preserves its name and invalidates the old key
             rot_yaml = await client.post(
                 "/api/distribution/tokens/sk-yaml-const-001/rotate",
                 headers=admin_headers,
             )
-            assert rot_yaml.status_code == 400
-            assert "config.yaml" in str(rot_yaml.json())
+            assert rot_yaml.status_code == 200
+            assert rot_yaml.json()["name"] == "yaml-const"
+            assert rot_yaml.json()["key"] != "sk-yaml-const-001"
+            assert get_configured_api_key_items()[0]["key"] == rot_yaml.json()["key"]
 
             # 3. Grant Case C (quota_requests=0, model_quotas={"*carbon*": 1}): unmatched flash MUST NOT get free unlimited ride!
             p_case_c = lottery.create_pool(

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import datetime
 from unittest.mock import MagicMock
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -19,8 +21,10 @@ from aistudio_api.distribution import (
     call_journal as journal,
     capacity,
     diagnostics,
+    enforcer,
     ge_channel,
     lottery,
+    players,
 )
 from aistudio_api.distribution.store import distribution_store as db
 from aistudio_api.infrastructure.config import resolve_tier_quota_limits
@@ -765,3 +769,229 @@ def test_discord_caller_labels_preserve_any_player_username():
     ):
         assert safe_caller_label(name) == name
     assert safe_caller_label("") == "default"
+
+
+def _beijing(ts):
+    return datetime.fromisoformat(ts).replace(tzinfo=journal.BJT).timestamp()
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        ("2026-12-20 16:00", "2026-12-21 16:00"),
+        ("2026-07-01 15:00", "2026-07-02 15:00"),
+        ("2026-03-08 16:00", "2026-03-09 15:00"),
+        ("2026-11-01 15:00", "2026-11-02 16:00"),
+    ],
+)
+def test_ge_calendar_day(start, end):
+    a, b = _beijing(start), _beijing(end)
+    for ts in (a, a + 10 * 3600, b - 0.01):
+        assert journal.ge_quota_window(ts) == (a, b)
+    assert journal.ge_quota_window(b)[0] == b
+
+
+def test_ge_summer_snapshot_and_admin_fallback(monkeypatch):
+    now = _beijing("2026-07-02 17:00")
+    reset = _beijing("2026-07-03 15:00")
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(capacity, "account_stats", lambda state: {})
+    monkeypatch.setenv("AISTUDIO_GE_BASE_URL", "off")
+    monkeypatch.setattr(capacity, "_ge_cache", (None, 0, None))
+    for n, stamp in enumerate(("14:59", "15:00", "15:30", "16:00")):
+        journal.persist(
+            {
+                "request_id": str(n),
+                "started_at": _beijing("2026-07-02 " + stamp),
+                "discord_id": None,
+                "caller": "external",
+                "channel": "ge",
+                "base_model": "ge/demo",
+                "status": "ok",
+                "total_tokens": 50,
+                "settlement_delta": -1,
+                "settlement_status": "charged",
+            }
+        )
+    snap = capacity.snapshot(runtime_state)
+    ge = snap["models"][-1]
+    assert snap["ge_status"]["used_today"] == 3
+    assert snap["ge_status"]["next_reset_at"] == reset
+    assert ge["supply"]["sample_count"] == 3
+    assert ge["liabilities"]["player_consumed_today"] == 3
+    monkeypatch.setenv("AISTUDIO_GE_BASE_URL", "http://ge.local.test")
+    for provided in (0, -1, reset + 13):
+        monkeypatch.setattr(capacity, "_ge_cache", (None, 0, None))
+        response = httpx.Response(
+            200,
+            request=httpx.Request("GET", "http://ge.local.test"),
+            json={
+                "next_reset_at": provided,
+                "settings": {"timezone": "Asia/Shanghai"},
+                "today_total": {"ok": 7, "skipped": 1},
+            },
+        )
+        monkeypatch.setattr(httpx, "get", MagicMock(return_value=response))
+        state = capacity.ge_state([], now)
+        assert state["used_today"] == 8
+        assert state["next_reset_at"] == (provided if provided > 0 else reset)
+
+
+@pytest.mark.parametrize("yaml_account", [True, False])
+async def test_unified_account_lifecycle(panel, yaml_account):
+    name = "梦宇/会干活(测试版) #1"
+    db.upsert_verified_user(discord_id=USER, username="Yu", display_name=name)
+    token = db.create_managed_token(
+        name=name,
+        allowed_models=[CARBON],
+        quota_requests=4,
+        model_quotas={CARBON: 3},
+        max_concurrency=3,
+        rpm_limit=30,
+        persist_to_config=yaml_account,
+        expires_at=time.time() + 7200,
+    )
+    uid = token["player_id"]
+    assert uid.startswith("acct:") and "/" not in uid
+    assert players.token_for(token["key"])["player_id"] == uid
+    assert players.token_for(name)["player_id"] == uid
+    assert players.token_for(USER)["player_id"] == USER
+    for i, owner in enumerate((None, "", USER, uid)):
+        journal.persist(
+            {
+                "request_id": f"legacy{i}",
+                "started_at": time.time() - 10 + i,
+                "discord_id": owner,
+                "caller": diagnostics.safe_caller_label(name),
+                "channel": "pg",
+                "requested_model": CARBON,
+                "base_model": CARBON,
+                "status": "error",
+                "http_status": 503,
+                "error_message": "test",
+                "settlement_status": "free_fault",
+                "settlement_label": "free",
+                "settlement_delta": 0,
+                "failure_slot_id": f"slot_{i}",
+            }
+        )
+    account = f"{API}/accounts/{uid}"
+    url = f"{API}/players/{uid}"
+    alias = f"{API}/players/{quote(name, safe='')}"
+    async with panel as c:
+        listed = (await c.get(API + "/players?filter=external")).json()
+        assert listed["total"] == 1
+        assert listed["items"][0]["errors_24h"] == 3
+        assert (await c.get(API + "/players")).json()["items"][0]["player_id"] == uid
+        assert (await c.get(API + "/players?filter=discord")).json()["total"] == 2
+        assert (await c.get(alias)).json()["player"]["player_id"] == uid
+        data = (await c.get(url)).json()
+        assert len(data["recent_calls"]) == 3
+        assert {r["slot_id"] for r in data["failure_slots"]} == {
+            "slot_0",
+            "slot_1",
+            "slot_3",
+        }
+        assert len((await c.get(f"{API}/players/{USER}")).json()["recent_calls"]) == 1
+        sim = (await c.post(alias + "/simulate", json={"model": CARBON})).json()
+        assert sim["allowed"] and sim["remaining_in_source"] == 3
+        assert not (await c.get(url)).json()["ip_records"]
+        req = players.request_as(token, "POST")
+        enforcer.acquire_token_lease(req, CARBON).settle(True)
+        reward = {**REWARD, "allowed_models": ["ge/*"], "player_identifiers": [uid]}
+        assert (await c.post(DIRECT, json=reward)).json()["recipient_count"] == 1
+        grant = (await c.post(url + "/simulate", json={"model": "ge/demo"})).json()
+        assert grant["allowed"] and grant["funding_source"] == "grant"
+        assert any(
+            t["key"] == token["key"] for t in ge_channel._collect_ge_eligible_keys()
+        )
+        enforcer.acquire_token_lease(req, "ge/demo").settle(True)
+        headers = {
+            "X-Real-IP": "192.0.2.72",
+            "CF-IPCountry": "CA",
+            "User-Agent": "SillyTavern/1.0",
+            "X-Device-ID": "test-device",
+        }
+        for key in (token["key"], key_for(USER)):
+            for marker in ("a", "b", "a"):
+                r = await c.post(
+                    "/v1/chat/completions",
+                    headers={**auth(key), **headers},
+                    json={
+                        "model": "denied-model",
+                        "messages": [{"role": "user", "content": marker}],
+                    },
+                )
+                assert r.status_code in (403, 429)
+        data = (await c.get(url)).json()
+        assert data["player"]["last_ip"] == "192.0.2.72"
+        assert data["player"]["last_ip_country"] == "CA"
+        assert data["player"]["last_ua_summary"] == "SillyTavern"
+        assert data["player"]["last_ip_source"] == "api_call"
+        assert data["player"]["last_ip_at"]
+        assert data["player"]["shared_device_user_count"] == 1
+        assert data["player"]["shared_ip_user_count"] == 1
+        assert data["recent_calls"][0]["discord_id"] == uid
+        assert data["grants"][0]["used_requests"] == 1
+        assert len(data["rp_samples"]) == 2 and data["rp_samples"][0]["hit_count"] == 2
+        sample = "/rp-samples/" + data["rp_samples"][0]["sample_id"]
+        assert (await c.get(alias + sample)).status_code == 200
+        with db.connect() as conn:
+            assert not conn.execute(
+                "SELECT 1 FROM verified_users WHERE discord_id=?", (uid,)
+            ).fetchone()
+        rotated = (await c.post(account + "/rotate")).json()
+        assert rotated["player_id"] == uid and rotated["key"] != token["key"]
+        assert rotated["used_requests"] == 1 and rotated["used_model_quotas"] == {
+            CARBON: 1
+        }
+        for field in (
+            "name",
+            "group_id",
+            "allowed_models",
+            "quota_requests",
+            "expires_at",
+            "max_concurrency",
+            "rpm_limit",
+        ):
+            assert rotated[field] == token[field]
+        assert rotated["active_grants"][0]["id"] == grant["grant_id"]
+        assert (await c.get(url + sample)).status_code == 200
+        assert (
+            await c.get("/v1/models", headers=auth(token["key"]))
+        ).status_code == 401
+        if yaml_account:
+            assert db.get_yaml_token_usage(token["key"]) == (0, {})
+        assert (await c.post(API + "/grants/" + grant["grant_id"] + "/revoke")).json()[
+            "revoked_requests"
+        ] == 4
+        assert not (await c.post(url + "/simulate", json={"model": "ge/demo"})).json()[
+            "allowed"
+        ]
+        assert (await c.put(account, json={"enabled": False})).status_code == 200
+        assert not (await c.get(API + "/players?filter=has_quota")).json()["total"]
+        edited = (
+            await c.put(
+                account,
+                json={
+                    "enabled": True,
+                    "expires_at": None,
+                    "reset_usage": True,
+                    "unlimited_quota": True,
+                    "model_quotas": {},
+                    "quota_requests": 0,
+                },
+            )
+        ).json()
+        assert edited["used_requests"] == 0 and edited["expires_at"] is None
+        rows = (await c.get(API + "/players?filter=has_quota")).json()["items"]
+        assert rows[0]["available_summary"][0]["remaining"] == -1
+        assert (await c.post(url + "/simulate", json={"model": CARBON})).json()[
+            "remaining_in_source"
+        ] == -1
+        assert (await c.put(account, json={"name": "new name"})).status_code == 200
+        detail = (await c.get(url)).json()
+        assert "slot_0" in {r["slot_id"] for r in detail["failure_slots"]}
+        assert (await c.delete(f"{API}/accounts/{USER}")).status_code == 403
+        assert (await c.delete(account)).status_code == 200
+        assert (await c.get(url)).status_code == 404

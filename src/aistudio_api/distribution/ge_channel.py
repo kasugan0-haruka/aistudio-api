@@ -23,7 +23,6 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Message, Receive, Scope, Send
 
 from aistudio_api.config import heartbeat_interval, settings
-from aistudio_api.infrastructure.config import get_configured_api_key_items
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 from . import call_journal
@@ -146,122 +145,95 @@ def _collect_ge_eligible_keys(now_ts: float | None = None) -> list[dict[str, Any
     eligible: list[dict[str, Any]] = []
     seen: set[str] = set()
 
-    for item in get_configured_api_key_items():
-        key_val = str(item.get("key") or "").strip()
-        if not key_val or key_val in seen or item.get("enabled", True) is False:
+    groups = {}
+    for tok in distribution_store.list_unified_tokens():
+        key_val = str(tok.get("key") or "").strip()
+        if not key_val or key_val in seen or not tok.get("enabled", True):
             continue
-        grp = distribution_store.get_group(str(item.get("group_id") or "default"))
+        exp = tok.get("expires_at")
+        if exp is not None and float(exp) <= now:
+            continue
+        group_id = str(tok.get("group_id") or "default")
+        if group_id not in groups:
+            groups[group_id] = distribution_store.get_group(group_id)
+        grp = groups[group_id]
         if not grp["enabled"]:
             continue
-        item_am = item.get("allowed_models")
-        effective_am = (
-            list(item_am)
-            if isinstance(item_am, list) and item_am
+        tok_am = tok.get("allowed_models")
+        base_am = (
+            list(tok_am)
+            if isinstance(tok_am, list) and tok_am
             else list(grp["allowed_models"])
         )
-        if allows_any_ge_model(effective_am):
+        base_rpm = _combine_positive_limit(
+            int(tok.get("rpm_limit") or 0), int(grp["rpm_limit"] or 0)
+        )
+        base_conc = _combine_positive_limit(
+            int(tok.get("max_concurrency") or 0), int(grp["max_concurrency"] or 0)
+        )
+
+        if tok.get("source") == "user" or tok.get("active_grants"):
+            base_ge_ok = allows_any_ge_model(base_am) and _has_available_ge_quota(
+                unlimited_quota=bool(tok.get("unlimited_quota")),
+                quota_requests=int(tok.get("quota_requests") or 0),
+                used_requests=int(tok.get("used_requests") or 0),
+                model_quotas=dict(tok.get("model_quotas") or {}),
+                used_model_quotas=dict(tok.get("used_model_quotas") or {}),
+            )
+            ge_grants = [
+                g
+                for g in (tok.get("active_grants") or [])
+                if (g.get("expires_at") is None or float(g["expires_at"]) > now)
+                and not g.get("is_exhausted")
+                and allows_any_ge_model(g.get("allowed_models"))
+                and _has_available_ge_quota(
+                    unlimited_quota=False,
+                    quota_requests=int(g.get("quota_requests") or 0),
+                    used_requests=int(g.get("used_requests") or 0),
+                    model_quotas=dict(g.get("model_quotas") or {}),
+                    used_model_quotas=dict(g.get("used_model_quotas") or {}),
+                )
+            ]
+            if not base_ge_ok and not ge_grants:
+                continue
+
+            rpm_candidates: list[int] = []
+            conc_candidates: list[int] = []
+            if base_ge_ok:
+                rpm_candidates.append(base_rpm)
+                conc_candidates.append(base_conc)
+            for g in ge_grants:
+                rpm_candidates.append(
+                    _combine_positive_limit(base_rpm, int(g.get("rpm_limit") or 0))
+                )
+                conc_candidates.append(
+                    _combine_positive_limit(
+                        base_conc, int(g.get("max_concurrency") or 0)
+                    )
+                )
             seen.add(key_val)
             eligible.append(
                 {
                     "key": key_val,
-                    "name": str(item.get("name") or "API Key"),
-                    "rpm": _combine_positive_limit(
-                        int(item.get("rpm_limit") or 0), int(grp["rpm_limit"] or 0)
-                    ),
-                    "max_concurrency": _combine_positive_limit(
-                        int(item.get("max_concurrency") or 0),
-                        int(grp["max_concurrency"] or 0),
-                    ),
-                    "quota_total": int(item.get("quota_requests") or 0),
+                    "name": str(tok.get("name") or "Player Key"),
+                    "rpm": _merge_funding_limits(rpm_candidates),
+                    "max_concurrency": _merge_funding_limits(conc_candidates),
+                    "quota_total": 0,
                 }
             )
-
-    if distribution_store.exists_on_disk():
-        for tok in distribution_store.list_unified_tokens():
-            if tok.get("storage") != "sqlite":
-                continue
-            key_val = str(tok.get("key") or "").strip()
-            if not key_val or key_val in seen or not tok.get("enabled", True):
-                continue
-            exp = tok.get("expires_at")
-            if exp is not None and float(exp) <= now:
-                continue
-            grp = distribution_store.get_group(str(tok.get("group_id") or "default"))
-            if not grp["enabled"]:
-                continue
-            tok_am = tok.get("allowed_models")
-            base_am = (
-                list(tok_am)
-                if isinstance(tok_am, list) and tok_am
-                else list(grp["allowed_models"])
+        elif allows_any_ge_model(base_am):
+            seen.add(key_val)
+            eligible.append(
+                {
+                    "key": key_val,
+                    "name": str(tok.get("name") or "Managed Key"),
+                    "rpm": base_rpm,
+                    "max_concurrency": base_conc,
+                    "quota_total": int(tok["quota_requests"])
+                    if tok["storage"] == "config_yaml"
+                    else 0,
+                }
             )
-            base_rpm = _combine_positive_limit(
-                int(tok.get("rpm_limit") or 0), int(grp["rpm_limit"] or 0)
-            )
-            base_conc = _combine_positive_limit(
-                int(tok.get("max_concurrency") or 0), int(grp["max_concurrency"] or 0)
-            )
-
-            if tok.get("source") == "user":
-                base_ge_ok = allows_any_ge_model(base_am) and _has_available_ge_quota(
-                    unlimited_quota=bool(tok.get("unlimited_quota")),
-                    quota_requests=int(tok.get("quota_requests") or 0),
-                    used_requests=int(tok.get("used_requests") or 0),
-                    model_quotas=dict(tok.get("model_quotas") or {}),
-                    used_model_quotas=dict(tok.get("used_model_quotas") or {}),
-                )
-                ge_grants = [
-                    g
-                    for g in (tok.get("active_grants") or [])
-                    if (g.get("expires_at") is None or float(g["expires_at"]) > now)
-                    and not g.get("is_exhausted")
-                    and allows_any_ge_model(g.get("allowed_models"))
-                    and _has_available_ge_quota(
-                        unlimited_quota=False,
-                        quota_requests=int(g.get("quota_requests") or 0),
-                        used_requests=int(g.get("used_requests") or 0),
-                        model_quotas=dict(g.get("model_quotas") or {}),
-                        used_model_quotas=dict(g.get("used_model_quotas") or {}),
-                    )
-                ]
-                if not base_ge_ok and not ge_grants:
-                    continue
-
-                rpm_candidates: list[int] = []
-                conc_candidates: list[int] = []
-                if base_ge_ok:
-                    rpm_candidates.append(base_rpm)
-                    conc_candidates.append(base_conc)
-                for g in ge_grants:
-                    rpm_candidates.append(
-                        _combine_positive_limit(base_rpm, int(g.get("rpm_limit") or 0))
-                    )
-                    conc_candidates.append(
-                        _combine_positive_limit(
-                            base_conc, int(g.get("max_concurrency") or 0)
-                        )
-                    )
-                seen.add(key_val)
-                eligible.append(
-                    {
-                        "key": key_val,
-                        "name": str(tok.get("name") or "Player Key"),
-                        "rpm": _merge_funding_limits(rpm_candidates),
-                        "max_concurrency": _merge_funding_limits(conc_candidates),
-                        "quota_total": 0,
-                    }
-                )
-            elif allows_any_ge_model(base_am):
-                seen.add(key_val)
-                eligible.append(
-                    {
-                        "key": key_val,
-                        "name": str(tok.get("name") or "Managed Key"),
-                        "rpm": base_rpm,
-                        "max_concurrency": base_conc,
-                        "quota_total": 0,
-                    }
-                )
 
     for env_k in sorted(settings.api_keys):
         if env_k and env_k not in seen:
