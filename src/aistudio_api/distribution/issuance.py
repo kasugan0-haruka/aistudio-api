@@ -11,9 +11,9 @@ import time
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
-from . import call_journal as journal, enforcer, ge_channel
+from . import call_journal as journal, enforcer, ge_channel, lottery
 from .store import (
     _ensure_user_personal_token_in_tx,
     distribution_store as db,
@@ -22,6 +22,10 @@ from .store import (
 
 Amount = Annotated[int, Field(strict=True, ge=0, le=2147483647)]
 Count = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
+OptionalTimestamp = Annotated[
+    float | None, BeforeValidator(lambda v: lottery.parse_optional_timestamp(v))
+]
+OptionalTtlHours = Annotated[float | None, Field(ge=0, le=876000)]
 
 
 class Reward(BaseModel):
@@ -29,7 +33,7 @@ class Reward(BaseModel):
     allowed_models: list[str] = Field(default_factory=lambda: ["*"])
     quota_requests: Amount = 0
     model_quotas: dict[str, Amount] = Field(default_factory=dict)
-    expires_at: float | None = None
+    expires_at: OptionalTimestamp = None
 
     @model_validator(mode="after")
     def finite(self):
@@ -50,9 +54,9 @@ class Direct(Reward):
     target_mode: Literal["players", "group", "fault_window"] = "players"
     player_identifiers: list[str] = Field(default_factory=list)
     group_id: str | None = None
-    fault_window_start: float | None = None
-    fault_window_end: float | None = None
-    ttl_hours: float = Field(24, ge=0, le=876000)
+    fault_window_start: OptionalTimestamp = None
+    fault_window_end: OptionalTimestamp = None
+    ttl_hours: OptionalTtlHours = 24
     rpm_limit: Amount = 0
     max_concurrency: Amount = 0
     idempotency_key: str | None = None
@@ -251,6 +255,8 @@ def direct(req: Direct):
                 if row["fingerprint"] != digest:
                     raise HTTPException(409, "幂等键已用于其他发放")
                 return json.loads(row["result"])
+        if req.expires_at is None and req.ttl_hours is None:
+            raise HTTPException(400, "请指定有效时长或截止时间")
         expires = (
             req.expires_at
             if req.expires_at is not None

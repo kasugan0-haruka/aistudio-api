@@ -64,8 +64,8 @@ class Calibration(BaseModel):
 class Preview(issuance.Reward):
     recipient_count: issuance.Count
     method: str = "lottery"
-    ttl_hours: float = Field(24, ge=0, le=876000)
-    draw_at: float | None = None
+    ttl_hours: issuance.OptionalTtlHours = 24
+    draw_at: issuance.OptionalTimestamp = None
     exclude_pool_id: str | None = None
 
 

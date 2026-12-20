@@ -995,3 +995,87 @@ async def test_unified_account_lifecycle(panel, yaml_account):
         assert (await c.delete(f"{API}/accounts/{USER}")).status_code == 403
         assert (await c.delete(account)).status_code == 200
         assert (await c.get(url)).status_code == 404
+
+
+async def test_issuance_iso_timestamps_and_null_ttl(panel):
+    future_iso = datetime.fromtimestamp(time.time() + 7200, journal.BJT).isoformat(
+        timespec="seconds"
+    )
+    async with panel as c:
+        prev = await c.post(
+            API + "/issuance/preview",
+            json={
+                "method": "direct",
+                "recipient_count": 2,
+                "quota_requests": 10,
+                "allowed_models": [
+                    "gemini-4-neon*",
+                    "gemini-4-hydrogen*",
+                    "gemini-helium*",
+                ],
+                "ttl_hours": None,
+                "expires_at": future_iso,
+            },
+        )
+        assert prev.status_code == 200, prev.text
+
+        prev_lottery = await c.post(
+            API + "/issuance/preview",
+            json={
+                "method": "lottery",
+                "recipient_count": 5,
+                "quota_requests": 10,
+                "allowed_models": ["gemini-4-neon*"],
+                "ttl_hours": 12,
+                "draw_at": future_iso,
+            },
+        )
+        assert prev_lottery.status_code == 200, prev_lottery.text
+
+        issued = await c.post(
+            DIRECT,
+            json={
+                "source_type": "direct",
+                "title": "ISO截止点直充测试",
+                "target_mode": "players",
+                "player_identifiers": [USER],
+                "allowed_models": [
+                    "gemini-4-neon*",
+                    "gemini-4-hydrogen*",
+                    "gemini-helium*",
+                ],
+                "quota_requests": 30,
+                "ttl_hours": None,
+                "expires_at": future_iso,
+            },
+        )
+        assert issued.status_code == 200, issued.text
+        assert issued.json()["total_quota_issued"] == 30
+
+        missing_both = await c.post(
+            DIRECT,
+            json={
+                "source_type": "direct",
+                "title": "空截止时间拦截",
+                "target_mode": "players",
+                "player_identifiers": [USER],
+                "allowed_models": ["gemini-4-neon*"],
+                "quota_requests": 10,
+                "ttl_hours": None,
+                "expires_at": None,
+            },
+        )
+        assert missing_both.status_code == 400
+
+        redeem_resp = await c.post(
+            API + "/redeem-codes",
+            json={
+                "title": "ISO口令截止测试",
+                "max_claims": 5,
+                "allowed_models": ["gemini-4-neon*"],
+                "quota_requests": 10,
+                "reward_ttl_hours": 12,
+                "expires_at": future_iso,
+            },
+        )
+        assert redeem_resp.status_code == 200, redeem_resp.text
