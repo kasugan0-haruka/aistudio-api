@@ -284,9 +284,21 @@ def overview(window: Window = "quota_day", state=Depends(get_runtime_state)):
                 "target_route": "/channels",
             }
         )
+    online_accounts = {
+        a["account_id"]
+        for m in snap["models"]
+        for a in m["accounts"]
+        if a["status"] not in ("offline", "disabled")
+    }
+    carbon_margin = carbon["evaluation"]["safe_to_issue"]
+    carbon_note = (
+        f"Carbon 还可安全发放 {carbon_margin} 次"
+        if carbon_margin >= 0
+        else f"Carbon 满额兑现缺口 {carbon_margin} 次（健康 {carbon['supply']['accounts_healthy']}/{carbon['supply']['accounts_total']} 号）"
+    )
     headline = (
-        f"PG {len(all_accounts) - snap['attention_accounts_count']}/{len(all_accounts)} 号健康在线 · "
-        f"Carbon 还可安全发放 {carbon['evaluation']['safe_to_issue']} 次 · GE 今日剩余 {ge['remaining_today']}/{ge['quota_daily']} 次"
+        f"PG {len(online_accounts)}/{len(all_accounts)} 号在线 · "
+        f"{carbon_note} · GE 今日剩余 {ge['remaining_today']}/{ge['quota_daily']} 次"
     )
     pg = sum(r["channel"] == "pg" for r in rows)
     kpis = {

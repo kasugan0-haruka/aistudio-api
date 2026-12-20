@@ -305,7 +305,9 @@ def _account(aid, row, model, p75, count, k503, offset, now, reset):
         "tok_limit": token_cap,
         "tok_used": tok,
         "tok_remaining": tokens,
-        "effective_remaining": min(left, token_calls) if healthy else 0,
+        "effective_remaining": min(left, token_calls)
+        if status in ("healthy", "cooldown")
+        else 0,
         "bottleneck": "tokens" if token_calls < left else "requests",
         "is_calibrated": offset is not None,
     }
@@ -378,6 +380,18 @@ def _obligations(now, exclude):
             yield "pending_redeem", item, item["remaining_claims"]
 
 
+def _is_multi_family_grant(reward) -> bool:
+    matched = 0
+    for candidate in (*MODELS, "ge/*"):
+        if candidate == "gemini-4-argon":
+            continue
+        if issuance.exposure(reward, candidate) > 0:
+            matched += 1
+            if matched > 1:
+                return True
+    return False
+
+
 def liabilities(model, rows, rewards):
     amounts = {
         "granted_unspent": 0,
@@ -388,15 +402,9 @@ def liabilities(model, rows, rewards):
     }
     for kind, r, n in rewards:
         amount = issuance.exposure(r, model) * n
-        patterns = r["allowed_models"]
-        if (
-            kind.endswith("_unspent")
-            and r["quota_requests"]
-            and (
-                len(patterns) > 1
-                or any(p != "ge/*" and ("*" in p or "?" in p) for p in patterns)
-            )
-        ):
+        if not amount:
+            continue
+        if kind.endswith("_unspent") and r["quota_requests"] and _is_multi_family_grant(r):
             kind = "shared_max_exposure"
         amounts[kind] += amount
     total = sum(amounts.values())
@@ -415,7 +423,7 @@ def evaluate(effective, reserve, total, expected):
     safe = math.floor(effective * (1 - reserve) + 1e-9)
     return {
         "safe_capacity": safe,
-        "safe_to_issue": max(0, safe - total),
+        "safe_to_issue": safe - total,
         "full_utilization_ratio": total / max(1, effective),
         "expected_utilization_ratio": expected / max(1, effective),
         "verdict": "red"
@@ -495,6 +503,8 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
                     accounts.append(account)
                     if not account["healthy"]:
                         attention.add(aid)
+            if not accounts:
+                continue
             s = supply(accounts, samples)
         debt = liabilities(model, rows, rewards)
         evaluation = evaluate(
