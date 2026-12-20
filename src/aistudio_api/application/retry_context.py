@@ -81,7 +81,10 @@ def track_inflight(
     request_ctx: SessionContext, previous_id: str | None = None
 ) -> str | None:
     """准备请求和实际发送的快照可能不同，在途计数只归属当前快照。"""
-    _, account_id = request_account(request_ctx)
+    from aistudio_api.distribution import call_journal
+
+    acc, account_id = request_account(request_ctx)
+    call_journal.upstream(account_id, getattr(acc, "name", ""))
     rotator = runtime_state.rotator
     if rotator and previous_id != account_id:
         if previous_id:
@@ -110,8 +113,7 @@ def is_request_generation_current(request_ctx: SessionContext | None) -> bool:
         return False
     acc = account_svc.get_account(acc_id)
     return not (
-        isinstance(acc, AccountMeta)
-        and acc.proxy_version != request_ctx.proxy_version
+        isinstance(acc, AccountMeta) and acc.proxy_version != request_ctx.proxy_version
     )
 
 
@@ -240,10 +242,7 @@ def is_prepared_binding_current(
         or ctx.auth_user != account.auth_user
     ):
         return False
-    if (
-        isinstance(account, AccountMeta)
-        and ctx.proxy_version != account.proxy_version
-    ):
+    if isinstance(account, AccountMeta) and ctx.proxy_version != account.proxy_version:
         return False
     if benefit_tier.normalize_benefit_tier(
         ctx.tier

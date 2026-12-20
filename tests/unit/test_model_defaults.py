@@ -324,7 +324,7 @@ tier_quotas:
 
 
 def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
-    repo_config = Path(__file__).resolve().parents[2] / "config.yaml"
+    repo_config = Path(__file__).resolve().parents[2] / "defaults" / "config.yaml"
     monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(repo_config))
 
     invalidate_config_cache()
@@ -383,13 +383,13 @@ def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
         resolve_tier_quota_limits(
             "Ultra", "gemini-4-carbon", config_path=repo_config
         ).daily_limit
-        == 200
+        == 150
     )
     assert (
         resolve_tier_quota_limits(
             "Ultra_20X", "gemini-4-carbon", config_path=repo_config
         ).daily_limit
-        == 200
+        == 150
     )
     assert (
         resolve_tier_quota_limits(
@@ -457,7 +457,7 @@ def test_validate_config_sections_rejects_invalid_quota_and_rotator():
 
     with pytest.raises(ValueError, match="daily_limit"):
         validate_config_sections(
-            {"tier_quotas": {"Free": {"flash": {"daily_limit": 0}}}}
+            {"tier_quotas": {"Free": {"flash": {"daily_limit": -1}}}}
         )
 
     with pytest.raises(ValueError, match="stickiness_threshold"):

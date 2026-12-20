@@ -92,6 +92,36 @@ CREATE INDEX IF NOT EXISTS idx_token_grants_discord
 CREATE UNIQUE INDEX IF NOT EXISTS idx_token_grants_pool_user
     ON token_grants(pool_id, discord_id) WHERE pool_id IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS call_events (
+ request_id TEXT PRIMARY KEY, started_at REAL NOT NULL, caller TEXT NOT NULL,
+ discord_id TEXT, channel TEXT NOT NULL, base_model TEXT NOT NULL, event_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS calls_time ON call_events(started_at);
+CREATE INDEX IF NOT EXISTS calls_caller ON call_events(caller,started_at);
+CREATE INDEX IF NOT EXISTS calls_player ON call_events(discord_id,started_at);
+CREATE INDEX IF NOT EXISTS calls_channel ON call_events(channel,started_at);
+CREATE INDEX IF NOT EXISTS calls_model ON call_events(base_model,started_at);
+
+CREATE TABLE IF NOT EXISTS admin_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS quota_calibrations (
+ account_id TEXT, model TEXT, window_start REAL, req_offset INTEGER, tok_offset INTEGER,
+ PRIMARY KEY(account_id, model)
+);
+CREATE TABLE IF NOT EXISTS issuance_requests (
+ idempotency_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS game_usage (
+ window_start REAL, model TEXT, issued INTEGER NOT NULL, PRIMARY KEY(window_start,model)
+);
+CREATE TABLE IF NOT EXISTS redeem_codes (
+ id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, reward TEXT NOT NULL,
+ max_claims INTEGER NOT NULL, claimed_count INTEGER NOT NULL DEFAULT 0,
+ enabled INTEGER NOT NULL DEFAULT 1, expires_at REAL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS redeem_claims (
+ campaign_id TEXT, discord_id TEXT, PRIMARY KEY(campaign_id,discord_id)
+);
+
 CREATE TABLE IF NOT EXISTS yaml_token_usage (
     key TEXT PRIMARY KEY,
     used_requests INTEGER NOT NULL DEFAULT 0,
@@ -237,6 +267,8 @@ def _is_grant_exhausted(
     model_quotas: dict[str, int],
     used_model_quotas: dict[str, int],
 ) -> bool:
+    if not quota_requests and not any(model_quotas.values()):
+        return True
     if quota_requests > 0 and used_requests >= quota_requests:
         return True
     return bool(
@@ -437,6 +469,24 @@ class DistributionStore:
     def _initialize_db(self, conn: sqlite3.Connection) -> None:
         with conn:
             conn.executescript(_SCHEMA_SQL)
+            grant_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(token_grants)")
+            }
+            for name, sql in {
+                "source_type": "TEXT NOT NULL DEFAULT 'lottery'",
+                "source_id": "TEXT",
+                "batch_id": "TEXT",
+                "revoked_at": "REAL",
+                "revoked_requests": "INTEGER NOT NULL DEFAULT 0",
+            }.items():
+                if name not in grant_cols:
+                    conn.execute(f"ALTER TABLE token_grants ADD COLUMN {name} {sql}")
+            conn.execute(
+                "UPDATE token_grants SET batch_id='batch_' || COALESCE(pool_id,id), source_id=pool_id WHERE batch_id IS NULL"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS grants_batch ON token_grants(batch_id)"
+            )
             cols = {
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(managed_tokens)").fetchall()
@@ -774,7 +824,13 @@ class DistributionStore:
             "max_concurrency": int(row["max_concurrency"] or 0),
             "created_at": float(row["created_at"]),
             "expires_at": expires_at,
-            "is_exhausted": _is_grant_exhausted(quota_req, used_req, mq, used_mq),
+            "source_type": row["source_type"],
+            "source_id": row["source_id"],
+            "batch_id": row["batch_id"],
+            "revoked_at": row["revoked_at"],
+            "revoked_requests": row["revoked_requests"],
+            "is_exhausted": row["revoked_at"] is not None
+            or _is_grant_exhausted(quota_req, used_req, mq, used_mq),
         }
 
     @staticmethod
@@ -784,7 +840,7 @@ class DistributionStore:
         rows = conn.execute(
             """
             SELECT * FROM token_grants
-            WHERE discord_id = ?
+            WHERE discord_id = ? AND revoked_at IS NULL
               AND (expires_at IS NULL OR expires_at > ?)
             ORDER BY
               CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END ASC,
@@ -808,15 +864,9 @@ class DistributionStore:
             return self._list_active_grants_in_conn(conn, uid, now)
 
     def delete_grant(self, grant_id: str) -> bool:
-        gid = (grant_id or "").strip()
-        if not gid:
-            return False
-        with self.connect(create=False) as conn:
-            if conn is None:
-                return False
-            with conn:
-                cur = conn.execute("DELETE FROM token_grants WHERE id=?", (gid,))
-                return cur.rowcount > 0
+        from .issuance import revoke
+
+        return revoke(grant_id, batch=False) is not None
 
     @staticmethod
     def _row_to_managed_token(
@@ -1376,7 +1426,7 @@ class DistributionStore:
                 for g_row in conn.execute(
                     """
                     SELECT * FROM token_grants
-                    WHERE expires_at IS NULL OR expires_at > ?
+                    WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
                     ORDER BY
                       CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END ASC,
                       expires_at ASC,

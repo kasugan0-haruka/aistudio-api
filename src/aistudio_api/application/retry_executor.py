@@ -528,11 +528,7 @@ async def _handle_request_error(
             and (status_code != 503 or attempt == 0)
         ):
             cfg = network_settings()
-            if (
-                status_code != 503
-                and failed_id
-                and runtime_state.rotator
-            ):
+            if status_code != 503 and failed_id and runtime_state.rotator:
                 stats = runtime_state.rotator.get_account_stats(failed_id)
                 if stats is not None and stats.network_faults < cfg["rotate_after"]:
                     if attempt < cfg["same_account_retries"]:
@@ -625,6 +621,18 @@ async def handle_attempt_exception(
         raise HTTPException(503, detail="Request credentials were replaced.") from exc
 
     active_acc, failed_id = request_account(request_ctx)
+    from aistudio_api.distribution import call_journal
+
+    code = (
+        429
+        if isinstance(exc, UsageLimitExceeded)
+        else getattr(exc, "status", None)
+        or getattr(exc, "status_code", None)
+        or (400 if isinstance(exc, ValueError) else 502)
+    )
+    call_journal.failed_attempt(
+        failed_id, getattr(active_acc, "name", ""), code, exc, duration_ms
+    )
     if isinstance(exc, AuthError) and not is_request_generation_current(request_ctx):
         if not has_yielded_data:
             logger.info("忽略旧 Cookie 代际的认证结果: account=%s", failed_id)

@@ -203,6 +203,9 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                             f"api_keys[{idx}].model_quotas 必须是非负整数字典"
                         )
 
+    def _is_quota(v: object) -> bool:
+        return type(v) is int and v >= 0
+
     def _is_pos_int(v: object) -> bool:
         return isinstance(v, int) and not isinstance(v, bool) and v > 0
 
@@ -265,19 +268,17 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                     raise ValueError(
                         f"tier_quotas.{tier_key}.{rule_key} 必须是规则对象"
                     )
-                if "daily_limit" in rule_val and not _is_pos_int(
-                    rule_val["daily_limit"]
-                ):
+                if "daily_limit" in rule_val and not _is_quota(rule_val["daily_limit"]):
                     raise ValueError(
-                        f"tier_quotas.{tier_key}.{rule_key}.daily_limit 必须是正整数"
+                        f"tier_quotas.{tier_key}.{rule_key}.daily_limit 必须是非负整数"
                     )
                 if (
                     "daily_token_limit" in rule_val
                     and rule_val["daily_token_limit"] is not None
-                    and not _is_pos_int(rule_val["daily_token_limit"])
+                    and not _is_quota(rule_val["daily_token_limit"])
                 ):
                     raise ValueError(
-                        f"tier_quotas.{tier_key}.{rule_key}.daily_token_limit 必须是正整数或 null"
+                        f"tier_quotas.{tier_key}.{rule_key}.daily_token_limit 必须是非负整数或 null"
                     )
 
     if "paid_model_rules" in parsed and parsed["paid_model_rules"] is not None:
@@ -305,7 +306,7 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
         reset = rot.get("quota_reset", {})
         if not isinstance(reset, dict):
             raise ValueError("rotator.quota_reset 必须是字典结构")
-        tz = reset.get("timezone", "America/Los_Angeles")
+        tz = reset.get("timezone", "Asia/Shanghai")
         try:
             if not isinstance(tz, str):
                 raise ValueError

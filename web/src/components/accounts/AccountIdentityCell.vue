@@ -3,6 +3,7 @@ import { ref, computed } from 'vue'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import { Edit2, Tag, Check, Globe } from 'lucide-vue-next'
 import { tierBadgeClass } from '@/utils/tier.ts'
+import { usePrivacyStore } from '@/stores/privacy.ts'
 
 const props = defineProps<{
   account: AccountWithStats
@@ -19,34 +20,64 @@ const emit = defineEmits<{
   editName: []
 }>()
 
+const privacyStore = usePrivacyStore()
 const editingGroup = ref(false)
 const groupInput = ref('')
 
 const accountTier = computed(() => props.account.tier || 'Free')
 
+const displayPrimaryTitle = computed(() => {
+  if (privacyStore.screenshotMode) {
+    return privacyStore.maskAccountName(
+      props.account.name || props.account.email,
+      undefined,
+      props.account.id
+    )
+  }
+  return props.account.email || props.account.name || 'Google Account'
+})
+
 const proxyBadge = computed(() => {
   const explicit = (props.account.outbound_proxy || '').trim()
   if (explicit) {
     const isDirect = explicit.toLowerCase() === 'direct'
+    const maskedLabel = privacyStore.screenshotMode
+      ? isDirect
+        ? 'direct'
+        : privacyStore.maskProxy(explicit)
+      : isDirect
+        ? 'direct'
+        : explicit
     return {
-      label: isDirect ? 'direct' : explicit,
+      label: maskedLabel,
       isDirect,
       isRule: false,
-      title: isDirect
-        ? '独立出站代理: direct (显式直连，点击编辑)'
-        : `独立出站代理: ${explicit} (点击编辑)`,
+      title: privacyStore.screenshotMode
+        ? '截图隐私模式下已隐藏代理详情'
+        : isDirect
+          ? '独立出站代理: direct (显式直连，点击编辑)'
+          : `独立出站代理: ${explicit} (点击编辑)`,
     }
   }
   if (props.account.proxy_source === 'rule') {
     const ruleEff = (props.account.effective_proxy || '').trim()
     const isDirect = !ruleEff
+    const maskedLabel = privacyStore.screenshotMode
+      ? isDirect
+        ? 'direct'
+        : privacyStore.maskProxy(ruleEff)
+      : isDirect
+        ? 'direct'
+        : ruleEff
     return {
-      label: isDirect ? 'direct' : ruleEff,
+      label: maskedLabel,
       isDirect,
       isRule: true,
-      title: isDirect
-        ? '邮箱规则绑定代理: direct (显式直连，点击编辑覆盖)'
-        : `邮箱规则绑定代理: ${ruleEff} (点击编辑覆盖)`,
+      title: privacyStore.screenshotMode
+        ? '截图隐私模式下已隐藏代理详情'
+        : isDirect
+          ? '邮箱规则绑定代理: direct (显式直连，点击编辑覆盖)'
+          : `邮箱规则绑定代理: ${ruleEff} (点击编辑覆盖)`,
     }
   }
   return null
@@ -169,9 +200,10 @@ function submitGroup() {
     <div class="truncate">
       <div class="flex items-center gap-1.5">
         <span class="font-semibold text-gray-900 text-xs truncate">
-          {{ account.email || account.name || 'Google Account' }}
+          {{ displayPrimaryTitle }}
         </span>
         <button
+          v-if="!privacyStore.screenshotMode"
           type="button"
           class="text-gray-300 hover:text-gray-600 transition-colors cursor-pointer"
           title="重命名账号"
@@ -180,7 +212,10 @@ function submitGroup() {
           <Edit2 class="w-3 h-3" />
         </button>
       </div>
-      <div class="text-[11px] text-gray-400 font-mono truncate flex items-center gap-1.5">
+      <div
+        v-if="!privacyStore.screenshotMode"
+        class="text-[11px] text-gray-400 font-mono truncate flex items-center gap-1.5"
+      >
         <span
           v-if="account.email && account.name && account.name !== account.email"
           class="text-gray-500"
@@ -190,6 +225,12 @@ function submitGroup() {
           class="text-amber-600/90 bg-amber-50 px-1 py-0.5 rounded text-[10px] border border-amber-200/50"
         >未记录邮箱</span>
         <span>ID: {{ account.id }}</span>
+      </div>
+      <div
+        v-else
+        class="text-[11px] text-gray-400 font-mono truncate"
+      >
+        截图打码保护中
       </div>
     </div>
   </div>

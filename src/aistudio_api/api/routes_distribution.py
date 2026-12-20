@@ -13,10 +13,13 @@ from aistudio_api.distribution import diagnostics, ge_channel, lottery
 from aistudio_api.distribution.store import distribution_store
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
+from .routes_panel import router as panel_router
+
 if TYPE_CHECKING:
     from aistudio_api.api.state import RuntimeState
 
 router = APIRouter(prefix="/api/distribution", tags=["distribution"])
+router.include_router(panel_router)
 
 
 class GroupCreateRequest(BaseModel):
@@ -203,7 +206,6 @@ async def delete_distribution_token(token_key: str) -> dict[str, bool]:
 async def delete_distribution_grant(grant_id: str) -> dict[str, bool]:
     if not distribution_store.delete_grant(grant_id):
         raise HTTPException(status_code=404, detail="未找到该活动奖励记录")
-    ge_channel.sync_keys_to_ge()
     return {"ok": True}
 
 

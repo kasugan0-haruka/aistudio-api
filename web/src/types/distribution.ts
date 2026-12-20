@@ -44,6 +44,12 @@ export interface TokenGrant {
   created_at: number
   expires_at: number | null
   is_exhausted: boolean
+  // 统一发放中心与玩家抽屉扩展字段
+  is_next_deduct?: boolean
+  remaining_requests?: number
+  source_type?: string
+  batch_id?: string | null
+  revoked_at?: number | null
 }
 
 export interface UnifiedToken {
@@ -305,4 +311,539 @@ export interface FailureSlotGroup {
 export interface FailureSlotsResponse {
   capacity: number
   groups: FailureSlotGroup[]
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 统一管理面板新增类型契约（容量引擎 / 发放中心 / 玩家账本 / 统一调用与总览）
+// ═══════════════════════════════════════════════════════════════════════════
+
+export type QuotaResetMode = 'fixed_bjt_16' | 'pacific_midnight'
+export type CapacityVerdict = 'green' | 'yellow' | 'red'
+export type BottleneckKind = 'tokens' | 'requests' | 'none'
+
+export interface PgResetInfo {
+  mode: QuotaResetMode | string
+  timezone: string
+  hour: number
+  minute: number
+  quota_date: string
+  next_reset_at: number
+  seconds_remaining: number
+}
+
+export interface GeStatusInfo {
+  online: boolean
+  reachable: boolean
+  source: string
+  quota_daily: number
+  used_today: number
+  answered_today: number
+  skipped_today: number
+  remaining_today: number
+  inflight: number
+  next_reset_at: number
+  seconds_remaining: number
+  stale: boolean
+}
+
+export interface CapacityModelSupply {
+  accounts_total: number
+  accounts_healthy: number
+  accounts_locked: number
+  accounts_offline: number
+  request_limit_total: number
+  token_limit_total: number
+  used_requests_today: number
+  used_tokens_today: number
+  count_503_today: number
+  loss_503_requests: number
+  loss_locked_requests: number
+  remaining_requests_raw: number
+  remaining_tokens_raw: number
+  breakeven_tokens: number
+  avg_tokens_per_call: number
+  p75_tokens_per_call: number
+  sample_count: number
+  effective_remaining: number
+  single_account_avg_effective: number
+  bottleneck: BottleneckKind | string
+}
+
+export interface CapacityModelLiabilities {
+  granted_unspent: number
+  permanent_unspent: number
+  shared_max_exposure: number
+  pending_lottery: number
+  pending_redeem: number
+  outstanding_total: number
+  player_consumed_today: number
+  redemption_rate: number
+  expected_pressure_today: number
+}
+
+export interface CapacityModelEvaluation {
+  safe_capacity: number
+  safe_to_issue: number
+  full_utilization_ratio: number
+  expected_utilization_ratio: number
+  verdict: CapacityVerdict | string
+}
+
+export interface CapacityAccountBreakdown {
+  account_id: string
+  name: string
+  tier: string
+  enabled: boolean
+  healthy: boolean
+  status: 'healthy' | 'locked' | 'offline' | 'disabled' | string
+  status_reason: string
+  extension_connected: boolean
+  proxy_ok: boolean
+  last_used: number | null
+  inflight: number
+  req_limit: number
+  req_used: number
+  count_503: number
+  loss_503: number
+  calibrated_req_offset: number
+  req_remaining: number
+  tok_limit: number
+  tok_used: number
+  tok_remaining: number
+  effective_remaining: number
+  bottleneck: BottleneckKind | string
+  is_calibrated: boolean
+}
+
+export interface CapacityModelRow {
+  channel: 'pg' | 'ge'
+  model: string
+  display_name: string
+  supply: CapacityModelSupply
+  liabilities: CapacityModelLiabilities
+  evaluation: CapacityModelEvaluation
+  accounts: CapacityAccountBreakdown[]
+}
+
+export interface CapacitySnapshot {
+  as_of: number
+  k503: number
+  reserve_ratio: number
+  inflight_total: number
+  pg_inflight: number
+  ge_inflight: number
+  pg_reset: PgResetInfo
+  ge_status: GeStatusInfo
+  attention_accounts_count: number
+  models: CapacityModelRow[]
+}
+
+export interface CapacitySettingsPayload {
+  k503?: number
+  reserve_ratio?: number
+  reset_mode?: QuotaResetMode
+}
+
+export interface CalibrateCapacityPayload {
+  account_id: string
+  model: string
+  actual_remaining_requests?: number | null
+  actual_remaining_tokens?: number | null
+  clear?: boolean
+}
+
+// ─── 2.2 额度发放中心 ───
+
+export type IssuanceMethod = 'lottery' | 'direct' | 'redeem' | 'game'
+
+export interface IssuancePreviewPayload {
+  method: IssuanceMethod | string
+  recipient_count: number
+  quota_requests: number
+  allowed_models: string[]
+  model_quotas?: Record<string, number>
+  ttl_hours?: number | null
+  expires_at?: number | string | null
+  draw_at?: number | string | null
+  exclude_pool_id?: string | null
+}
+
+export interface IssuancePreviewTarget {
+  model: string
+  display_name: string
+  effective_remaining: number
+  safe_capacity: number
+  existing_outstanding: number
+  projected_outstanding: number
+  full_utilization_ratio: number
+  expected_pressure: number
+  expected_utilization_ratio: number
+  after_safe_to_issue: number
+  max_safe_recipients: number
+  additional_safe_recipients: number
+  n_minus_1_account_margin: number
+  verdict: CapacityVerdict | string
+}
+
+export interface IssuancePreviewResponse {
+  projected_issuance: number
+  crosses_reset: boolean
+  today_window_fraction: number
+  cross_reset_note: string | null
+  throughput_warning: string | null
+  targets: IssuancePreviewTarget[]
+  warnings: string[]
+}
+
+export type DirectTargetMode = 'players' | 'group' | 'fault_window'
+
+export interface DirectIssuancePayload {
+  source_type?: 'direct' | 'compensation' | 'game' | string
+  title: string
+  target_mode: DirectTargetMode
+  player_identifiers?: string[]
+  group_id?: string | null
+  fault_window_start?: number | string | null
+  fault_window_end?: number | string | null
+  allowed_models: string[]
+  quota_requests: number
+  model_quotas?: Record<string, number>
+  ttl_hours?: number | null
+  expires_at?: number | string | null
+  rpm_limit?: number
+  max_concurrency?: number
+  idempotency_key?: string | null
+}
+
+export interface DirectIssuanceResponse {
+  ok: boolean
+  batch_id: string
+  recipient_count: number
+  total_quota_issued: number
+  grants_created: number
+}
+
+export interface IssuanceBatchItem {
+  batch_id: string
+  source_type: 'lottery' | 'direct' | 'redeem' | 'compensation' | 'game' | string
+  source_id: string | null
+  title: string
+  created_at: number
+  allowed_models: string[]
+  per_recipient_quota: number
+  recipient_count: number
+  total_issued: number
+  total_used: number
+  total_revoked: number
+  active_remaining: number
+  expires_at: number | null
+  revoked: boolean
+}
+
+export interface RevokeQuotaResponse {
+  ok: boolean
+  revoked_requests: number
+}
+
+export interface RedeemCodeCampaign {
+  id: string
+  code: string
+  title: string
+  max_claims: number
+  claimed_count: number
+  remaining_claims: number
+  allowed_models: string[]
+  quota_requests: number
+  model_quotas?: Record<string, number>
+  reward_ttl_hours: number
+  expires_at: number | null
+  enabled: boolean
+  created_at: number
+}
+
+export interface CreateRedeemCodePayload {
+  title: string
+  code?: string | null
+  max_claims: number
+  allowed_models: string[]
+  quota_requests: number
+  model_quotas?: Record<string, number>
+  reward_ttl_hours?: number
+  expires_at?: number | string | null
+}
+
+export interface UpdateRedeemCodePayload {
+  enabled?: boolean
+  max_claims?: number
+  title?: string
+}
+
+export interface MethodBudgetRule {
+  enabled: boolean
+  daily_model_caps: Record<string, number>
+}
+
+export type MethodBudgetsConfig = Record<string, MethodBudgetRule>
+
+// ─── 2.3 玩家管理、模拟排障与去重全量 RP 请求原文 ───
+
+export type PlayerListFilter = 'all' | 'has_quota' | 'exhausted' | 'recent_error' | 'disabled'
+
+export interface PlayerAvailableSummaryItem {
+  model: string
+  remaining: number
+  expires_at: number | null
+}
+
+export interface PlayerListItem {
+  player_id: string
+  discord_id: string
+  display_name: string
+  discord_username: string
+  group_id: string
+  group_name: string
+  token_key: string
+  key_Mask?: string
+  key_mask?: string
+  masked_key?: string
+  key_suffix: string
+  enabled: boolean
+  source: string
+  inflight: number
+  max_concurrency: number
+  rpm_limit: number
+  used_today: number
+  used_total: number
+  errors_24h: number
+  last_used_at: number | null
+  nearest_expires_at: number | null
+  available_summary: PlayerAvailableSummaryItem[]
+  active_grants_count: number
+}
+
+export interface PlayersListQuery {
+  q?: string
+  filter?: PlayerListFilter
+  limit?: number
+  offset?: number
+}
+
+export interface PlayersListResponse {
+  total: number
+  items: PlayerListItem[]
+}
+
+export interface PlayerFailureSlotDigest {
+  slot_id: string
+  time: string | number
+  ts?: number
+  model: string
+  status: number | string
+  http_status?: number
+  error_message: string | null
+  settlement_label?: string
+}
+
+export interface PlayerRpSampleSummary {
+  sample_id: string
+  content_hash: string
+  captured_at: number
+  updated_at: number
+  hit_count: number
+  channel: 'pg' | 'ge' | string
+  model: string
+  protocol: string
+  stream: boolean
+  http_status: number
+  message_count: number
+  char_count: number
+  detected_presets: string[]
+}
+
+export interface PlayerRpSampleDetail extends PlayerRpSampleSummary {
+  request_payload: Record<string, unknown> | unknown
+}
+
+export interface PlayerDetailResponse {
+  player: PlayerListItem
+  visible_models: string[]
+  grants: TokenGrant[]
+  recent_calls: UnifiedCallItem[]
+  failure_slots: PlayerFailureSlotDigest[]
+  rp_samples: PlayerRpSampleSummary[]
+}
+
+export interface PlayerSimulatePayload {
+  model: string
+}
+
+export interface PlayerSimulateResponse {
+  allowed: boolean
+  model: string
+  base_model: string
+  channel: 'pg' | 'ge' | string
+  funding_source: string | null
+  grant_id: string | null
+  grant_title: string | null
+  remaining_in_source: number | null
+  reason_code: string
+  explanation: string
+}
+
+// ─── 2.4 运营总览与统一调用流水 ───
+
+export type OverviewWindow = 'quota_day' | 'bjt_day' | '1h' | '24h' | '7d'
+export type CallsWindow = OverviewWindow | 'all'
+
+export interface OverviewKpis {
+  total_requests: number
+  success_requests: number
+  error_requests: number
+  success_rate: number
+  active_players: number
+  charged_quota_total: number
+  free_fault_total: number
+  inflight_total: number
+  pg_requests: number
+  ge_requests: number
+  total_tokens: number
+}
+
+export interface OverviewHourlyPoint {
+  hour_ts: number
+  label: string
+  pg_ok: number
+  ge_ok: number
+  errors: number
+}
+
+export interface OverviewAlertItem {
+  level: 'info' | 'warning' | 'error' | string
+  code: string
+  message: string
+  target_route: string
+}
+
+export interface OverviewTopPlayerItem {
+  player_id: string
+  display_name: string
+  requests: number
+  charged: number
+  errors: number
+  total_tokens: number
+}
+
+export interface OverviewRecentFailureItem {
+  request_id: string
+  ts: number
+  caller: string
+  discord_id: string | null
+  channel: 'pg' | 'ge' | string
+  account_id: string | null
+  account_name?: string | null
+  model: string
+  http_status: number
+  error_message: string | null
+  settlement_status: string
+  settlement_label: string
+}
+
+export interface OverviewResponse {
+  window: OverviewWindow | string
+  window_start: number
+  window_end: number
+  headline: string
+  kpis: OverviewKpis
+  hourly_series: OverviewHourlyPoint[]
+  alerts: OverviewAlertItem[]
+  top_players: OverviewTopPlayerItem[]
+  recent_failures: OverviewRecentFailureItem[]
+}
+
+export interface InflightCallItem {
+  request_id: string
+  caller: string
+  discord_id: string | null
+  channel: 'pg' | 'ge' | string
+  account_id: string
+  account_name?: string | null
+  model: string
+  elapsed_ms: number
+  stage: string
+  stream: boolean
+}
+
+export interface CallAttemptItem {
+  seq: number
+  account_id: string | null
+  account_name: string | null
+  http_status: number
+  error_message: string | null
+  duration_ms: number
+}
+
+export interface UnifiedCallItem {
+  request_id: string
+  started_at: number
+  finished_at: number
+  ttft_ms: number | null
+  duration_ms: number
+  caller: string
+  discord_id: string | null
+  key_suffix: string | null
+  channel: 'pg' | 'ge' | string
+  account_id: string | null
+  account_name: string | null
+  requested_model: string
+  base_model: string
+  protocol: string
+  stream: boolean
+  status: 'ok' | 'error' | 'aborted' | 'rejected' | string
+  http_status: number
+  error_message: string | null
+  prompt_tokens: number
+  reasoning_tokens: number
+  completion_tokens: number
+  cached_tokens: number
+  total_tokens: number
+  settlement_status: string
+  settlement_delta: number
+  settlement_label: string
+  grant_id: string | null
+  grant_title: string | null
+  attempt_count: number
+  attempts: CallAttemptItem[]
+  failure_slot_id: string | null
+}
+
+export interface CallPlayerGroupRow {
+  caller: string
+  discord_id: string | null
+  requests: number
+  ok_count: number
+  error_count: number
+  charged_count: number
+  free_count: number
+  total_tokens: number
+  last_call_at: number
+}
+
+export interface UnifiedCallsQuery {
+  window?: CallsWindow
+  channel?: '' | 'pg' | 'ge'
+  model?: string
+  caller?: string
+  account_id?: string
+  status?: '' | 'ok' | 'error' | 'aborted' | 'rejected'
+  settlement?: '' | 'charged' | 'free'
+  group_by?: 'none' | 'player'
+  limit?: number
+  offset?: number
+}
+
+export interface UnifiedCallsResponse {
+  total: number
+  inflight: InflightCallItem[]
+  items: UnifiedCallItem[]
+  player_groups?: CallPlayerGroupRow[]
 }

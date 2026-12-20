@@ -185,6 +185,9 @@ def append_usage_record(
     cached_tokens: int = 0,
     total_tokens: int = 0,
     ts: float | None = None,
+    account_name: str = "",
+    error_message: str | None = None,
+    ttft_ms: float | None = None,
 ) -> None:
     now = time.time() if ts is None else ts
     blocked = _known_secrets()
@@ -227,6 +230,9 @@ def append_usage_record(
         "cached_tokens": max(0, int(cached_tokens or 0)),
         "total_tokens": tt,
     }
+    from . import call_journal
+
+    call_journal.usage(row, account_name, error_message, ttft_ms)
     _append_secure_jsonl(get_effective_data_dir() / "usage.jsonl", row, _USAGE_LOCK)
 
 
@@ -382,6 +388,7 @@ def finish_live_activity(
         cached_tokens=cached_tokens,
         total_tokens=total_tokens,
         ts=now,
+        error_message=entry["error"],
     )
 
 
@@ -486,7 +493,8 @@ def _as_dict_list(value: Any) -> list[dict[str, Any]]:
 
 
 class PayloadSanitizer:
-    def __init__(self) -> None:
+    def __init__(self, *, full_text: bool = False) -> None:
+        self.full_text = full_text
         self.secrets = _known_secrets()
         self.images = 0
         self.markers: set[str] = set()
@@ -503,12 +511,18 @@ class PayloadSanitizer:
                 lambda m: self._omit_b64(m[1], m.end(2) - m.start(2)), res
             )
         res = redact_secrets(res, self.secrets)
+        if self.full_text:
+            return re.sub(
+                r"(?i)(?:\bBearer\s+|\b(?:api[_-]?key|authorization|(?:access_|refresh_|id_)?token|password|cookie|__Secure-\w+|SID|HSID|SSID|APISID|SAPISID)\s*[:=]\s*(?:Bearer\s+)?)[^\s,;]+",
+                "***",
+                res,
+            )
         if "@" in res:
             res = _EMAIL_RE.sub(lambda m: m[0][0] + "***@" + m[0].split("@")[1], res)
         return _CREDENTIAL_TEXT_RE.sub("***", res)
 
     def clean(self, value: Any, *, inline: bool = False, depth: int = 0) -> Any:
-        if depth > 64:
+        if depth > 64 and not self.full_text:
             return "[已截断过深的嵌套]"
         if isinstance(value, dict):
             out: dict[str, Any] = {}
@@ -923,7 +937,13 @@ def record_failure_slot(
         },
     }
     try:
-        return get_failure_slot_store().save(row)
+        from . import call_journal
+
+        slot_id = get_failure_slot_store().save(row)
+        call_journal.failure(
+            slot_id, row["error_context"]["error_message"], http_status
+        )
+        return slot_id
     except Exception as exc:
         logger.warning("保存失败槽快照异常: %s", exc)
         return None

@@ -1,11 +1,12 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { useAuthStore } from '@/stores/auth.ts'
+
 const LoginView = () => import('@/views/LoginView.vue')
 const DashboardView = () => import('@/views/DashboardView.vue')
-const AccountsView = () => import('@/views/AccountsView.vue')
-const LotteryPoolsView = () => import('@/views/LotteryPoolsView.vue')
-const DistributionView = () => import('@/views/DistributionView.vue')
-const CallLogsView = () => import('@/views/CallLogsView.vue')
+const IssuanceHubView = () => import('@/views/IssuanceHubView.vue')
+const PlayersView = () => import('@/views/PlayersView.vue')
+const ChannelsView = () => import('@/views/ChannelsView.vue')
+const CallsView = () => import('@/views/CallsView.vue')
 const SettingsView = () => import('@/views/SettingsView.vue')
 
 const routes: RouteRecordRaw[] = [
@@ -19,37 +20,54 @@ const routes: RouteRecordRaw[] = [
     path: '/',
     name: 'dashboard',
     component: DashboardView,
-    meta: { title: '控制面板' },
+    meta: { title: '运营总览' },
   },
   {
-    path: '/accounts',
-    name: 'accounts',
-    component: AccountsView,
-    meta: { title: '账号管理' },
+    path: '/issuance',
+    name: 'issuance',
+    component: IssuanceHubView,
+    meta: { title: '额度发放中心' },
   },
   {
-    path: '/lottery',
-    name: 'lottery',
-    component: LotteryPoolsView,
-    meta: { title: '定时抽奖池' },
+    path: '/players',
+    name: 'players',
+    component: PlayersView,
+    meta: { title: '玩家管理' },
   },
   {
-    path: '/distribution',
-    name: 'distribution',
-    component: DistributionView,
-    meta: { title: '分发与权限' },
+    path: '/channels',
+    name: 'channels',
+    component: ChannelsView,
+    meta: { title: '上游渠道与号池' },
   },
   {
-    path: '/logs',
-    name: 'logs',
-    component: CallLogsView,
-    meta: { title: '调用记录' },
+    path: '/calls',
+    name: 'calls',
+    component: CallsView,
+    meta: { title: '调用记录与排障' },
   },
   {
     path: '/settings',
     name: 'settings',
     component: SettingsView,
-    meta: { title: '系统配置' },
+    meta: { title: '系统设置' },
+  },
+  // 历史旧路由平滑兼容重定向
+  {
+    path: '/lottery',
+    redirect: (to) => ({ path: '/issuance', query: to.query }),
+  },
+  {
+    path: '/distribution',
+    redirect: (to) => ({ path: '/players', query: to.query }),
+  },
+  {
+    path: '/accounts',
+    redirect: (to) => ({ path: '/channels', query: to.query }),
+  },
+  {
+    path: '/logs',
+    redirect: (to) => ({ path: '/calls', query: to.query }),
   },
   {
     path: '/:pathMatch(.*)*',
@@ -63,14 +81,12 @@ export const router = createRouter({
 })
 
 router.beforeEach(async (to, _from, next) => {
-  // 设置文档标题
   if (to.meta.title && typeof to.meta.title === 'string') {
     document.title = `${to.meta.title} - AI Studio Proxy`
   }
 
   const authStore = useAuthStore()
 
-  // 初始化鉴权状态
   if (!authStore.initialized) {
     await authStore.checkAuth()
   }

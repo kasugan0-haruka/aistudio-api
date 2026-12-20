@@ -29,7 +29,7 @@ from aistudio_api.application.openai_compat import (
     openai_error,
 )
 from aistudio_api.config import settings
-from aistudio_api.distribution import ge_channel
+from aistudio_api.distribution import call_journal, ge_channel
 from aistudio_api.distribution.lottery import lottery_scheduler_loop
 from aistudio_api.infrastructure.account import account_store as account_store_mod
 from aistudio_api.infrastructure.config import get_configured_logging_settings
@@ -46,6 +46,7 @@ from .dependencies import require_api_key, require_web_auth
 from .middlewares import (
     extension_cors_middleware,
     logging_and_dump_middleware,
+    safe_log_path,
     spa_navigation_middleware as _spa_navigation_middleware,
 )
 from .routes_accounts import router as accounts_router
@@ -163,21 +164,21 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
         logger.error(
             "HTTP %d 异常: path=%s, message=%s",
             code,
-            _request.url.path,
+            safe_log_path(_request.url.path),
             msg,
         )
     elif code in (401, 403, 429):
         logger.warning(
             "HTTP %d: path=%s, message=%s",
             code,
-            _request.url.path,
+            safe_log_path(_request.url.path),
             msg,
         )
     else:
         logger.info(
             "HTTP %d: path=%s, message=%s",
             code,
-            _request.url.path,
+            safe_log_path(_request.url.path),
             msg,
         )
     empty = is_empty_output_error(exc)
@@ -214,7 +215,11 @@ async def validation_exception_handler(
     _request: Request, exc: RequestValidationError
 ) -> JSONResponse:
     code, msg, status_str = 400, str(exc), "INVALID_ARGUMENT"
-    logger.warning("请求参数校验失败: path=%s, error=%s", _request.url.path, exc)
+    if _request.url.path.startswith(("/api/distribution/", "/claim/redeem")):
+        msg = "，".join(str(error["msg"]) for error in exc.errors())
+    logger.warning(
+        "请求参数校验失败: path=%s, error=%s", safe_log_path(_request.url.path), msg
+    )
     return JSONResponse(
         status_code=code,
         content=openai_error(code, msg)
@@ -229,6 +234,7 @@ async def validation_exception_handler(
     )
 
 
+app.add_middleware(call_journal.JournalMiddleware)
 app.middleware("http")(logging_and_dump_middleware)
 
 

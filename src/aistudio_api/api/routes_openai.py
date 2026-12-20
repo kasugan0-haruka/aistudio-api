@@ -45,7 +45,7 @@ from aistudio_api.application.openai_compat import (
     parse_error_http_status,
     resolve_model_id,
 )
-from aistudio_api.distribution import diagnostics, enforcer, ge_channel
+from aistudio_api.distribution import call_journal, diagnostics, enforcer, ge_channel
 from aistudio_api.distribution.enforcer import TokenLease
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
@@ -392,6 +392,7 @@ async def chat_completions(
     try:
         raw_model = payload.get("model")
         raw_model_str = raw_model.strip() if isinstance(raw_model, str) else ""
+        call_journal.bind(request, raw_model_str, payload, bool(payload.get("stream")))
         if not raw_model_str:
             resolve_model_id(None)
 

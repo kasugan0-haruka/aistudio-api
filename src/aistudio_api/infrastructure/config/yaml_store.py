@@ -339,3 +339,15 @@ def update_configured_cookie_keepalive(
         parsed["cookie_keepalive"] = normalized
         _write_parsed_yaml(resolved_path, parsed)
         return normalized
+
+
+def update_quota_reset(reset: dict[str, object]) -> None:
+    path = resolve_config_file()
+    with _CONFIG_LOCK:
+        parsed = _read_raw_parsed(path)
+        rotator = (
+            dict(parsed["rotator"]) if isinstance(parsed.get("rotator"), dict) else {}
+        )
+        rotator["quota_reset"] = reset
+        parsed["rotator"] = rotator
+        _write_parsed_yaml(path, parsed)

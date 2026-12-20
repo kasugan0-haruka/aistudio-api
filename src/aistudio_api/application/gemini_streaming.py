@@ -298,6 +298,9 @@ async def _iter_single_stream_attempt(
             ):
                 state.has_visible_output = True
             if not state.has_yielded_data:
+                from aistudio_api.distribution import call_journal
+
+                call_journal.first_token()
                 state.ttft_ms = (time.perf_counter() - stream_start_time) * 1000
                 logger.info(
                     "流式首包到达: model=%s, ttft=%.1fms",

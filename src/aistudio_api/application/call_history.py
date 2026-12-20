@@ -318,6 +318,9 @@ class CallHistoryStore:
         diagnostics.append_usage_record(
             channel="ge" if account_id == "GE-VPS" else "pg",
             model=clean_model,
+            account_name=account_name,
+            error_message=error_message,
+            ttft_ms=ttft_ms,
             caller=resolved_caller or None,
             account_id=account_id or None,
             protocol="openai" if endpoint == "chat.completions" else "gemini",

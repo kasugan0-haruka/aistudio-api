@@ -26,6 +26,7 @@ from aistudio_api.config import heartbeat_interval, settings
 from aistudio_api.infrastructure.config import get_configured_api_key_items
 from aistudio_api.infrastructure.utils.logger import get_logger
 
+from . import call_journal
 from .diagnostics import (
     begin_live_activity,
     finish_live_activity,
@@ -216,10 +217,7 @@ def _collect_ge_eligible_keys(now_ts: float | None = None) -> list[dict[str, Any
                     and not g.get("is_exhausted")
                     and allows_any_ge_model(g.get("allowed_models"))
                     and _has_available_ge_quota(
-                        unlimited_quota=(
-                            int(g.get("quota_requests") or 0) == 0
-                            and not bool(g.get("model_quotas"))
-                        ),
+                        unlimited_quota=False,
                         quota_requests=int(g.get("quota_requests") or 0),
                         used_requests=int(g.get("used_requests") or 0),
                         model_quotas=dict(g.get("model_quotas") or {}),
@@ -592,6 +590,7 @@ class GEChatRelayResponse(Response):
             for field_name in ("content", "reasoning_content"):
                 text = msg.get(field_name)
                 if isinstance(text, str) and text:
+                    call_journal.first_token()
                     self.output_bytes += len(text.encode("utf-8"))
                     if field_name == "content":
                         if text.strip():
@@ -933,6 +932,8 @@ class GEChatRelayResponse(Response):
                     http_status=499 if self.status == "aborted" else self.status_code,
                     prompt_tokens=prompt_tok,
                     completion_tokens=comp_tok,
+                    reasoning_tokens=self.usage.get("reasoning_tokens", 0),
+                    cached_tokens=self.usage.get("cached_tokens", 0),
                     total_tokens=self.usage.get("total_tokens", prompt_tok + comp_tok),
                     error=self.error,
                     account_id="GE-VPS",

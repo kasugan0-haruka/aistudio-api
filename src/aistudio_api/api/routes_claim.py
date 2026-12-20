@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
 from aistudio_api.config import settings
-from aistudio_api.distribution import enforcer, ge_channel, lottery
+from aistudio_api.distribution import enforcer, ge_channel, issuance, lottery
 from aistudio_api.distribution.store import distribution_store
 
 router = APIRouter(prefix="/claim", tags=["claim"])
@@ -498,3 +498,12 @@ async def claim_join_pool(pool_id: str, request: Request) -> dict[str, Any]:
         "entry": entry,
         "status": build_claim_status(request),
     }
+
+
+@router.post("/redeem")
+def claim_redeem(request: Request, payload: dict[str, str]) -> dict[str, Any]:
+    uid = get_session_discord_id(request)
+    _check_join_rate_limit(request, uid)
+    if not uid:
+        raise HTTPException(401, "请先通过 Discord 登录认证")
+    return issuance.redeem(uid, payload.get("code", ""), _VERIFY_TTL_DAYS)

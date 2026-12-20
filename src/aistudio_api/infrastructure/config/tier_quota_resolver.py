@@ -14,24 +14,24 @@ class TierQuotaLimits:
     daily_token_limit: int | None = None
 
 
-def _parse_positive_int(raw: object, fallback: int) -> int:
+def _parse_nonnegative_int(raw: object, fallback: int) -> int:
     if isinstance(raw, bool):
         return fallback
     try:
         val = int(str(raw))
-        return val if val > 0 else fallback
+        return val if val >= 0 else fallback
     except (ValueError, TypeError):
         return fallback
 
 
-def _parse_optional_positive_int(
+def _parse_optional_nonnegative_int(
     raw: object, fallback: int | None = None
 ) -> int | None:
     if raw is None or isinstance(raw, bool):
         return fallback
     try:
         val = int(str(raw))
-        return val if val > 0 else fallback
+        return val if val >= 0 else fallback
     except (ValueError, TypeError):
         return fallback
 
@@ -63,8 +63,8 @@ def resolve_tier_quota_limits(
     tier_rules = quotas.get(clean_tier)
     base_limits = TierQuotaLimits(daily_limit=20, daily_token_limit=None)
     if isinstance(tier_rules, dict):
-        default_limit = _parse_positive_int(tier_rules.get("default_limit"), 20)
-        default_token_limit = _parse_optional_positive_int(
+        default_limit = _parse_nonnegative_int(tier_rules.get("default_limit"), 20)
+        default_token_limit = _parse_optional_nonnegative_int(
             tier_rules.get("default_token_limit")
         )
         base_limits = TierQuotaLimits(
@@ -82,11 +82,13 @@ def resolve_tier_quota_limits(
                 if isinstance(raw_match, dict) and matches_rule_mapping(
                     normalized_model, raw_match
                 ):
-                    rule_daily = _parse_positive_int(
+                    rule_daily = _parse_nonnegative_int(
                         rule_data.get("daily_limit"), default_limit
                     )
                     rule_token = (
-                        _parse_optional_positive_int(rule_data.get("daily_token_limit"))
+                        _parse_optional_nonnegative_int(
+                            rule_data.get("daily_token_limit")
+                        )
                         if "daily_token_limit" in rule_data
                         else default_token_limit
                     )
@@ -102,14 +104,14 @@ def resolve_tier_quota_limits(
             if normalize_model_name(str(m_key)) == normalized_model:
                 if isinstance(val, dict):
                     ov_daily = (
-                        _parse_positive_int(
+                        _parse_nonnegative_int(
                             val.get("daily_limit"), base_limits.daily_limit
                         )
                         if "daily_limit" in val
                         else base_limits.daily_limit
                     )
                     ov_token = (
-                        _parse_optional_positive_int(val.get("daily_token_limit"))
+                        _parse_optional_nonnegative_int(val.get("daily_token_limit"))
                         if "daily_token_limit" in val
                         else base_limits.daily_token_limit
                     )
@@ -117,7 +119,7 @@ def resolve_tier_quota_limits(
                         daily_limit=ov_daily,
                         daily_token_limit=ov_token,
                     )
-                ov_scalar = _parse_optional_positive_int(val)
+                ov_scalar = _parse_optional_nonnegative_int(val)
                 if ov_scalar is not None:
                     return TierQuotaLimits(
                         daily_limit=ov_scalar,

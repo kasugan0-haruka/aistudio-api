@@ -154,6 +154,21 @@ def _pool_entry_counts(
     }
 
 
+def _validate_reward(total, buckets):
+    if (
+        type(total) is not int
+        or total < 0
+        or not isinstance(buckets, dict)
+        or any(
+            not str(k).strip() or type(v) is not int or v < 0
+            for k, v in buckets.items()
+        )
+        or not (total or any(buckets.values()))
+    ):
+        raise ValueError("奖励必须包含正整数额度")
+    return total, normalize_quota_map(buckets)
+
+
 def _grant_winner_reward_in_tx(
     conn: sqlite3.Connection,
     *,
@@ -164,6 +179,7 @@ def _grant_winner_reward_in_tx(
     roles: list[str] | None = None,
     now: float,
 ) -> str:
+    _validate_reward(pool["reward_total_requests"], pool["reward_model_quotas"])
     personal_tok = _ensure_user_personal_token_in_tx(
         conn,
         discord_id=discord_id,
@@ -179,15 +195,17 @@ def _grant_winner_reward_in_tx(
     conn.execute(
         """
         INSERT OR IGNORE INTO token_grants (
-            id, discord_id, pool_id, title, allowed_models_json,
+            id, discord_id, pool_id, source_id,batch_id,title, allowed_models_json,
             quota_requests, used_requests, model_quotas_json, used_model_quotas_json,
             rpm_limit, max_concurrency, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, '{}', ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '{}', ?, ?, ?, ?)
         """,
         (
             grant_id,
             discord_id,
             pool["id"],
+            pool["id"],
+            "batch_" + pool["id"],
             pool["title"],
             json.dumps(pool["allowed_models"], ensure_ascii=False),
             int(pool["reward_total_requests"]),
@@ -251,8 +269,9 @@ def create_pool(
 
     allowed_role_ids = normalize_str_list(payload.get("allowed_role_ids"))
     allowed_models = normalize_str_list(payload.get("allowed_models"), default=["*"])
-    reward_total_requests = max(0, int(payload.get("reward_total_requests") or 0))
-    reward_model_quotas = normalize_quota_map(payload.get("reward_model_quotas"))
+    reward_total_requests, reward_model_quotas = _validate_reward(
+        payload.get("reward_total_requests", 0), payload.get("reward_model_quotas", {})
+    )
     reward_rpm = max(0, int(payload.get("reward_rpm", 2)))
     reward_max_concurrency = max(0, int(payload.get("reward_max_concurrency", 2)))
 
@@ -399,17 +418,9 @@ def update_pool(
                 if "allowed_models" in payload
                 else current["allowed_models"]
             )
-            reward_total_requests = (
-                max(0, int(payload["reward_total_requests"]))
-                if "reward_total_requests" in payload
-                and payload["reward_total_requests"] is not None
-                else current["reward_total_requests"]
-            )
-            reward_model_quotas = (
-                normalize_quota_map(payload["reward_model_quotas"])
-                if "reward_model_quotas" in payload
-                and payload["reward_model_quotas"] is not None
-                else current["reward_model_quotas"]
+            reward_total_requests, reward_model_quotas = _validate_reward(
+                payload.get("reward_total_requests", current["reward_total_requests"]),
+                payload.get("reward_model_quotas", current["reward_model_quotas"]),
             )
             reward_rpm = (
                 max(0, int(payload["reward_rpm"]))
@@ -506,9 +517,12 @@ def delete_pool(pool_id: str) -> bool:
             return cur.rowcount > 0
 
 
-def list_pools(*, include_entries_summary: bool = True) -> list[dict[str, Any]]:
+def list_pools(
+    *, include_entries_summary: bool = True, tick: bool = True
+) -> list[dict[str, Any]]:
     """List all admin pools (returns `[]` initially; ZERO auto-created pools!)."""
-    tick_lottery_scheduler()
+    if tick:
+        tick_lottery_scheduler()
     with distribution_store.connect(create=False) as conn:
         if conn is None:
             return []

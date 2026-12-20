@@ -1,20 +1,53 @@
 import { request } from './client.ts'
 import type {
   AvailableModelsCatalog,
+  CalibrateCapacityPayload,
+  CapacitySettingsPayload,
+  CapacitySnapshot,
   CreateGroupPayload,
+  CreateRedeemCodePayload,
   CreateTokenPayload,
+  DirectIssuancePayload,
+  DirectIssuanceResponse,
   FailureSlotDetail,
   FailureSlotsResponse,
   GeSyncResult,
   IdentityGroup,
+  IssuanceBatchItem,
+  IssuancePreviewPayload,
+  IssuancePreviewResponse,
   LotteryPool,
   LotteryPoolDetail,
+  MethodBudgetsConfig,
+  OverviewResponse,
+  OverviewWindow,
+  PlayerDetailResponse,
+  PlayerRpSampleDetail,
+  PlayerSimulatePayload,
+  PlayerSimulateResponse,
+  PlayersListQuery,
+  PlayersListResponse,
+  RedeemCodeCampaign,
+  RevokeQuotaResponse,
   SaveLotteryPoolPayload,
+  UnifiedCallsQuery,
+  UnifiedCallsResponse,
   UnifiedToken,
   UpdateGroupPayload,
+  UpdateRedeemCodePayload,
   UpdateTokenPayload,
   UsageAnalyticsResponse,
 } from '@/types/distribution.ts'
+
+function buildQueryString(params: Record<string, string | number | boolean | null | undefined>): string {
+  const usp = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === '') continue
+    usp.set(k, String(v))
+  }
+  const qs = usp.toString()
+  return qs ? `?${qs}` : ''
+}
 
 export const distributionApi = {
   // ─── Identity Groups ───
@@ -83,6 +116,15 @@ export const distributionApi = {
       `/api/distribution/grants/${encodeURIComponent(grantId)}`,
       {
         method: 'DELETE',
+      }
+    )
+  },
+
+  revokeGrant(grantId: string): Promise<RevokeQuotaResponse> {
+    return request<RevokeQuotaResponse>(
+      `/api/distribution/grants/${encodeURIComponent(grantId)}/revoke`,
+      {
+        method: 'POST',
       }
     )
   },
@@ -158,5 +200,157 @@ export const distributionApi = {
     return request<{ ok: boolean; cleared: number }>(`/api/pool/failure-slots${qs}`, {
       method: 'DELETE',
     })
+  },
+
+  // ─── 2.1 容量评估与供需账本 ───
+  getCapacity(params?: { k503?: number; reserve_ratio?: number }): Promise<CapacitySnapshot> {
+    const qs = buildQueryString({
+      k503: params?.k503,
+      reserve_ratio: params?.reserve_ratio,
+    })
+    return request<CapacitySnapshot>(`/api/distribution/capacity${qs}`)
+  },
+
+  updateCapacitySettings(payload: CapacitySettingsPayload): Promise<CapacitySnapshot> {
+    return request<CapacitySnapshot>('/api/distribution/capacity/settings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  calibrateCapacity(payload: CalibrateCapacityPayload): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>('/api/distribution/capacity/calibrate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  // ─── 2.2 额度发放中心（预演、直充/补偿、批次、口令兑换码、预算闸） ───
+  previewIssuance(payload: IssuancePreviewPayload): Promise<IssuancePreviewResponse> {
+    return request<IssuancePreviewResponse>('/api/distribution/issuance/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  issueDirect(payload: DirectIssuancePayload): Promise<DirectIssuanceResponse> {
+    return request<DirectIssuanceResponse>('/api/distribution/issuance/direct', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async listIssuanceBatches(limit = 50): Promise<IssuanceBatchItem[]> {
+    const res = await request<{ items: IssuanceBatchItem[] }>(
+      `/api/distribution/issuance/batches?limit=${limit}`
+    )
+    return res.items || []
+  },
+
+  revokeIssuanceBatch(batchId: string): Promise<RevokeQuotaResponse> {
+    return request<RevokeQuotaResponse>(
+      `/api/distribution/issuance/batches/${encodeURIComponent(batchId)}/revoke`,
+      {
+        method: 'POST',
+      }
+    )
+  },
+
+  async listRedeemCodes(): Promise<RedeemCodeCampaign[]> {
+    const res = await request<{ items: RedeemCodeCampaign[] }>('/api/distribution/redeem-codes')
+    return res.items || []
+  },
+
+  createRedeemCode(payload: CreateRedeemCodePayload): Promise<RedeemCodeCampaign> {
+    return request<RedeemCodeCampaign>('/api/distribution/redeem-codes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  updateRedeemCode(campaignId: string, payload: UpdateRedeemCodePayload): Promise<RedeemCodeCampaign> {
+    return request<RedeemCodeCampaign>(
+      `/api/distribution/redeem-codes/${encodeURIComponent(campaignId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    )
+  },
+
+  deleteRedeemCode(campaignId: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(
+      `/api/distribution/redeem-codes/${encodeURIComponent(campaignId)}`,
+      {
+        method: 'DELETE',
+      }
+    )
+  },
+
+  getMethodBudgets(): Promise<MethodBudgetsConfig> {
+    return request<MethodBudgetsConfig>('/api/distribution/issuance/method-budgets')
+  },
+
+  updateMethodBudgets(payload: MethodBudgetsConfig): Promise<MethodBudgetsConfig> {
+    return request<MethodBudgetsConfig>('/api/distribution/issuance/method-budgets', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  // ─── 2.3 玩家一等公民管理、模拟调用与 RP 原文检视 ───
+  listPlayers(query: PlayersListQuery = {}): Promise<PlayersListResponse> {
+    const qs = buildQueryString({
+      q: query.q,
+      filter: query.filter,
+      limit: query.limit ?? 200,
+      offset: query.offset ?? 0,
+    })
+    return request<PlayersListResponse>(`/api/distribution/players${qs}`)
+  },
+
+  getPlayerDetail(playerId: string): Promise<PlayerDetailResponse> {
+    return request<PlayerDetailResponse>(
+      `/api/distribution/players/${encodeURIComponent(playerId)}`
+    )
+  },
+
+  getPlayerRpSampleDetail(playerId: string, sampleId: string): Promise<PlayerRpSampleDetail> {
+    return request<PlayerRpSampleDetail>(
+      `/api/distribution/players/${encodeURIComponent(playerId)}/rp-samples/${encodeURIComponent(sampleId)}`
+    )
+  },
+
+  simulatePlayerCall(playerId: string, payload: PlayerSimulatePayload): Promise<PlayerSimulateResponse> {
+    return request<PlayerSimulateResponse>(
+      `/api/distribution/players/${encodeURIComponent(playerId)}/simulate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    )
+  },
+
+  // ─── 2.4 PG + GE 统一调用记录与运营总览 ───
+  getOverview(window: OverviewWindow = 'quota_day'): Promise<OverviewResponse> {
+    return request<OverviewResponse>(
+      `/api/distribution/overview${buildQueryString({ window })}`
+    )
+  },
+
+  listUnifiedCalls(query: UnifiedCallsQuery = {}): Promise<UnifiedCallsResponse> {
+    const qs = buildQueryString({
+      window: query.window ?? 'quota_day',
+      channel: query.channel,
+      model: query.model,
+      caller: query.caller,
+      account_id: query.account_id,
+      status: query.status,
+      settlement: query.settlement,
+      group_by: query.group_by ?? 'none',
+      limit: query.limit ?? 100,
+      offset: query.offset ?? 0,
+    })
+    return request<UnifiedCallsResponse>(`/api/distribution/calls${qs}`)
   },
 }

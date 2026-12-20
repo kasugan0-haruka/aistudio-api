@@ -12,23 +12,219 @@ _cached_defaults: dict[str, object] | None = None
 
 
 def _minimal_fallback_config() -> dict[str, object]:
-    ultra_tier_quotas: dict[str, object] = {
-        "hydrogen_models": {
-            "match": {"contains": ["hydrogen", "helium"]},
-            "daily_limit": 200,
+    tiers = {
+        "Free": {
+            "argon_models": {
+                "match": {"exact": ["gemini-4-argon"]},
+                "daily_limit": 0,
+                "daily_token_limit": 0,
+            },
+            "carbon_models": {
+                "match": {"exact": ["gemini-4-carbon"]},
+                "daily_limit": 0,
+                "daily_token_limit": 0,
+            },
+            "neon_models": {
+                "match": {"exact": ["gemini-4-neon"]},
+                "daily_limit": 0,
+                "daily_token_limit": 0,
+            },
+            "hydrogen_models": {
+                "match": {"exact": ["gemini-4-hydrogen", "gemini-helium"]},
+                "daily_limit": 50,
+                "daily_token_limit": 10000000,
+            },
+            "pro_preview": {
+                "match": {"exact": ["gemini-3.1-pro-preview"]},
+                "daily_limit": 0,
+                "daily_token_limit": 0,
+            },
+            "flash_lite_35": {
+                "match": {"exact": ["gemini-3.5-flash-lite"]},
+                "daily_limit": 100,
+                "daily_token_limit": 11000000,
+            },
+            "flash_lite_31": {
+                "match": {"exact": ["gemini-3.1-flash-lite"]},
+                "daily_limit": 100,
+                "daily_token_limit": 5000000,
+            },
+            "flash_preview": {
+                "match": {"exact": ["gemini-3-flash-preview"]},
+                "daily_limit": 50,
+                "daily_token_limit": 5000000,
+            },
+            "flash_models": {
+                "match": {"exact": ["gemini-3.8-flash", "gemini-3.6-flash"]},
+                "daily_limit": 50,
+                "daily_token_limit": 5000000,
+            },
+            "other_flash_models": {
+                "match": {"contains": ["flash"]},
+                "daily_limit": 50,
+                "daily_token_limit": 5000000,
+            },
+            "decision_models": {
+                "match": {"contains": ["decision"]},
+                "daily_limit": 200,
+            },
+            "pro_models": {"match": {"contains": ["pro"]}, "daily_limit": 10},
+            "default_limit": 20,
         },
-        "neon_models": {"match": {"contains": ["neon"]}, "daily_limit": 200},
-        "carbon_models": {"match": {"contains": ["carbon"]}, "daily_limit": 200},
-        "image_models": {
-            "match": {"contains": ["image", "imagen"]},
-            "daily_limit": 200,
+        "Plus": {
+            "argon_models": {
+                "match": {"exact": ["gemini-4-argon"]},
+                "daily_limit": 0,
+                "daily_token_limit": 0,
+            },
+            "hydrogen_models": {
+                "match": {"contains": ["hydrogen", "helium"]},
+                "daily_limit": 50,
+                "daily_token_limit": 10000000,
+            },
+            "flash_models": {
+                "match": {"contains": ["flash"]},
+                "daily_limit": 100,
+                "daily_token_limit": 10000000,
+            },
+            "decision_models": {
+                "match": {"contains": ["decision"]},
+                "daily_limit": 300,
+            },
+            "pro_models": {"match": {"contains": ["pro"]}, "daily_limit": 30},
+            "default_limit": 50,
         },
-        "video_models": {"match": {"contains": ["veo"]}, "daily_limit": 50},
-        "flash_models": {"match": {"contains": ["flash"]}, "daily_limit": 200},
-        "decision_models": {"match": {"contains": ["decision"]}, "daily_limit": 1000},
-        "pro_models": {"match": {"contains": ["pro"]}, "daily_limit": 100},
-        "default_limit": 200,
+        "Pro": {
+            "argon_models": {
+                "match": {"exact": ["gemini-4-argon"]},
+                "daily_limit": 0,
+                "daily_token_limit": 0,
+            },
+            "carbon_models": {
+                "match": {"exact": ["gemini-4-carbon"]},
+                "daily_limit": 0,
+                "daily_token_limit": 0,
+            },
+            "neon_models": {
+                "match": {"exact": ["gemini-4-neon"]},
+                "daily_limit": 50,
+                "daily_token_limit": 15000000,
+            },
+            "hydrogen_models": {
+                "match": {"exact": ["gemini-4-hydrogen", "gemini-helium"]},
+                "daily_limit": 100,
+                "daily_token_limit": 25000000,
+            },
+            "pro_preview": {
+                "match": {"exact": ["gemini-3.1-pro-preview"]},
+                "daily_limit": 50,
+                "daily_token_limit": 13000000,
+            },
+            "flash_lite_35": {
+                "match": {"exact": ["gemini-3.5-flash-lite"]},
+                "daily_limit": 100,
+                "daily_token_limit": 25000000,
+            },
+            "flash_lite_31": {
+                "match": {"exact": ["gemini-3.1-flash-lite"]},
+                "daily_limit": 100,
+                "daily_token_limit": 11000000,
+            },
+            "flash_preview": {
+                "match": {"exact": ["gemini-3-flash-preview"]},
+                "daily_limit": 100,
+                "daily_token_limit": 11000000,
+            },
+            "flash_models": {
+                "match": {"exact": ["gemini-3.8-flash", "gemini-3.6-flash"]},
+                "daily_limit": 100,
+                "daily_token_limit": 25000000,
+            },
+            "image_models": {
+                "match": {"contains": ["image", "imagen"]},
+                "daily_limit": 50,
+            },
+            "other_flash_models": {
+                "match": {"contains": ["flash"]},
+                "daily_limit": 150,
+                "daily_token_limit": 25000000,
+            },
+            "decision_models": {
+                "match": {"contains": ["decision"]},
+                "daily_limit": 500,
+            },
+            "pro_models": {
+                "match": {"contains": ["pro"]},
+                "daily_limit": 50,
+                "daily_token_limit": 13000000,
+            },
+            "default_limit": 50,
+        },
+        "Ultra": {
+            "argon_models": {
+                "match": {"exact": ["gemini-4-argon"]},
+                "daily_limit": 0,
+                "daily_token_limit": 0,
+            },
+            "carbon_models": {
+                "match": {"exact": ["gemini-4-carbon"]},
+                "daily_limit": 150,
+                "daily_token_limit": 20000000,
+            },
+            "neon_models": {
+                "match": {"exact": ["gemini-4-neon"]},
+                "daily_limit": 100,
+                "daily_token_limit": 13330000,
+            },
+            "hydrogen_models": {
+                "match": {"exact": ["gemini-4-hydrogen", "gemini-helium"]},
+                "daily_limit": 150,
+                "daily_token_limit": 35000000,
+            },
+            "pro_preview": {
+                "match": {"exact": ["gemini-3.1-pro-preview"]},
+                "daily_limit": 100,
+                "daily_token_limit": 16000000,
+            },
+            "flash_lite_35": {
+                "match": {"exact": ["gemini-3.5-flash-lite"]},
+                "daily_limit": 150,
+                "daily_token_limit": 30000000,
+            },
+            "flash_lite_31": {
+                "match": {"exact": ["gemini-3.1-flash-lite"]},
+                "daily_limit": 150,
+                "daily_token_limit": 15000000,
+            },
+            "flash_preview": {
+                "match": {"exact": ["gemini-3-flash-preview"]},
+                "daily_limit": 150,
+                "daily_token_limit": 15000000,
+            },
+            "flash_models": {
+                "match": {"exact": ["gemini-3.8-flash", "gemini-3.6-flash"]},
+                "daily_limit": 150,
+                "daily_token_limit": 30000000,
+            },
+            "image_models": {
+                "match": {"contains": ["image", "imagen"]},
+                "daily_limit": 200,
+            },
+            "video_models": {"match": {"contains": ["veo"]}, "daily_limit": 50},
+            "other_flash_models": {
+                "match": {"contains": ["flash"]},
+                "daily_limit": 200,
+            },
+            "decision_models": {
+                "match": {"contains": ["decision"]},
+                "daily_limit": 1000,
+            },
+            "pro_models": {"match": {"contains": ["pro"]}, "daily_limit": 100},
+            "default_limit": 200,
+        },
+        "overrides": {},
     }
+    tiers["Ultra_20X"] = copy.deepcopy(tiers["Ultra"])
     return {
         "logging": {
             "level": "INFO",
@@ -49,8 +245,8 @@ def _minimal_fallback_config() -> dict[str, object]:
         },
         "rotator": {
             "repeat_429_daily_lock": True,
-            "enforce_tier_quotas": False,
-            "quota_reset": {"timezone": "America/Los_Angeles", "hour": 0, "minute": 0},
+            "enforce_tier_quotas": True,
+            "quota_reset": {"timezone": "Asia/Shanghai", "hour": 16, "minute": 0},
             "network": {
                 "same_account_retries": 1,
                 "retry_backoff_seconds": 0.6,
@@ -83,14 +279,7 @@ def _minimal_fallback_config() -> dict[str, object]:
             "exclude_models": [],
         },
         "paid_model_rules": {},
-        "tier_quotas": {
-            "Free": {"default_limit": 20},
-            "Plus": {"default_limit": 50},
-            "Pro": {"default_limit": 50},
-            "Ultra": ultra_tier_quotas,
-            "Ultra_20X": copy.deepcopy(ultra_tier_quotas),
-            "overrides": {},
-        },
+        "tier_quotas": tiers,
         "account_presets": [],
         "account_proxy_rules": {},
     }

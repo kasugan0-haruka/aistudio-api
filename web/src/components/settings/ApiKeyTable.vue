@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import type { ApiKeyItem } from '@/types'
 import { useClipboard } from '@/composables/useClipboard.ts'
 import { formatDate } from '@/utils/format.ts'
+import { usePrivacyStore } from '@/stores/privacy.ts'
 import { Copy, Check, Eye, EyeOff, Trash2, Edit2 } from 'lucide-vue-next'
 
 defineProps<{
@@ -17,6 +18,7 @@ const emit = defineEmits<{
 
 const visibleKeys = ref<Set<string>>(new Set())
 const { copy, copied } = useClipboard()
+const privacyStore = usePrivacyStore()
 
 function toggleVisibility(key: string) {
   if (visibleKeys.value.has(key)) {
@@ -27,6 +29,7 @@ function toggleVisibility(key: string) {
 }
 
 function maskKey(key: string): string {
+  if (privacyStore.screenshotMode) return 'sk-••••-HIDDEN'
   if (key.length <= 12) return '••••••••••••'
   return `${key.slice(0, 8)}••••••••${key.slice(-4)}`
 }
@@ -68,7 +71,7 @@ function handleCopy(key: string) {
           <!-- Name / Memo -->
           <td class="py-3.5 px-4">
             <div class="flex items-center gap-1.5 font-semibold text-gray-900">
-              <span>{{ item.name }}</span>
+              <span>{{ privacyStore.maskPlayerName(item.name) }}</span>
               <button
                 type="button"
                 class="text-gray-300 hover:text-gray-600 p-0.5 rounded cursor-pointer"
@@ -84,10 +87,11 @@ function handleCopy(key: string) {
           <td class="py-3.5 px-4 font-mono">
             <div class="flex items-center gap-2">
               <span class="text-gray-800 bg-gray-50 px-2 py-0.5 rounded border border-gray-200/60">
-                {{ visibleKeys.has(item.key) ? item.key : maskKey(item.key) }}
+                {{ !privacyStore.screenshotMode && visibleKeys.has(item.key) ? item.key : maskKey(item.key) }}
               </span>
 
               <button
+                v-if="!privacyStore.screenshotMode"
                 type="button"
                 class="text-gray-400 hover:text-gray-700 p-1 rounded hover:bg-gray-100 cursor-pointer"
                 :title="visibleKeys.has(item.key) ? '隐藏密钥' : '显示完整密钥'"

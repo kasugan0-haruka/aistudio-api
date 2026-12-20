@@ -1442,18 +1442,20 @@ async def test_batch4b_real_portal_bundle_assets_mime_types_and_no_1600_hardcode
 
 @pytest.mark.asyncio
 async def test_batch4b_admin_spa_routes_and_built_chunks_coexist_with_portal():
-    """Verify `/lottery` and `/distribution` SPA navigation and built chunks coexist with `static/portal/`."""
+    """Verify unified 5+1 SPA navigation and built chunks coexist with `static/portal/`."""
     static_root = (
         Path(__file__).resolve().parents[2] / "src" / "aistudio_api" / "static"
     )
     assets_dir = static_root / "assets"
     assert (static_root / "index.html").is_file()
     assert (static_root / "portal" / "index.html").is_file()
-    assert any(assets_dir.glob("LotteryPoolsView-*.js"))
-    assert any(assets_dir.glob("DistributionView-*.js"))
+    assert any(assets_dir.glob("IssuanceHubView-*.js"))
+    assert any(assets_dir.glob("PlayersView-*.js"))
+    assert any(assets_dir.glob("ChannelsView-*.js"))
+    assert any(assets_dir.glob("CallsView-*.js"))
 
     async with _client() as client:
-        for spa_path in ("/lottery", "/distribution"):
+        for spa_path in ("/issuance", "/players", "/channels", "/calls", "/lottery", "/distribution"):
             res = await client.get(spa_path, headers={"Accept": "text/html"})
             assert res.status_code == 200
             assert "Kasugano · 公益站" not in res.text
@@ -1464,32 +1466,28 @@ async def test_batch4b_admin_spa_routes_and_built_chunks_coexist_with_portal():
 
 
 def test_batch4c_p1_1_and_p1_6_frontend_number_step_and_portal_expired_note():
-    """[P1-1], [P1-6], [P2-4]: Verify Vue sources, built SPA chunks, and portal HTML contain fixes."""
+    """[P1-1], [P1-6], [P2-4]: Verify consolidated Vue sources, built SPA chunks, and portal HTML contain fixes."""
     repo_root = Path(__file__).resolve().parents[2]
-    lottery_vue = (repo_root / "web/src/views/LotteryPoolsView.vue").read_text(
+    issuance_vue = (repo_root / "web/src/views/IssuanceHubView.vue").read_text(
         encoding="utf-8"
     )
-    dist_vue = (repo_root / "web/src/views/DistributionView.vue").read_text(
+    players_vue = (repo_root / "web/src/views/PlayersView.vue").read_text(
         encoding="utf-8"
     )
-    assert 'step="0.5"' not in lottery_vue
-    assert 'step="0.5"' not in dist_vue
-    assert 'min="0"' in lottery_vue and 'step="any"' in lottery_vue
-    assert 'min="0.1"' in dist_vue and 'step="any"' in dist_vue
-    assert "isModeLocked" in lottery_vue
+    assert 'step="0.5"' not in issuance_vue
+    assert 'step="0.5"' not in players_vue
+    assert 'min="0"' in issuance_vue and 'step="any"' in issuance_vue
+    assert 'min="0.1"' in issuance_vue
+    assert "isPoolModeLocked" in issuance_vue
 
     assets_dir = repo_root / "src/aistudio_api/static/assets"
-    lottery_chunks = list(assets_dir.glob("LotteryPoolsView-*.js"))
-    dist_chunks = list(assets_dir.glob("DistributionView-*.js"))
-    assert lottery_chunks and dist_chunks
-    for chunk_file in lottery_chunks:
+    issuance_chunks = list(assets_dir.glob("IssuanceHubView-*.js"))
+    players_chunks = list(assets_dir.glob("PlayersView-*.js"))
+    assert issuance_chunks and players_chunks
+    for chunk_file in issuance_chunks:
         chunk_js = chunk_file.read_text(encoding="utf-8")
-        assert 'min:"0.1",step:"0.5"' not in chunk_js
+        assert 'step:"0.5"' not in chunk_js
         assert 'min:"0",step:"any"' in chunk_js
-    for chunk_file in dist_chunks:
-        chunk_js = chunk_file.read_text(encoding="utf-8")
-        assert 'min:"0.1",step:"0.5"' not in chunk_js
-        assert 'min:"0.1",step:"any"' in chunk_js
 
     portal_html = (repo_root / "src/aistudio_api/static/portal/index.html").read_text(
         encoding="utf-8"

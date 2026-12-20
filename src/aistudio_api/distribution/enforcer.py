@@ -479,7 +479,7 @@ def _user_has_usable_quota_for_model(
         g_used_mq = dict(g.get("used_model_quotas") or {})
 
         if g_q == 0 and not g_mq:
-            return True
+            continue
         if g_q > 0 and not g_mq:
             if g_used < g_q:
                 return True
@@ -700,6 +700,9 @@ class TokenLease:
                     grant_id=self.grant_id,
                     grant_bucket_pattern=self.grant_bucket_pattern,
                 )
+            from . import call_journal
+
+            call_journal.settle(self, effective_success)
 
 
 class LeaseGuard:
@@ -833,6 +836,7 @@ def acquire_token_lease(
     requested_model: str,
     *,
     now_ts: float | None = None,
+    simulate: bool = False,
 ) -> TokenLease:
     """Validate model whitelist, check quotas & rate/concurrency limits, and acquire lease."""
     now = time.time() if now_ts is None else now_ts
@@ -842,7 +846,11 @@ def acquire_token_lease(
     if state is not None:
         state.token_policy = policy
         state.caller = None if policy.is_anonymous else policy.caller
-    set_current_request_caller(None if policy.is_anonymous else policy.caller)
+    if not simulate:
+        from . import call_journal
+
+        call_journal.bind(request, requested_model, None, False)
+        set_current_request_caller(None if policy.is_anonymous else policy.caller)
 
     if policy.is_admin or policy.is_anonymous:
         return TokenLease(
@@ -902,10 +910,8 @@ def acquire_token_lease(
                 inflight_g = _inflight_by_grant.get(gid, 0)
 
                 if g_q == 0 and not g_mq:
-                    # 情形 A: 限时畅玩包
-                    selected_grant = g
-                    selected_grant_bucket = None
-                    break
+                    saw_matching_exhausted_grant = True
+                    continue
                 if g_q > 0 and not g_mq:
                     # 情形 B: 仅总请求数限制
                     if g_used + inflight_g < g_q:
@@ -1088,7 +1094,19 @@ def acquire_token_lease(
                     },
                     headers={"Retry-After": str(wait_s)},
                 )
-            win.append(now)
+            if not simulate:
+                win.append(now)
+        if simulate:
+            return TokenLease(
+                policy,
+                requested_model,
+                bucket_pattern=selected_base_bucket,
+                grant_id=selected_grant["id"] if selected_grant else None,
+                grant_bucket_pattern=selected_grant_bucket,
+                funded_by_base=funded_by_base,
+                _released=True,
+                _settled=True,
+            )
 
         _inflight_by_key[key] = inflight_key + 1
         grant_id_val: str | None = None

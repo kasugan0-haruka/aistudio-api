@@ -170,10 +170,29 @@ def test_legacy_policy_still_escalates(clock, monkeypatch):
         (datetime(2026, 11, 1, 7, tzinfo=UTC), 25),
     ],
 )
-def test_reset_respects_dst(day, hours):
+def test_reset_respects_dst(day, hours, monkeypatch):
+    monkeypatch.setattr(
+        rotator_stats,
+        "get_configured_rotator_settings",
+        lambda: {
+            "quota_reset": {
+                "timezone": "America/Los_Angeles",
+                "hour": 0,
+                "minute": 0,
+            }
+        },
+    )
     key, deadline = quota_window(day.timestamp())
     assert key == day.date().isoformat()
     assert deadline - day.timestamp() == hours * 3600
+
+
+def test_default_reset_is_fixed_bjt_16():
+    # 2026-06-01 08:00 UTC == 2026-06-01 16:00 Asia/Shanghai even during US DST
+    ts = datetime(2026, 6, 1, 8, 0, tzinfo=UTC).timestamp()
+    key, deadline = quota_window(ts)
+    assert key == "2026-06-01"
+    assert deadline - ts == 24 * 3600
 
 
 async def test_rotation_api_uses_same_quota_clock(clock, monkeypatch):
@@ -223,6 +242,7 @@ async def test_hard_cap_aggregates_siblings_even_on_fast_path(
         "resolve_tier_quota_limits",
         lambda tier, model: TierQuotaLimits(2, 10),
     )
+    monkeypatch.setitem(get_configured_rotator_settings(), "enforce_tier_quotas", False)
     rotator = pool(monkeypatch, 1)
     rotator.record_success(
         "0", "second", usage={"total_tokens": 10 if kind == "token" else 1}
@@ -239,8 +259,12 @@ async def test_hard_cap_aggregates_siblings_even_on_fast_path(
 
 
 async def test_network_avoidance_only_when_alternative_exists(clock, monkeypatch):
-    monkeypatch.setattr("aistudio_api.application.account_rotator.time", rotator_stats.time)
-    monkeypatch.setattr("aistudio_api.application.rotator_scoring.time", rotator_stats.time)
+    monkeypatch.setattr(
+        "aistudio_api.application.account_rotator.time", rotator_stats.time
+    )
+    monkeypatch.setattr(
+        "aistudio_api.application.rotator_scoring.time", rotator_stats.time
+    )
     rotator = pool(monkeypatch, 2)
     rotator.record_network_fault("0", "example")
     st = rotator.get_account_stats("0")
@@ -413,9 +437,7 @@ def test_explicit_retry_after_crosses_daily_reset_without_cap(clock):
     # 距离每日配额重置仅剩 10 秒时收到显式 Retry-After: 90 ([P2-2])
     clock.now += 5390
     st = AccountStats("one")
-    st.record_rate_limited(
-        "first", quota_info=QuotaErrorInfo(retry_after_seconds=90)
-    )
+    st.record_rate_limited("first", quota_info=QuotaErrorInfo(retry_after_seconds=90))
     assert st.get_cooldown_remaining("first") == 90.5
     # 跨过每日配额重置边界 (+15s) 后，未到期的显式 Retry-After 冷却完整保留
     clock.now += 15
@@ -447,7 +469,9 @@ async def test_single_account_5xx_respects_same_account_retries_and_orchestrator
     async def fake_sleep(sec: float) -> None:
         sleeps.append(sec)
 
-    monkeypatch.setattr("aistudio_api.application.retry_executor.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr(
+        "aistudio_api.application.retry_executor.asyncio.sleep", fake_sleep
+    )
     req_ctx = SessionContext(account_id="0")
 
     # attempt=0 (< same_account_retries=1) 退避重试一次 ([P2-4])
@@ -478,9 +502,15 @@ async def test_single_account_5xx_respects_same_account_retries_and_orchestrator
 
     # [P2-7]: 并发切号时若当前 active_acc 处于 network_avoided 且存在健康候选，不得短路复用
     store = AccountStore(accounts_dir=tmp_path / "orch_avoid")
-    a0 = store.save_account("A0", "a0@test.com", {"cookies": [{"name": "SID", "value": "s0"}]})
-    a1 = store.save_account("A1", "a1@test.com", {"cookies": [{"name": "SID", "value": "s1"}]})
-    a2 = store.save_account("A2", "a2@test.com", {"cookies": [{"name": "SID", "value": "s2"}]})
+    a0 = store.save_account(
+        "A0", "a0@test.com", {"cookies": [{"name": "SID", "value": "s0"}]}
+    )
+    a1 = store.save_account(
+        "A1", "a1@test.com", {"cookies": [{"name": "SID", "value": "s1"}]}
+    )
+    a2 = store.save_account(
+        "A2", "a2@test.com", {"cookies": [{"name": "SID", "value": "s2"}]}
+    )
     svc = AccountService(store)
     rot = AccountRotator(store)
     cli = AIStudioClient()
@@ -513,7 +543,9 @@ async def test_streaming_malformed_wire_chunk_after_first_bytes_raises_interrupt
             pass
 
 
-def test_prepared_403_replay_invalidates_when_rotator_unavailable(monkeypatch, tmp_path):
+def test_prepared_403_replay_invalidates_when_rotator_unavailable(
+    monkeypatch, tmp_path
+):
     from aistudio_api.application.auth_retry import Auth403RetryManager
     from aistudio_api.application.retry_context import is_prepared_binding_current
     from aistudio_api.infrastructure.gateway.client import (
@@ -646,8 +678,14 @@ def test_stats_endpoint_reflects_enforce_tier_quotas(monkeypatch):
 
     monkeypatch.setitem(get_configured_rotator_settings(), "enforce_tier_quotas", False)
     resp_soft = stats_response()
-    assert resp_soft.models["models/gemini-2.5-flash"].account_breakdown[0].is_available is True
+    assert (
+        resp_soft.models["models/gemini-2.5-flash"].account_breakdown[0].is_available
+        is True
+    )
 
     monkeypatch.setitem(get_configured_rotator_settings(), "enforce_tier_quotas", True)
     resp_hard = stats_response()
-    assert resp_hard.models["models/gemini-2.5-flash"].account_breakdown[0].is_available is False
+    assert (
+        resp_hard.models["models/gemini-2.5-flash"].account_breakdown[0].is_available
+        is False
+    )

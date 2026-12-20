@@ -12,6 +12,7 @@ import type {
   AccountPreset,
 } from '@/types'
 import { useToastStore } from './toast.ts'
+import { usePrivacyStore } from './privacy.ts'
 
 export const useAccountsStore = defineStore('accounts', () => {
   const accounts = ref<Account[]>([])
@@ -54,6 +55,13 @@ export const useAccountsStore = defineStore('accounts', () => {
 
         if (accsRes.status === 'fulfilled') {
           accounts.value = accsRes.value
+          usePrivacyStore().registerAccountsOrder(
+            accsRes.value.map((a) => ({
+              id: a.id,
+              name: a.name,
+              email: a.email,
+            }))
+          )
         } else {
           const reasonMsg =
             accsRes.reason instanceof Error ? accsRes.reason.message : String(accsRes.reason)

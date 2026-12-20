@@ -1,0 +1,578 @@
+"""One journal row per generation, including retries in child streaming tasks."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import tempfile
+import threading
+import time
+from contextvars import ContextVar
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import anyio
+
+from aistudio_api.application.rotator_stats import quota_window
+from aistudio_api.config import get_effective_data_dir
+from aistudio_api.infrastructure.utils.logger import get_logger
+
+from . import diagnostics
+from .store import distribution_store as db
+
+logger = get_logger("distribution.journal")
+_current: ContextVar[dict | None] = ContextVar("journal", default=None)
+_active = {}
+_lock = threading.RLock()
+_sample_lock = threading.RLock()
+BJT = ZoneInfo("Asia/Shanghai")
+
+
+def window_start(window, now):
+    if window == "quota_day":
+        from aistudio_api.infrastructure.config import get_configured_rotator_settings
+
+        cfg = get_configured_rotator_settings()["quota_reset"]
+        return (
+            datetime.fromisoformat(quota_window(now)[0])
+            .replace(
+                tzinfo=ZoneInfo(cfg["timezone"]), hour=cfg["hour"], minute=cfg["minute"]
+            )
+            .timestamp()
+        )
+    if window == "bjt_day":
+        return (
+            datetime.fromtimestamp(now, BJT)
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .timestamp()
+        )
+    return (
+        0 if window == "all" else now - {"1h": 3600, "24h": 86400, "7d": 604800}[window]
+    )
+
+
+def base_model(model):
+    return diagnostics._MODEL_SUFFIX_RE.sub("", model.removeprefix("models/")).strip()
+
+
+def bind(request, model, payload, stream):
+    event = _current.get()
+    if event is None or "channel" in event:
+        return
+    policy = getattr(getattr(request, "state", None), "token_policy", None)
+    if not policy:
+        return
+    model = diagnostics.redact_secrets(model)
+    ge = model.removeprefix("models/").lower().startswith("ge/")
+    event.update(
+        caller=diagnostics.safe_caller_label(policy.caller),
+        discord_id=policy.discord_id,
+        key_suffix=policy.key[-4:] if policy.key and not policy.is_admin else "",
+        requested_model=model,
+        base_model=base_model(model),
+        stream=stream,
+        channel="ge" if ge else "pg",
+        account_id="GE-VPS" if ge else "",
+        account_name="GE-VPS" if ge else "",
+        stage="waiting",
+    )
+    if policy.discord_id and policy.source == "user" and isinstance(payload, dict):
+        event["_payload"] = payload
+    with _lock:
+        _active[event["request_id"]] = event
+
+
+def inflight():
+    with _lock:
+        return [
+            {
+                "request_id": e["request_id"],
+                "caller": e["caller"],
+                "discord_id": e["discord_id"],
+                "channel": e["channel"],
+                "account_id": e["account_id"],
+                "model": e["requested_model"],
+                "elapsed_ms": int((time.time() - e["started_at"]) * 1000),
+                "stage": e["stage"],
+                "stream": e["stream"],
+            }
+            for e in _active.values()
+        ]
+
+
+def upstream(account_id, name):
+    if e := _current.get():
+        e.update(
+            account_id=account_id or "", account_name=name or "", stage="generating"
+        )
+
+
+def first_token():
+    if (e := _current.get()) and e["ttft_ms"] is None:
+        e.update(
+            ttft_ms=round((time.time() - e["started_at"]) * 1000, 1), stage="streaming"
+        )
+
+
+def failed_attempt(account_id, name, status, error, duration):
+    if e := _current.get():
+        upstream(account_id, name)
+        e["stage"] = "retrying"
+        e["attempts"].append(
+            {
+                "seq": len(e["attempts"]) + 1,
+                "account_id": account_id or "",
+                "account_name": name or "",
+                "http_status": status,
+                "error_message": diagnostics.redact_secrets(str(error))[:500],
+                "duration_ms": duration,
+            }
+        )
+        e["_pending"] = True
+
+
+def usage(row, name, error, ttft):
+    e = _current.get()
+    if not e or "channel" not in e:
+        return
+    row["request_id"] = e["request_id"]
+    account = row["account_id"]
+    msg = diagnostics.redact_secrets(str(error or ""))[:500] or None
+    attempts = e["attempts"]
+    pending = e.pop("_pending", False)
+    if pending and row["status"] != "ok" and attempts:
+        attempts.pop()
+    attempts.append(
+        {
+            "seq": len(attempts) + 1,
+            "account_id": account,
+            "account_name": name or e["account_name"] or account,
+            "http_status": row["http_status"],
+            "error_message": msg,
+            "duration_ms": row["duration_ms"],
+        }
+    )
+    e.update(
+        account_id=account,
+        account_name=attempts[-1]["account_name"],
+        error_message=msg,
+        ttft_ms=e["ttft_ms"] if e["ttft_ms"] is not None else ttft,
+        _upstream_status=row["status"],
+    )
+    for key, value in row.items():
+        if key.endswith("_tokens"):
+            e[key] += value
+
+
+def failure(slot_id, msg, code):
+    if e := _current.get():
+        e.update(failure_slot_id=slot_id, error_message=msg, _failure_code=code)
+
+
+def settle(lease, success):
+    e = _current.get()
+    if not e:
+        return
+    e["_success"] = success
+    if success and lease.policy.track_usage and lease.policy.key:
+        title = next(
+            (
+                g["title"]
+                for g in lease.policy.active_grants
+                if g["id"] == lease.grant_id
+            ),
+            None,
+        )
+        e.update(
+            grant_id=lease.grant_id,
+            grant_title=title,
+            settlement_delta=-1,
+            settlement_status="charged_grant" if lease.grant_id else "charged_base",
+            settlement_label="-1 活动包" if lease.grant_id else "-1 常驻",
+        )
+
+
+def _sample_path(uid):
+    safe = (
+        uid
+        if re.fullmatch(r"[0-9]{1,30}", uid)
+        else hashlib.sha256(uid.encode()).hexdigest()
+    )
+    return get_effective_data_dir() / "rp_samples" / (safe + ".json")
+
+
+def samples(uid):
+    try:
+        with _sample_lock:
+            return json.loads(_sample_path(uid).read_text(encoding="utf-8"))[:2]
+    except (OSError, ValueError):
+        return []
+
+
+def save_sample(uid, event, payload):
+    cleaner = diagnostics.PayloadSanitizer(full_text=True)
+    messages = payload.get("messages", payload.get("contents", []))
+    system = payload.get("systemInstruction", payload.get("system_instruction"))
+    fingerprint = json.dumps(
+        [messages, system], sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    digest = hashlib.sha256(fingerprint.encode()).hexdigest()
+    clean = cleaner.clean(payload)
+
+    def text_chars(value):
+        if isinstance(value, str):
+            return len(value)
+        if isinstance(value, list):
+            return sum(text_chars(part) for part in value)
+        if isinstance(value, dict):
+            return sum(
+                text_chars(value[k]) for k in ("content", "parts", "text") if k in value
+            )
+        return 0
+
+    now = event["finished_at"]
+    path = _sample_path(uid)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _sample_lock:
+        rows = samples(uid)
+        item = next((r for r in rows if r["content_hash"] == digest), None)
+        if item:
+            rows.remove(item)
+        else:
+            item = {
+                "sample_id": "rp_" + secrets.token_hex(10),
+                "content_hash": digest,
+                "captured_at": event["started_at"],
+                "hit_count": 0,
+            }
+        item.update(
+            updated_at=now,
+            hit_count=item["hit_count"] + 1,
+            model=event["requested_model"],
+            channel=event["channel"],
+            protocol=event["protocol"],
+            stream=event["stream"],
+            http_status=event["http_status"],
+            message_count=len(messages) if isinstance(messages, list) else 1,
+            char_count=text_chars(messages) + text_chars(system),
+            detected_presets=sorted(cleaner.markers),
+            request_payload=clean,
+        )
+        fd, tmp = tempfile.mkstemp(dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump([item, *rows[:1]], f, ensure_ascii=False)
+            Path(tmp).replace(path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
+
+def persist(event):
+    with db.connect() as conn, conn:
+        conn.execute(
+            "INSERT INTO call_events VALUES(?,?,?,?,?,?,?)",
+            (
+                event["request_id"],
+                event["started_at"],
+                event["caller"],
+                event["discord_id"],
+                event["channel"],
+                event["base_model"],
+                json.dumps(event, ensure_ascii=False),
+            ),
+        )
+
+
+def _finish(e, status):
+    now = time.time()
+    attempts = e["attempts"]
+    last = attempts[-1] if attempts else {}
+    rejected = (
+        not attempts and status in (400, 401, 403, 422, 429) and "_success" not in e
+    )
+    aborted = status == 499 or e.get("_upstream_status") == "aborted"
+    success = status < 400 and e.get(
+        "_success", e.get("_upstream_status", "ok") == "ok"
+    )
+    if not success:
+        status = (
+            499
+            if aborted
+            else e.get("_failure_code") or last.get("http_status") or status
+        )
+        if status < 400:
+            status = 502
+        e["error_message"] = (
+            e["error_message"] or last.get("error_message") or f"HTTP {status}"
+        )
+        if rejected:
+            quota = status == 429 and (
+                "额度" in e["error_message"] or "quota" in e["error_message"]
+            )
+            code, label = (
+                ("free_quota", "0 额度不足")
+                if quota
+                else ("free_rejected", "0 请求拒绝")
+            )
+        elif e["channel"] == "ge" and "skipped" in e["error_message"].lower():
+            code, label = "free_ge_skipped", "0 GE跳过"
+        elif aborted:
+            code, label = "free_aborted", "0 已中止"
+        else:
+            code, label = "free_fault", "0 故障免扣"
+        e.update(settlement_status=code, settlement_label=label)
+    if (success and e.get("_pending")) or (
+        not attempts and not rejected and not aborted
+    ):
+        attempts.append(
+            {
+                "seq": len(attempts) + 1,
+                "account_id": e["account_id"],
+                "account_name": e["account_name"],
+                "http_status": status,
+                "error_message": e["error_message"],
+                "duration_ms": max(
+                    0,
+                    (now - e["started_at"]) * 1000
+                    - sum(a["duration_ms"] for a in attempts),
+                ),
+            }
+        )
+    e.update(
+        finished_at=now,
+        duration_ms=round((now - e["started_at"]) * 1000, 1),
+        status="ok"
+        if success
+        else "aborted"
+        if aborted
+        else "rejected"
+        if rejected
+        else "error",
+        http_status=status,
+        attempt_count=len(attempts),
+    )
+    persist({k: v for k, v in e.items() if not k.startswith("_")})
+    if "_payload" in e:
+        save_sample(e["discord_id"], e, e["_payload"])
+
+
+class JournalMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if scope.get("method") != "POST" or not path.startswith(
+            ("/chat/completions", "/v1/", "/v1beta/")
+        ):
+            return await self.app(scope, receive, send)
+        e = {
+            "request_id": "req_" + secrets.token_hex(12),
+            "started_at": time.time(),
+            "attempts": [],
+            "protocol": "openai" if path.endswith("/chat/completions") else "gemini",
+            "error_message": None,
+            "ttft_ms": None,
+            "grant_id": None,
+            "grant_title": None,
+            "failure_slot_id": None,
+            "prompt_tokens": 0,
+            "reasoning_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "total_tokens": 0,
+            "settlement_status": "free",
+            "settlement_delta": 0,
+            "settlement_label": "0 免扣",
+        }
+        token = _current.set(e)
+        status = 500
+
+        async def observe(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif (
+                message["type"] == "http.response.body"
+                and status >= 400
+                and not e["error_message"]
+            ):
+                try:
+                    data = json.loads(message["body"])
+                    err = data.get("error", data.get("detail", ""))
+                    msg = err.get("message") if isinstance(err, dict) else err
+                    if msg:
+                        e["error_message"] = diagnostics.redact_secrets(str(msg))[:500]
+                except (ValueError, AttributeError, KeyError):
+                    pass
+            await send(message)
+
+        try:
+            await self.app(scope, receive, observe)
+        except BaseException as exc:
+            status = 499 if isinstance(exc, anyio.get_cancelled_exc_class()) else 500
+            raise
+        finally:
+            _current.reset(token)
+            with _lock:
+                active = _active.pop(e["request_id"], None)
+            if active:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(_finish, e, status)
+                except Exception:
+                    logger.exception("保存调用记录失败")
+
+
+def _history(start, end):
+    path = get_effective_data_dir() / "usage.jsonl"
+    if not path.is_file():
+        return
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for i, line in enumerate(fh):
+            try:
+                row = json.loads(line)
+                ts = float(row["ts"])
+                if row.get("request_id") or not start <= ts < end:
+                    continue
+                model = str(row.get("base_model") or base_model(row["model"]))
+                status = row.get("status", "ok")
+                account = str(row.get("account_id") or "")
+                yield dict(
+                    request_id=f"legacy_{i}",
+                    started_at=ts,
+                    finished_at=row.get("finished_at", ts),
+                    duration_ms=row.get("duration_ms", 0),
+                    ttft_ms=row.get("ttft_ms"),
+                    caller=row.get("caller") or "default",
+                    discord_id=row.get("discord_id"),
+                    key_suffix="",
+                    channel=row.get("channel", "pg"),
+                    account_id=account,
+                    account_name=account,
+                    requested_model=row.get("model", model),
+                    base_model=model,
+                    protocol=row.get("protocol", "gemini"),
+                    stream=bool(row.get("stream")),
+                    status="ok" if status == "success" else status,
+                    http_status=int(row.get("http_status", 200)),
+                    error_message=row.get("error_message"),
+                    settlement_status="historical",
+                    settlement_label="历史记录",
+                    settlement_delta=0,
+                    grant_id=None,
+                    grant_title=None,
+                    failure_slot_id=None,
+                    attempts=[],
+                    attempt_count=0,
+                    **{
+                        k + "_tokens": int(row.get(k + "_tokens") or 0)
+                        for k in (
+                            "prompt",
+                            "completion",
+                            "reasoning",
+                            "cached",
+                            "total",
+                        )
+                    },
+                )
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+
+
+def events(
+    start,
+    end,
+    uid=None,
+    channel="",
+    account="",
+    caller="",
+    model="",
+    status="",
+    settlement="",
+):
+    clauses = ["started_at BETWEEN ? AND ?"]
+    args = [start, end]
+    if uid:
+        clauses.append("discord_id=?")
+        args.append(uid)
+    if channel:
+        clauses.append("channel=?")
+        args.append(channel)
+    with db.connect() as conn:
+        first = conn.execute("SELECT MIN(started_at) FROM call_events").fetchone()[0]
+        rows = [
+            json.loads(r[0])
+            for r in conn.execute(
+                "SELECT event_json FROM call_events WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY started_at DESC",
+                args,
+            )
+        ]
+    if not uid and start < (first or end):
+        history = _history(start, min(first or end, end + 0.001))
+        rows.extend(
+            sorted(
+                (r for r in history if not uid or r["discord_id"] == uid),
+                key=lambda r: -r["started_at"],
+            )
+        )
+    return [
+        r
+        for r in rows
+        if (not channel or r["channel"] == channel)
+        and (
+            not account
+            or r["account_id"] == account
+            or any(a["account_id"] == account for a in r["attempts"])
+        )
+        and (
+            not model
+            or model.lower() in (r["requested_model"] + " " + r["base_model"]).lower()
+        )
+        and (
+            not caller
+            or caller.casefold()
+            in (r["caller"] + " " + str(r["discord_id"] or "")).casefold()
+        )
+        and (not status or status == r["status"])
+        and (
+            not settlement
+            or (
+                r["settlement_status"] != "historical"
+                and (settlement == "charged") == bool(r["settlement_delta"])
+            )
+        )
+    ]
+
+
+def groups(rows):
+    result = {}
+    for r in rows:
+        uid = r["discord_id"] or r["caller"]
+        item = result.setdefault(
+            uid,
+            {
+                "caller": r["caller"],
+                "discord_id": r["discord_id"],
+                "requests": 0,
+                "ok_count": 0,
+                "error_count": 0,
+                "charged_count": 0,
+                "free_count": 0,
+                "total_tokens": 0,
+                "last_call_at": r["finished_at"],
+            },
+        )
+        item["requests"] += 1
+        item["ok_count" if r["status"] == "ok" else "error_count"] += 1
+        if r["settlement_status"] != "historical":
+            item["charged_count" if r["settlement_delta"] else "free_count"] += 1
+        item["total_tokens"] += r["total_tokens"]
+        item["last_call_at"] = max(item["last_call_at"], r["finished_at"])
+    return sorted(result.values(), key=lambda r: -r["requests"])

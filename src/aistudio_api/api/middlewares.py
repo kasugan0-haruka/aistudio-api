@@ -69,6 +69,8 @@ async def extension_cors_middleware(request: Request, call_next):
 
 
 def safe_log_path(path: str) -> str:
+    if path.startswith("/api/distribution/players/"):
+        return "/api/distribution/players/***"
     if path.startswith("/api-keys/") and len(path) > len("/api-keys/") + 8:
         raw_k = path[len("/api-keys/") :]
         return f"/api-keys/{raw_k[:8]}..."
@@ -90,8 +92,16 @@ async def logging_and_dump_middleware(request: Request, call_next):
         "/favicon.ico",
         "/claim/rain.js",
     )
-    console_dump = is_dump_requests_enabled() and not is_static
-    file_dump = is_dump_to_file_enabled() and not is_static
+    sensitive = path.startswith(
+        (
+            "/api/distribution/players",
+            "/api/distribution/issuance/direct",
+            "/api/distribution/redeem-codes",
+            "/claim/redeem",
+        )
+    )
+    console_dump = is_dump_requests_enabled() and not is_static and not sensitive
+    file_dump = is_dump_to_file_enabled() and not is_static and not sensitive
     dump_enabled = console_dump or file_dump
 
     req_id = ""

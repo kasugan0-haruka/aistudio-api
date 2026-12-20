@@ -39,7 +39,7 @@ from aistudio_api.application.media_operations import (
 )
 from aistudio_api.application.model_catalog import resolve_generation_target
 from aistudio_api.application.structured_antitrunc import validate_request
-from aistudio_api.distribution import diagnostics, enforcer, ge_channel
+from aistudio_api.distribution import call_journal, diagnostics, enforcer, ge_channel
 from aistudio_api.domain.errors import RequestError
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -74,6 +74,13 @@ async def _generation_client(
     request: Request,
     model_path: str,
 ) -> AIStudioClient:
+    if request.url.path.endswith((":generateContent", ":streamGenerateContent")):
+        call_journal.bind(
+            request,
+            model_path,
+            await request.json(),
+            request.url.path.endswith(":streamGenerateContent"),
+        )
     enforcer.check_model_allowed(request, model_path)
     if ge_channel.is_ge_model(model_path):
         raise HTTPException(
@@ -345,7 +352,9 @@ async def create_interaction(
     request: Request,
     body: dict[str, object],
 ):
-    raw_model = str(body.get("model") or body.get("agent") or "gemini-3.7-flash").strip()
+    raw_model = str(
+        body.get("model") or body.get("agent") or "gemini-3.7-flash"
+    ).strip()
     lease = enforcer.acquire_token_lease(request, raw_model)
     try:
         client = await _resolve_client_with_overrides(request, generation=False)
@@ -365,6 +374,7 @@ async def create_interaction(
         raise
 
     if isinstance(result, AsyncGenerator):
+
         async def _iter_interaction() -> AsyncGenerator[str | bytes, None]:
             guard = enforcer.LeaseGuard(lease)
             saw_output = False
