@@ -43,10 +43,7 @@ _CREDENTIAL_TEXT_RE = re.compile(
 _MODEL_SUFFIX_RE = re.compile(
     r"(?:-假?流式|-抗截断|:[a-zA-Z]+|（不支持工具调用）|\(不支持工具调用\))+$"
 )
-_PRIVATE_LABEL_RE = re.compile(
-    r"\bsk[-_]|\bAIza|\bbearer\s|[a-zA-Z0-9_-]{32,}", re.IGNORECASE
-)
-_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_LINEBREAK_RE = re.compile(r"[\r\n\x00]+")
 
 _PRESET_MARKERS: dict[str, tuple[str, ...]] = {
     "双马尾": ("⟦U:",),
@@ -127,20 +124,8 @@ def safe_caller_label(
 ) -> str:
     if not isinstance(raw, str):
         return fallback
-    val = _CTRL_CHARS_RE.sub(" ", raw).strip()
-    if len(val) > 96:
-        val = val[:96].rstrip()
-    secrets_set = blocked if blocked is not None else _known_secrets()
-    if (
-        not val
-        or _EMAIL_RE.search(val)
-        or _PRIVATE_LABEL_RE.search(val)
-        or any(k and k in val for k in secrets_set)
-    ):
-        return fallback
-    if val in {"API Key", "env-key", "anonymous", "匿名"}:
-        return "default"
-    return val
+    val = redact_secrets(_LINEBREAK_RE.sub(" ", raw).strip(), blocked)
+    return val if val else fallback
 
 
 def _append_secure_jsonl(path: Path, row: dict[str, Any], lock: threading.Lock) -> None:
