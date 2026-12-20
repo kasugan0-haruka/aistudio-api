@@ -3,10 +3,19 @@
   'use strict';
 
   const root = new URL('.', document.currentScript?.src || document.baseURI);
-  const drops = 5000, trails = 150;
+  const fullDrops = 5000, fullTrails = 150;
+  const dropSpan = 2048 * 2.02020, trailSpan = 2000 * 2.36047;
   const TAU = 2 * Math.PI;
 
   // All UVs use a top-left origin (as do the unflipped HTML images).
+  // Both passes project in the original world. Convert only at the final sample,
+  // after applying refraction, so a half-width asset doesn't halve the bend.
+  const sampleHero = `
+    uniform vec4 assetRect;
+    vec4 sampleHero(vec2 worldUV) {
+      return textureLod(hero, (worldUV - assetRect.xy) / assetRect.zw, lod);
+    }`;
+
   const backgroundVS = `#version 300 es
     uniform vec4 crop;
     out vec2 uv;
@@ -22,8 +31,9 @@
     uniform float lod;
     in vec2 uv;
     out vec4 color;
+    ${sampleHero}
     void main() {
-      color = textureLod(hero, uv, lod);
+      color = sampleHero(uv);
     }`;
 
   const particleVS = `
@@ -33,6 +43,10 @@
     uniform vec4 crop;
     uniform float time, widthScale, lengthScale, strength;
     uniform uint epoch;
+    uniform vec2 spawnX; // centre and width in world pixels
+    #ifdef TRAIL
+      uniform float trailCount;
+    #endif
     #ifndef TRAIL
       layout(location=0) in vec3 birth; // time modulo 64, lifespan, random seed
     #endif
@@ -52,8 +66,8 @@
       vec2 local = st - .5;
       vec2 pos;
       #ifdef TRAIL
-        // 50 births/s, 3 s per life. Every slot is re-seeded each cycle.
-        float t = time - float(gl_InstanceID) / 50.;
+        // Spread births evenly over three seconds, including smaller emitters.
+        float t = time - float(gl_InstanceID) * (3. / trailCount);
         if (t < 0. && epoch == 0u) {
           gl_Position = vec4(2,2,2,1);
           return;
@@ -62,13 +76,12 @@
         float age = t - 3. * cycle;
         float f = age / 3.;
         uint s = (epoch + uint(cycle + 1.)) * 150u + uint(gl_InstanceID);
-        float x = (randomValue(s) * 2. - 1.) * 1000.;
+        float x = spawnX.x + (randomValue(s) - .5) * spawnX.y;
         float y = (randomValue(s) * 2. - 1.) * 250.;
         float v0 = mix(10., 100., randomValue(s)) * .6;
         float speed = v0 + 240. * age;
         // World-space emitter: scale the spawn box, not the falling quad.
-        pos = vec2(1933.1748, 2160. - 1214.703 - 500.)
-            + vec2(x, y) * vec2(2.36047, 2.66768);
+        pos = vec2(x, 2160. - 1214.703 - 500. + y * 2.66768);
         pos.y += (v0 + 120. * age) * age;
         float size = mix(50., 200., randomValue(s)) * .5 * mix(.5, 1., f);
         // The JSON omits the renderer defaults. Calibration against 4K
@@ -85,7 +98,7 @@
       #else
         float age = mod(time - birth.x + .001, 64.) - .001;
         uint s = uint(birth.z);
-        float x = (randomValue(s) * 2. - 1.) * 1024.;
+        float x = spawnX.x + (randomValue(s) - .5) * spawnX.y;
         float y = (randomValue(s) * 2. - 1.) * 1024.;
         float v0 = 30. * .5 * randomValue(s);
         // dv/dt = g - drag*v. Use the integral directly, even after a frame skip.
@@ -97,8 +110,8 @@
         vec2 down = vec2(-axis.y, axis.x);
         // Measured local sprite edge = half the overridden size, BEFORE XY scaling.
         vec2 delta = (axis * local.x + down * local.y) * (size * .5 * widthScale);
-        pos = vec2(1897.10767, 2160. - 1148.35242)
-            + (vec2(x, y) + delta) * vec2(2.02020, 1.18549);
+        pos = vec2(x, 2160. - 1148.35242 + y * 1.18549)
+            + delta * vec2(2.02020, 1.18549);
         // One random frame for the entire lifetime. UVs from TEXS0003.
         float frame = min(4., floor(randomValue(s) * 5.));
         uv = vec2((frame + st.x) * .2, st.y);
@@ -121,6 +134,7 @@
     flat in vec2 axis;
     flat in float opacity;
     out vec4 color;
+    ${sampleHero}
     void main() {
       #ifdef TRAIL
         // light_shafts_0 is RG88. ConvertTextureFormat = .rrrg, R is white.
@@ -136,16 +150,17 @@
       vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
       // The scene's copybackground samples the clean image, not other droplets.
       // Fix the background LOD so steep changes in refraction don't blur the image.
-      color = vec4(textureLod(hero, sceneUV + offset, lod).rgb, alpha);
+      color = vec4(sampleHero(sceneUV + offset).rgb, alpha);
     }`;
 
   // Only birth events touch the CPU. The earliest expiry sits at the root of
   // this heap, so hitting maxcount skips straight to the next available slot.
-  function makeEmitter() {
+  function makeEmitter(drops, rate) {
     const data = new Float32Array(drops * 3);
     const expires = new Float64Array(drops);
     const heap = new Uint16Array(drops);
-    let count = 0, next = 1 / 400;
+    const interval = 1 / rate;
+    let count = 0, next = interval;
     function emit(now) {
       let changed = false;
       while (next <= now + 1e-9) {
@@ -172,7 +187,7 @@
           k = child;
         }
         heap[k] = slot;
-        next += 1 / 400;
+        next += interval;
         if (count === drops) next = Math.max(next, expires[heap[0]]);
         changed = true;
       }
@@ -202,7 +217,8 @@
     const motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
     if (motion?.matches || !canvas || !img?.naturalWidth) return null;
     const {
-      maxDpr = Infinity, dropStrength = 1, streakStrength = 1,
+      assetRect, anchor, crop: initialCrop, maxDpr = Infinity, pixelBudget = Infinity,
+      maxFps = Infinity, dropStrength = 1, streakStrength = 1,
       dropSize = 1, streakWidth = 1, streakLength = 1
     } = opts;
 
@@ -217,8 +233,10 @@
 
     const cleanup = [];
     let raf = 0, last = null, elapsed = 0, stopped = false, dirty = true;
-    let bg, beads, streaks, buffer, observer;
-    const emitter = makeEmitter();
+    const textureWidth = img.naturalWidth, textureHeight = img.naturalHeight;
+    const frameInterval = 1000 / maxFps;
+    let bg, beads, streaks, buffer, emitter, trails, span, crop = initialCrop;
+    let waitUntil = 0, mapsReady = false;
 
     function program(vs, fs) {
       const p = gl.createProgram();
@@ -241,6 +259,7 @@
         u[name] = gl.getUniformLocation(p, name);
       }
       gl.uniform1i(u.hero, 0);
+      gl.uniform4fv(u.assetRect, assetRect);
       return { p, u };
     }
 
@@ -267,26 +286,60 @@
       if (gl.getError() !== gl.NO_ERROR) throw Error('WebGL texture upload failed on unit ' + unit);
     }
 
+    function fitEmitters() {
+      // Stable boxes anchored to the iris. Browser chrome resizing within one
+      // box only moves the camera. Keep the larger box until the next source.
+      const local = assetRect[2] < 1;
+      const width = crop[2] * 3840;
+      const next = !local ? 0 : width <= 1152 && span !== 1440 ? 1152 : 1440;
+      if (span === next) return;
+      span = next;
+      const centre = (assetRect[0] + assetRect[2] * anchor) * 3840 + (.5 - anchor) * span;
+      // Only sprite radii need to extend past the box. Optical bleed is
+      // already present in the texture, not part of the emission area.
+      const dropWidth = local ? span + 88 * dropSize : dropSpan;
+      const trailWidth = local ? span + 20 * streakWidth : trailSpan;
+      const drops = Math.ceil(fullDrops * (dropWidth / dropSpan));
+      trails = Math.ceil(fullTrails * (trailWidth / trailSpan));
+      emitter = makeEmitter(drops, 400 * dropWidth / dropSpan);
+      elapsed = 0;
+      gl.useProgram(beads.p);
+      gl.uniform2f(beads.u.spawnX, local ? centre : 1897.10767, dropWidth);
+      gl.useProgram(streaks.p);
+      gl.uniform2f(streaks.u.spawnX, local ? centre : 1933.1748, trailWidth);
+      gl.uniform1f(streaks.u.trailCount, trails);
+    }
+
     function resize() {
-      // Honor high-DPI desktop scaling while keeping the pixel budget at the source resolution.
       const cw = Math.max(1, canvas.clientWidth), ch = Math.max(1, canvas.clientHeight);
-      const budget = Math.sqrt(img.naturalWidth * img.naturalHeight / (cw * ch));
-      const dpr = Math.min(window.devicePixelRatio || 1, maxDpr, budget);
+      const tw = textureWidth * crop[2] / assetRect[2];
+      const th = textureHeight * crop[3] / assetRect[3];
+      const dpr = Math.min(window.devicePixelRatio || 1, maxDpr,
+        tw / cw, th / ch, Math.sqrt(pixelBudget / (cw * ch)));
       const w = Math.max(1, Math.round(cw * dpr));
       const h = Math.max(1, Math.round(ch * dpr));
       if (canvas.width !== w) canvas.width = w;
       if (canvas.height !== h) canvas.height = h;
       gl.viewport(0, 0, w, h);
-      // Match .hero .layer: object-fit:cover; object-position:50% 40%.
-      const ratio = (w / h) / (3840 / 2160);
-      const x = Math.min(1, ratio), y = Math.min(1, 1 / ratio);
-      const lod = Math.max(0, Math.log2(img.naturalWidth * x / w) - .5);
+      const lod = Math.max(0, Math.log2(Math.max(tw / w, th / h)) - .5);
       for (const { p, u } of [bg, beads, streaks]) {
         gl.useProgram(p);
-        gl.uniform4f(u.crop, (1 - x) * .5, (1 - y) * .4, x, y);
+        gl.uniform4fv(u.crop, crop);
         gl.uniform1f(u.lod, lod);
       }
+      fitEmitters();
       dirty = false;
+    }
+
+    // The owner computes CSS object-position and this world crop together.
+    function setCrop(next) {
+      if (stopped) return;
+      crop = next;
+      dirty = true;
+      if (!mapsReady) {
+        resize();
+        paintBase();
+      }
     }
 
     function paintBase() {
@@ -298,6 +351,11 @@
     function frame(now) {
       raf = 0;
       if (stopped || document.hidden) return;
+      if (!dirty && now + .5 < waitUntil) {
+        raf = requestAnimationFrame(frame);
+        return;
+      }
+      waitUntil = (dirty ? now : Math.max(waitUntil, now - 1)) + frameInterval;
       if (last !== null) elapsed += Math.min(.25, Math.max(0, now - last) * .001);
       last = now;
       if (dirty) resize();
@@ -321,9 +379,9 @@
     function visibility() {
       cancelAnimationFrame(raf);
       last = null;
+      waitUntil = 0;
       if (!stopped && !document.hidden) raf = requestAnimationFrame(frame);
     }
-    function markDirty() { dirty = true; }
     function lost(event) {
       if (stopped) return;
       if (event?.type === 'webglcontextlost') event.preventDefault();
@@ -334,11 +392,8 @@
       if (stopped) return;
       stopped = true;
       cancelAnimationFrame(raf);
-      observer?.disconnect();
-      window.removeEventListener('resize', markDirty);
       document.removeEventListener('visibilitychange', visibility);
       canvas.removeEventListener('webglcontextlost', lost);
-      motion?.removeEventListener?.('change', lost);
       if (!gl.isContextLost()) {
         gl.bindVertexArray(null);
         gl.useProgram(null);
@@ -377,12 +432,6 @@
       resize();
       paintBase(); // synchronous first frame while the two maps decode
       canvas.addEventListener('webglcontextlost', lost);
-      motion?.addEventListener?.('change', lost);
-      window.addEventListener('resize', markDirty);
-      if (window.ResizeObserver) {
-        observer = new ResizeObserver(markDirty);
-        observer.observe(canvas);
-      }
       Promise.all([loadMap('rain-drops.webp', 1280, 256), loadMap('rain-shaft.webp', 256, 512)])
         .then(([normal, shaft]) => {
           try {
@@ -392,12 +441,13 @@
           } finally {
             for (const level of [...normal, ...shaft]) level.close();
           }
+          mapsReady = true;
           document.addEventListener('visibilitychange', visibility);
           visibility();
         }).catch(error => {
           if (!stopped) { console.warn('[rain]', error); lost(); }
         });
-      return { stop };
+      return { stop, setCrop };
     } catch (error) {
       console.warn('[rain]', error);
       stop();
