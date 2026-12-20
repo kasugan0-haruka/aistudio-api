@@ -101,8 +101,6 @@ def test_normalize_gemini_request_exposes_generation_config_overrides():
             None,
             ["test_response"],
         ],
-        "response_logprobs": True,
-        "logprobs": 5,
         "media_resolution": 2,
         "thinking_config": [1, None, None, 3],
     }

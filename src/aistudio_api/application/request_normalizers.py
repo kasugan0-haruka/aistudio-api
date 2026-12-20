@@ -227,6 +227,10 @@ def _level_name(value: object) -> str:
     label = str(value).strip().upper()
     if label in _DISABLED:
         return "NONE"
+    if label == "MIN":
+        return "MINIMAL"
+    if label == "MAX":
+        return "HIGH"
     if isinstance(value, int):
         return ThinkingLevel(value).name
     if label not in _LEVEL_BUDGETS:

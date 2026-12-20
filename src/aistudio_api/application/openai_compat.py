@@ -272,7 +272,13 @@ def _thinking(options: Obj, generation: Obj) -> Obj | list[Any] | None:
         if obj.get("exclude") is True or obj.get("include_thoughts") is False:
             config["includeThoughts"] = False
     if isinstance(effort, str) and effort.lower() not in ("auto", "dynamic", "enabled"):
-        config["thinkingLevel"] = "HIGH" if effort.lower() == "max" else effort.upper()
+        low_effort = effort.strip().lower()
+        if low_effort == "max":
+            config["thinkingLevel"] = "HIGH"
+        elif low_effort == "min":
+            config["thinkingLevel"] = "MINIMAL"
+        else:
+            config["thinkingLevel"] = low_effort.upper()
     for src in (generation, options):
         explicit = src.get("thinkingConfig", src.get("thinking_config"))
         if isinstance(explicit, list):
@@ -320,24 +326,57 @@ def openai_request_to_gemini(
     generation = _object(
         options.get("generationConfig", options.get("generation_config"))
     ).copy()
+    for dead_key in (
+        "responseLogprobs",
+        "response_logprobs",
+        "logprobs",
+        "presencePenalty",
+        "presence_penalty",
+        "frequencyPenalty",
+        "frequency_penalty",
+    ):
+        generation.pop(dead_key, None)
     for source, target in (
         ("temperature", "temperature"),
         ("top_p", "topP"),
         ("top_k", "topK"),
-        ("presence_penalty", "presencePenalty"),
-        ("frequency_penalty", "frequencyPenalty"),
         ("seed", "seed"),
         ("max_tokens", "maxOutputTokens"),
         ("max_completion_tokens", "maxOutputTokens"),
-        ("logprobs", "responseLogprobs"),
-        ("top_logprobs", "logprobs"),
         ("modalities", "responseModalities"),
     ):
-        if options.get(source) is not None:
-            generation[target] = options[source]
+        val = options.get(source)
+        if val is None:
+            continue
+        if target in ("topK", "maxOutputTokens") and isinstance(val, int | float) and not isinstance(val, bool) and val <= 0:
+            continue
+        generation[target] = val
+    raw_top_k = generation.get("topK", generation.get("top_k"))
+    if isinstance(raw_top_k, int | float) and not isinstance(raw_top_k, bool) and raw_top_k <= 0:
+        generation.pop("topK", None)
+        generation.pop("top_k", None)
+    raw_max_out = generation.get("maxOutputTokens", generation.get("max_output_tokens"))
+    if isinstance(raw_max_out, int | float) and not isinstance(raw_max_out, bool) and raw_max_out <= 0:
+        generation.pop("maxOutputTokens", None)
+        generation.pop("max_output_tokens", None)
+    raw_seed = generation.get("seed")
+    if isinstance(raw_seed, int) and not isinstance(raw_seed, bool):
+        if raw_seed < 0:
+            generation.pop("seed", None)
+        elif raw_seed > 0x7FFFFFFF:
+            generation["seed"] = raw_seed & 0x7FFFFFFF
     stop = options.get("stop")
     if stop is not None:
-        generation["stopSequences"] = [stop] if isinstance(stop, str) else stop
+        raw_stops = [stop] if isinstance(stop, str) else stop
+        if isinstance(raw_stops, list):
+            clean_stops = [s for s in raw_stops if isinstance(s, str) and s]
+            if clean_stops:
+                generation["stopSequences"] = clean_stops
+            else:
+                generation.pop("stopSequences", None)
+                generation.pop("stop_sequences", None)
+        else:
+            generation["stopSequences"] = raw_stops
     fmt = options.get("response_format")
     if fmt is not None:
         kind = fmt if isinstance(fmt, str) else _object(fmt).get("type")

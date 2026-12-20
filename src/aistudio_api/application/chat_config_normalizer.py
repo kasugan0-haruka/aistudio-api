@@ -291,12 +291,28 @@ def _normalize_generation_config(
         overrides["thinking_config"] = None
         overrides["max_tokens"] = None
 
-    if overrides and (
-        model_defaults.drop_unsupported_params
-        or model.removeprefix("models/").lower().startswith("gemini-")
-    ):
+    if overrides:
+        # AI Studio Playground 上游不支持 penalty 与流式 logprobs（且响应侧不解析 logprobs），统一剥离防 HTTP 400
         overrides.pop("presence_penalty", None)
         overrides.pop("frequency_penalty", None)
+        overrides.pop("response_logprobs", None)
+        overrides.pop("logprobs", None)
+        raw_stops = overrides.get("stop_sequences")
+        if isinstance(raw_stops, list):
+            clean_stops = [s for s in raw_stops if isinstance(s, str) and s]
+            if clean_stops:
+                overrides["stop_sequences"] = clean_stops
+            else:
+                overrides.pop("stop_sequences", None)
+        raw_top_k = overrides.get("top_k")
+        if isinstance(raw_top_k, int | float) and not isinstance(raw_top_k, bool) and raw_top_k <= 0:
+            overrides.pop("top_k", None)
+        raw_seed = overrides.get("seed")
+        if isinstance(raw_seed, int) and not isinstance(raw_seed, bool):
+            if raw_seed < 0:
+                overrides.pop("seed", None)
+            elif raw_seed > 0x7FFFFFFF:
+                overrides["seed"] = raw_seed & 0x7FFFFFFF
     return overrides or None
 
 

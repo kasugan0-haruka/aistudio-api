@@ -173,6 +173,8 @@ def test_inv03_inv05_media_schema_and_wire():
         "web_search_options": {},
         "presence_penalty": 1,
         "frequency_penalty": 0.3,
+        "logprobs": True,
+        "top_logprobs": 5,
         "temperature": 0.2,
         "max_completion_tokens": 30,
         "response_format": {
@@ -204,12 +206,63 @@ def test_inv03_inv05_media_schema_and_wire():
     for slot in (
         GenerationConfigIndex.PRESENCE_PENALTY,
         GenerationConfigIndex.FREQUENCY_PENALTY,
+        GenerationConfigIndex.RESPONSE_LOGPROBS,
+        GenerationConfigIndex.LOGPROBS,
     ):
         assert len(gc) <= slot or gc[slot] is None
     assert norm.generation_config_overrides
-    assert not {"presence_penalty", "frequency_penalty"}.intersection(
+    assert not {
+        "presence_penalty",
+        "frequency_penalty",
+        "response_logprobs",
+        "logprobs",
+    }.intersection(
         norm.generation_config_overrides
     )
+
+
+def test_openai_strips_dead_sentinel_params_and_gemma_penalties():
+    req = openai_request_to_gemini(
+        {
+            "model": "gemma-4-27b-it",
+            "messages": [{"role": "user", "content": "hi"}],
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+            "logprobs": True,
+            "top_logprobs": 3,
+            "top_k": 0,
+            "max_tokens": 0,
+            "seed": -1,
+            "stop": ["", "END"],
+            "reasoning_effort": "min",
+        },
+        "gemma-4-27b-it",
+    )
+    norm = normalize_gemini_request(req, "gemma-4-27b-it")
+    overrides = norm.generation_config_overrides or {}
+    assert "presence_penalty" not in overrides
+    assert "frequency_penalty" not in overrides
+    assert "response_logprobs" not in overrides
+    assert "logprobs" not in overrides
+    assert norm.top_k is None
+    assert norm.max_tokens is None
+    assert "seed" not in overrides
+    assert overrides.get("stop_sequences") == ["END"]
+
+    # Large uint32 seed from JS clients folds cleanly into int32
+    req2 = openai_request_to_gemini(
+        {
+            "model": "gemini-4-carbon",
+            "messages": [{"role": "user", "content": "hi"}],
+            "seed": 3849201928,
+            "stop": "",
+        },
+        "gemini-4-carbon",
+    )
+    norm2 = normalize_gemini_request(req2, "gemini-4-carbon")
+    ov2 = norm2.generation_config_overrides or {}
+    assert 0 <= ov2["seed"] <= 0x7FFFFFFF
+    assert "stop_sequences" not in ov2
 
 
 @pytest.mark.parametrize(

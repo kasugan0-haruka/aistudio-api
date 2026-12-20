@@ -85,6 +85,7 @@ model_defaults:
         Hate: 5
         Sexually Explicit: 5
         Dangerous Content: 5
+      drop_unsupported_params: true
     - name: gemini_models
       match:
         prefixes:

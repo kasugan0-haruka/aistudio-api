@@ -132,7 +132,13 @@ def normalize_gemini_request(
         else None,
         temperature=generation_config.temperature if generation_config else None,
         top_p=generation_config.topP if generation_config else None,
-        top_k=generation_config.topK if generation_config else None,
+        top_k=(
+            generation_config.topK
+            if generation_config
+            and generation_config.topK is not None
+            and generation_config.topK > 0
+            else None
+        ),
         max_tokens=generation_config.maxOutputTokens if generation_config else None,
         generation_config_overrides=generation_config_overrides,
         function_name_map=function_name_map,
