@@ -8,6 +8,7 @@ export const useAuthStore = defineStore('auth', () => {
   const token = ref(getToken())
   const checking = ref(false)
   const initialized = ref(false)
+  const loggingOut = ref(false)
 
   async function checkAuth(): Promise<boolean> {
     checking.value = true
@@ -57,20 +58,14 @@ export const useAuthStore = defineStore('auth', () => {
     token.value = ''
   }
 
-  function updateToken(newToken: string) {
-    const trimmed = newToken.trim()
-    setToken(trimmed)
-    token.value = trimmed
-  }
-
   return {
     authEnabled,
     token,
     checking,
     initialized,
+    loggingOut,
     checkAuth,
     login,
     logout,
-    updateToken,
   }
 })

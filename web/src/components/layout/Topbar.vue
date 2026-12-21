@@ -5,13 +5,10 @@ import {
   Activity,
   Clock,
   EyeOff,
-  Key,
   Menu,
   RefreshCw,
   Server,
-  ShieldCheck,
 } from 'lucide-vue-next'
-import { useAuthStore } from '@/stores/auth.ts'
 import { useCapacityStore } from '@/stores/capacity.ts'
 import { usePrivacyStore } from '@/stores/privacy.ts'
 import { usePolling } from '@/composables/usePolling.ts'
@@ -23,12 +20,10 @@ defineProps<{
 
 const emit = defineEmits<{
   toggleSidebar: []
-  openTokenModal: []
   refresh: []
 }>()
 
 const router = useRouter()
-const authStore = useAuthStore()
 const capacityStore = useCapacityStore()
 const privacyStore = usePrivacyStore()
 
@@ -195,18 +190,6 @@ function goToCalls() {
           class="w-4 h-4 transition-transform"
           :class="{ 'animate-spin text-brand-600': refreshing }"
         />
-      </button>
-
-      <!-- 鉴权状态 / 密码设置 -->
-      <button
-        v-if="authStore.authEnabled"
-        type="button"
-        class="hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100/80 border border-emerald-200/70 rounded-xl transition-colors cursor-pointer"
-        title="控制台密码设置"
-        @click="emit('openTokenModal')"
-      >
-        <ShieldCheck class="w-3.5 h-3.5 text-emerald-600" />
-        <Key class="w-3 h-3 text-emerald-600" />
       </button>
     </div>
   </header>

@@ -3,7 +3,6 @@ import { ref, computed } from 'vue'
 import { useRoute } from 'vue-router'
 import Sidebar from './Sidebar.vue'
 import Topbar from './Topbar.vue'
-import TokenSettingsModal from '@/components/modals/TokenSettingsModal.vue'
 import ToastContainer from '@/components/ui/ToastContainer.vue'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useCapacityStore } from '@/stores/capacity.ts'
@@ -17,7 +16,6 @@ const systemStore = useSystemStore()
 const toast = useToastStore()
 
 const sidebarOpen = ref(false)
-const tokenModalOpen = ref(false)
 const refreshing = ref(false)
 
 const currentTitle = computed(() => {
@@ -52,7 +50,6 @@ async function handleRefresh() {
     <Sidebar
       :open="sidebarOpen"
       @update:open="sidebarOpen = $event"
-      @open-token-modal="tokenModalOpen = true"
     />
 
     <!-- Main Content Area -->
@@ -61,7 +58,6 @@ async function handleRefresh() {
         :title="currentTitle"
         :refreshing="refreshing"
         @toggle-sidebar="sidebarOpen = !sidebarOpen"
-        @open-token-modal="tokenModalOpen = true"
         @refresh="handleRefresh"
       />
 
@@ -69,8 +65,5 @@ async function handleRefresh() {
         <slot />
       </main>
     </div>
-
-    <!-- Global Token Settings Modal -->
-    <TokenSettingsModal v-model="tokenModalOpen" />
   </div>
 </template>

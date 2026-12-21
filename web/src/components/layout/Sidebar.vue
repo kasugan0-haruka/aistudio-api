@@ -7,7 +7,6 @@ import {
   Cable,
   ScrollText,
   Sliders,
-  Key,
   LogOut,
   Sparkles,
 } from 'lucide-vue-next'
@@ -23,7 +22,6 @@ defineProps<{
 
 const emit = defineEmits<{
   'update:open': [val: boolean]
-  openTokenModal: []
 }>()
 
 const authStore = useAuthStore()
@@ -81,9 +79,18 @@ function handleNav(path: string) {
   emit('update:open', false)
 }
 
-function handleLogout() {
-  authStore.logout()
-  router.push('/login')
+async function handleLogout() {
+  if (authStore.loggingOut) return
+  authStore.loggingOut = true
+  try {
+    // 设置页可能取消离开，导航成功后才清除登录凭据。
+    const failure = await router.replace({ name: 'login' })
+    if (!failure && router.currentRoute.value.name === 'login') {
+      authStore.logout()
+    }
+  } finally {
+    authStore.loggingOut = false
+  }
 }
 </script>
 
@@ -201,19 +208,6 @@ function handleLogout() {
         <span>系统设置</span>
       </button>
 
-      <button
-        v-if="authStore.authEnabled"
-        type="button"
-        class="w-full flex items-center justify-between px-3 py-1.5 rounded-xl text-xs font-medium text-gray-500 hover:bg-gray-100 transition-colors cursor-pointer"
-        @click="emit('openTokenModal')"
-      >
-        <div class="flex items-center gap-2">
-          <Key class="w-3.5 h-3.5 text-gray-400" />
-          <span>控制台密码</span>
-        </div>
-        <span class="text-[10px] text-gray-400 font-mono">配置</span>
-      </button>
-
       <div class="flex items-center justify-between px-3 py-2 bg-gray-50 rounded-xl text-xs text-gray-500 mt-0.5">
         <div class="flex items-center gap-2">
           <span
@@ -232,6 +226,7 @@ function handleLogout() {
         <button
           v-if="authStore.authEnabled"
           type="button"
+          :disabled="authStore.loggingOut"
           class="text-gray-400 hover:text-rose-600 transition-colors p-1 rounded hover:bg-gray-200 cursor-pointer"
           title="退出登录"
           @click="handleLogout"

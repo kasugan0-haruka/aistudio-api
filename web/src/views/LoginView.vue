@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -16,20 +16,6 @@ const inputToken = ref('')
 const showPassword = ref(false)
 const loading = ref(false)
 const errorMsg = ref('')
-
-onMounted(async () => {
-  // 如果已存在 token，且通过验证，自动跳转
-  if (authStore.token) {
-    inputToken.value = authStore.token
-    loading.value = true
-    const ok = await authStore.login(authStore.token)
-    loading.value = false
-    if (ok) {
-      const redirect = (route.query.redirect as string) || '/'
-      router.replace(redirect)
-    }
-  }
-})
 
 async function handleLogin() {
   const token = inputToken.value.trim()

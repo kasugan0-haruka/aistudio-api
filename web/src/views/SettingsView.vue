@@ -134,7 +134,11 @@ onMounted(() => {
         </div>
         <div class="text-base font-bold">
           <span
-            v-if="config?.auth_enabled"
+            v-if="!config"
+            class="text-gray-400"
+          >{{ loading ? '加载中…' : '状态未知' }}</span>
+          <span
+            v-else-if="config.auth_enabled"
             class="text-emerald-600 flex items-center gap-1"
           >
             <CheckCircle2 class="w-4 h-4" /> 鉴权已启用
@@ -146,8 +150,11 @@ onMounted(() => {
             <AlertCircle class="w-4 h-4" /> 免密开放模式
           </span>
         </div>
-        <div class="text-[11px] text-gray-400 mt-1">
-          {{ config?.auth_enabled ? '已受 AISTUDIO_WEB_PASSWORD 保护' : '未配置 AISTUDIO_WEB_PASSWORD' }}
+        <div
+          v-if="config"
+          class="text-[11px] text-gray-500 mt-1 wrap-anywhere"
+        >
+          {{ config.auth_enabled ? '修改密码请在服务端设置 AISTUDIO_WEB_PASSWORD' : '未配置 AISTUDIO_WEB_PASSWORD' }}
         </div>
       </div>
     </div>
@@ -161,8 +168,6 @@ onMounted(() => {
         <span>控制台当前处于免密访问模式。公网部署建议配置环境变量 <code>AISTUDIO_WEB_PASSWORD</code> 启用鉴权。</span>
       </div>
     </div>
-
-
 
     <!-- Cookie Keepalive & Browser Extension Status Card -->
     <CookieKeepaliveCard @saved="handleKeepaliveConfigSaved" />

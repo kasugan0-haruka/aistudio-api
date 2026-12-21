@@ -91,22 +91,12 @@ router.beforeEach(async (to, _from, next) => {
     await authStore.checkAuth()
   }
 
-  const isPublic = to.meta.public === true
-
-  if (authStore.authEnabled) {
-    if (!authStore.token) {
-      if (!isPublic) {
-        return next({ name: 'login', query: { redirect: to.fullPath } })
-      }
-    } else {
-      if (to.name === 'login') {
-        return next({ name: 'dashboard' })
-      }
+  if (authStore.authEnabled && !authStore.token) {
+    if (!to.meta.public) {
+      return next({ name: 'login', query: { redirect: to.fullPath } })
     }
-  } else {
-    if (to.name === 'login') {
-      return next({ name: 'dashboard' })
-    }
+  } else if (to.name === 'login' && !authStore.loggingOut) {
+    return next({ name: 'dashboard' })
   }
 
   next()
