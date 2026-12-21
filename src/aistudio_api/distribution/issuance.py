@@ -25,7 +25,12 @@ Count = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
 OptionalTimestamp = Annotated[
     float | None, BeforeValidator(lambda v: lottery.parse_optional_timestamp(v))
 ]
-OptionalTtlHours = Annotated[float | None, Field(ge=0, le=876000)]
+OptionalTtlHours = Annotated[
+    Annotated[float, Field(ge=0, le=876000)] | None,
+    BeforeValidator(
+        lambda v: None if isinstance(v, str) and not v.strip() else v
+    ),
+]
 
 
 class Reward(BaseModel):

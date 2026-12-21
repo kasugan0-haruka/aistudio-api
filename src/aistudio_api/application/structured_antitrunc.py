@@ -22,6 +22,7 @@ _CONTINUE = re.compile(
 )
 _USER_END = re.compile(r"gemini-4|neon|carbon|hydrogen|helium|argon|3\.8-flash", re.I)
 _ACTIONS = {"functionCall", "functionResponse", "executableCode", "codeExecutionResult"}
+_CODE_ACTIONS = {"executableCode", "codeExecutionResult"}
 _NON_TEXT = ("tool_calls", "images", "candidate_part", "grounding_metadata")
 _DESC = "Complete response text preserving all required formatting and tags verbatim."
 Events = AsyncGenerator[tuple[str, object | None], None]
@@ -31,17 +32,162 @@ def _conflict(reason: str) -> ValueError:
     return ValueError(f"{reason}，无法使用 -抗截断 渠道，请改选 -流式 / -假流式。")
 
 
+def _is_none_mode(value: object) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() == "none"
+    return not isinstance(value, bool) and value == 3
+
+
 def _bound(value: object) -> bool:
     if isinstance(value, dict):
         return any(
             _bound(v) if to_camel(k) in ("functionCallingConfig", "mode") else bool(v)
             for k, v in value.items()
         )
-    return bool(value) and str(value).lower() not in ("auto", "none")
+    if _is_none_mode(value):
+        return False
+    return bool(value) and str(value).strip().lower() != "auto"
 
 
 def _fields(options: dict[str, Any]) -> dict[str, Any]:
     return {to_camel(k): v for k, v in options.items() if v is not None}
+
+
+def _tools_disabled_for_turn(fields: dict[str, Any], *, openai: bool) -> bool:
+    """判断非空工具声明是否已被本轮显式禁用（如伪工具输入包裹 tool_choice='none'）。"""
+    if "webSearchOptions" in fields:
+        return False
+    tools = fields.get("tools")
+    functions = fields.get("functions")
+    if openai:
+        choice = (
+            fields.get("toolChoice")
+            if "toolChoice" in fields
+            else fields.get("functionCall")
+        )
+        if not (isinstance(choice, str) and choice.strip().lower() == "none"):
+            return False
+        if tools is not None and (
+            not isinstance(tools, list)
+            or any(
+                not isinstance(t, dict)
+                or t.get("type") in ("web_search", "web_search_preview")
+                or t.get("type") not in (None, "function")
+                or not isinstance(t.get("function"), dict)
+                or not str(t["function"].get("name") or "").strip()
+                for t in tools
+            )
+        ):
+            return False
+        return functions is None or (
+            isinstance(functions, list)
+            and all(isinstance(fn, dict) for fn in functions)
+        )
+
+    if functions:
+        return False
+    tool_cfg = fields.get("toolConfig")
+    fn_cfg = (
+        _fields(tool_cfg).get("functionCallingConfig")
+        if isinstance(tool_cfg, dict)
+        else None
+    )
+    mode = _fields(fn_cfg).get("mode") if isinstance(fn_cfg, dict) else None
+    choice = fields.get("toolChoice")
+    if not (_is_none_mode(mode) or _is_none_mode(choice)):
+        return False
+    return isinstance(tools, list) and all(
+        isinstance(t, dict)
+        and bool(_fields(t))
+        and set(_fields(t).keys()) <= {"functionDeclarations"}
+        for t in tools
+    )
+
+
+def _check_history_turns(turns: list[Any], *, openai: bool) -> None:
+    """校验历史消息：禁止内置代码执行，允许配对闭合的历史工具调用与返回。"""
+    pending_calls = 0
+    in_responses = False
+    for turn in turns:
+        if not isinstance(turn, dict):
+            continue
+        t_fields = _fields(turn)
+        parts = turn.get("content" if openai else "parts")
+        part_list = parts if isinstance(parts, list) else []
+        for item in [turn, *part_list]:
+            if isinstance(item, dict) and _CODE_ACTIONS.intersection(_fields(item)):
+                raise _conflict("历史消息包含工具调用或代码执行")
+
+        role = str(turn.get("role") or "").strip().lower()
+        if openai:
+            for item in part_list:
+                if isinstance(item, dict) and _ACTIONS.intersection(_fields(item)):
+                    raise _conflict("历史消息包含工具调用")
+            if role in ("tool", "function"):
+                if "toolCalls" in t_fields or "functionCall" in t_fields or pending_calls <= 0:
+                    raise _conflict("历史消息包含工具调用")
+                in_responses = True
+                pending_calls -= 1
+                if pending_calls == 0:
+                    in_responses = False
+                continue
+
+            raw_calls = turn.get("tool_calls")
+            if raw_calls is not None and not isinstance(raw_calls, list):
+                raise _conflict("历史消息包含工具调用")
+            calls = raw_calls if isinstance(raw_calls, list) else []
+            has_legacy_fc = "functionCall" in t_fields
+            if calls or has_legacy_fc:
+                if role != "assistant" or (in_responses and pending_calls > 0):
+                    raise _conflict("历史消息包含工具调用")
+                if calls and any(
+                    not isinstance(c, dict)
+                    or not isinstance(c.get("function"), dict)
+                    or not str(c["function"].get("name") or "").strip()
+                    for c in calls
+                ):
+                    raise _conflict("历史消息包含工具调用")
+                if has_legacy_fc and (
+                    not isinstance(turn.get("function_call"), dict)
+                    or not str(turn["function_call"].get("name") or "").strip()
+                ):
+                    raise _conflict("历史消息包含工具调用")
+                pending_calls += len(calls) if calls else 1
+            elif pending_calls != 0:
+                raise _conflict("历史消息包含工具调用")
+        else:
+            if ({"toolCalls"} | _ACTIONS).intersection(t_fields):
+                raise _conflict("历史消息包含工具调用")
+            fc_count = 0
+            fr_count = 0
+            for item in part_list:
+                if not isinstance(item, dict):
+                    continue
+                p_fields = _fields(item)
+                if "functionCall" in p_fields:
+                    fc_count += 1
+                if "functionResponse" in p_fields:
+                    fr_count += 1
+            if fc_count and fr_count:
+                raise _conflict("历史消息包含工具调用")
+            if fc_count:
+                if role not in ("model", "assistant") or (
+                    in_responses and pending_calls > 0
+                ):
+                    raise _conflict("历史消息包含工具调用")
+                pending_calls += fc_count
+            elif fr_count:
+                if role not in ("user", "tool", "function") or pending_calls < fr_count:
+                    raise _conflict("历史消息包含工具调用")
+                in_responses = True
+                pending_calls -= fr_count
+                if pending_calls == 0:
+                    in_responses = False
+            elif role in ("tool", "function") or pending_calls != 0:
+                raise _conflict("历史消息包含工具调用")
+
+    if pending_calls != 0:
+        raise _conflict("历史消息包含工具调用")
 
 
 def _check_output(fields: dict[str, Any]) -> None:
@@ -77,22 +223,21 @@ def validate_request(options: dict[str, Any], *, openai: bool = False) -> None:
             raise ValueError("请求参数 messages 必须是数组。")
         turns = []
     bindings = ("toolChoice", "functionCall", "toolConfig")
+    has_tools = bool(fields.get("tools")) or bool(fields.get("functions"))
     if (
-        fields.get("tools")
-        or fields.get("functions")
-        or "webSearchOptions" in fields
+        "webSearchOptions" in fields
         or any(_bound(fields.get(k)) for k in bindings)
+        or (has_tools and not _tools_disabled_for_turn(fields, openai=openai))
     ):
         raise _conflict("当前请求包含工具调用")
-    for turn in [fields.get("systemInstruction"), *turns]:
-        if not isinstance(turn, dict):
-            continue
-        if turn.get("role") in ("tool", "function") or turn.get("tool_calls"):
-            raise _conflict("历史消息包含工具调用")
-        parts = turn.get("content" if openai else "parts")
-        for part in [turn, *(parts if isinstance(parts, list) else [])]:
-            if isinstance(part, dict) and _ACTIONS.intersection(_fields(part)):
+    if isinstance(sys_inst := fields.get("systemInstruction"), dict):
+        sys_parts = sys_inst.get("parts")
+        for part in [sys_inst, *(sys_parts if isinstance(sys_parts, list) else [])]:
+            if isinstance(part, dict) and (
+                {"toolCalls"} | _ACTIONS
+            ).intersection(_fields(part)):
                 raise _conflict("历史消息包含工具调用或代码执行")
+    _check_history_turns(turns, openai=openai)
     _check_output(fields)
     if isinstance(config := fields.get("generationConfig"), dict):
         _check_output(_fields(config))

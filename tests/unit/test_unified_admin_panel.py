@@ -1032,6 +1032,20 @@ async def test_issuance_iso_timestamps_and_null_ttl(panel):
         )
         assert prev_lottery.status_code == 200, prev_lottery.text
 
+        prev_blank_strings = await c.post(
+            API + "/issuance/preview",
+            json={
+                "method": "direct",
+                "recipient_count": 2,
+                "quota_requests": 10,
+                "allowed_models": ["gemini-4-neon*"],
+                "ttl_hours": "   ",
+                "expires_at": "",
+                "draw_at": "",
+            },
+        )
+        assert prev_blank_strings.status_code == 200, prev_blank_strings.text
+
         issued = await c.post(
             DIRECT,
             json={

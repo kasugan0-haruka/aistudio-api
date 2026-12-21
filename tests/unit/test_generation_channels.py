@@ -250,6 +250,208 @@ async def test_short_prefill_with_image_keeps_input_and_adds_a_separate_turn(
     upstream.generate_content.assert_not_called()
 
 
+@pytest.mark.parametrize("native", [False, True])
+async def test_antitrunc_allows_closed_tool_history_and_disabled_pseudo_tools(
+    api, upstream, native
+):
+    upstream.stream_generate_content = events(
+        ("body", '{"content":"伪工具抗截断正文"}'), ("finish_reason", 1)
+    )
+    if native:
+        # 1) tools=0 且历史含已闭合 functionCall + functionResponse
+        resp_hist = await post(
+            api,
+            True,
+            "-抗截断",
+            True,
+            contents=[
+                {"role": "user", "parts": [{"text": "前文"}]},
+                {
+                    "role": "model",
+                    "parts": [{"functionCall": {"name": "soliumbra_reply", "args": {}}}],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "name": "soliumbra_reply",
+                                "response": {"result": "ok"},
+                            }
+                        }
+                    ],
+                },
+                {"role": "user", "parts": [{"text": TEXT}]},
+            ],
+        )
+        assert resp_hist.status_code == 200, resp_hist.text
+        prep = upstream.prepare_request.await_args.kwargs
+        assert prep["tools"] is prep["tool_config"] is None
+        assert (
+            prep["generation_config_overrides"]["response_mime_type"]
+            == "application/json"
+        )
+        assert len(prep["contents"]) == 4
+
+        # 2) tools > 0 但 mode=NONE（末尾伪工具包裹）
+        upstream.stream_generate_content = events(
+            ("body", '{"content":"蓝图抗截断"}'), ("finish_reason", 1)
+        )
+        resp_pseudo = await post(
+            api,
+            True,
+            "-抗截断",
+            True,
+            contents=[
+                {"role": "user", "parts": [{"text": "设定"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"name": "blueprint_read_input", "args": {}}}
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "name": "blueprint_read_input",
+                                "response": {"result": TEXT},
+                            }
+                        }
+                    ],
+                },
+            ],
+            tools=[{"functionDeclarations": [{"name": "blueprint_read_input"}]}],
+            toolConfig={"functionCallingConfig": {"mode": "NONE"}},
+        )
+        assert resp_pseudo.status_code == 200, resp_pseudo.text
+        assert "蓝图抗截断" in resp_pseudo.text
+
+        # 内置非函数工具（如 googleSearch）即使 mode=NONE 仍须拒绝
+        resp_search = await post(
+            api,
+            True,
+            "-抗截断",
+            True,
+            tools=[{"googleSearch": {}}],
+            toolConfig={"functionCallingConfig": {"mode": "NONE"}},
+        )
+        assert resp_search.status_code == 400
+    else:
+        # 1) tools=0（未传 tools）且历史含多组已闭合 assistant(tool_calls) -> tool
+        resp_hist = await post(
+            api,
+            False,
+            "-抗截断",
+            True,
+            messages=[
+                {"role": "system", "content": "系统设定"},
+                {"role": "user", "content": "开场"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "soliumbra_reply", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+                {"role": "assistant", "content": "上一轮正文"},
+                {"role": "user", "content": TEXT},
+            ],
+        )
+        assert resp_hist.status_code == 200, resp_hist.text
+        chunks = "".join(
+            f["choices"][0]["delta"].get("content") or ""
+            for f in frames(resp_hist)
+            if f.get("choices")
+        )
+        assert chunks == "伪工具抗截断正文"
+        prep = upstream.prepare_request.await_args.kwargs
+        assert prep["tools"] is prep["tool_config"] is None
+        assert (
+            prep["generation_config_overrides"]["response_mime_type"]
+            == "application/json"
+        )
+
+        # 2) tools > 0 且 tool_choice="none"（末尾伪工具输入包裹）
+        upstream.stream_generate_content = events(
+            ("body", '{"content":"蓝图抗截断"}'), ("finish_reason", 1)
+        )
+        pseudo_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "blueprint_read_input",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        pseudo_msgs = [
+            {"role": "system", "content": "系统设定"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_bp",
+                        "type": "function",
+                        "function": {"name": "blueprint_read_input", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_bp", "content": TEXT},
+        ]
+        resp_pseudo = await post(
+            api,
+            False,
+            "-抗截断",
+            True,
+            messages=pseudo_msgs,
+            tools=pseudo_tools,
+            tool_choice="none",
+        )
+        assert resp_pseudo.status_code == 200, resp_pseudo.text
+        chunks2 = "".join(
+            f["choices"][0]["delta"].get("content") or ""
+            for f in frames(resp_pseudo)
+            if f.get("choices")
+        )
+        assert chunks2 == "蓝图抗截断"
+
+        # 3) 伪工具 tool_choice="none" 同时携带客户端 response_format: json_schema -> 仍须 400 报结构化输出冲突
+        resp_schema_conflict = await post(
+            api,
+            False,
+            "-抗截断",
+            True,
+            messages=pseudo_msgs,
+            tools=pseudo_tools,
+            tool_choice="none",
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "mvu", "schema": {"type": "object"}},
+            },
+        )
+        assert resp_schema_conflict.status_code == 400
+        assert "客户端已指定结构化输出" in resp_schema_conflict.json()["error"]["message"]
+
+        # 4) web_search 工具即使配 tool_choice="none" 仍须拒绝
+        resp_ws = await post(
+            api,
+            False,
+            "-抗截断",
+            True,
+            tools=[{"type": "web_search"}],
+            tool_choice="none",
+        )
+        assert resp_ws.status_code == 400
+
+
 @pytest.mark.parametrize("base", [MODEL, "gemini-2.5-flash"])
 @pytest.mark.parametrize(
     "tail,params",
