@@ -1093,3 +1093,113 @@ async def test_issuance_iso_timestamps_and_null_ttl(panel):
             },
         )
         assert redeem_resp.status_code == 200, redeem_resp.text
+
+
+async def test_lottery_history_auto_and_manual_visibility_control(panel):
+    now = time.time()
+    async with panel as c:
+        cfg_resp = await c.get(API + "/pools/settings")
+        assert cfg_resp.status_code == 200
+        assert cfg_resp.json() == {"history_hide_after_hours": 12.0}
+
+        # 创建两个奖池并立即开奖
+        p_old = (
+            await c.post(
+                API + "/pools",
+                json={
+                    "title": "存量17小时前开奖池",
+                    "mode": "scheduled",
+                    "draw_at": now + 600,
+                    "winner_count": 5,
+                    "allowed_models": [CARBON],
+                    "reward_total_requests": 10,
+                },
+            )
+        ).json()
+        p_recent = (
+            await c.post(
+                API + "/pools",
+                json={
+                    "title": "2小时前开奖池",
+                    "mode": "scheduled",
+                    "draw_at": now + 600,
+                    "winner_count": 5,
+                    "allowed_models": [CARBON],
+                    "reward_total_requests": 10,
+                },
+            )
+        ).json()
+        assert (await c.post(f"{API}/pools/{p_old['id']}/draw-now")).status_code == 200
+        assert (
+            await c.post(f"{API}/pools/{p_recent['id']}/draw-now")
+        ).status_code == 200
+
+        # 模拟存量记录（public_hidden IS NULL）：一个开奖于 17 小时前，一个开奖于 2 小时前
+        with db.connect() as conn, conn:
+            conn.execute(
+                "UPDATE lottery_pools SET drawn_at=?, draw_at=?, public_hidden=NULL WHERE id=?",
+                (now - 17 * 3600, now - 17 * 3600, p_old["id"]),
+            )
+            conn.execute(
+                "UPDATE lottery_pools SET drawn_at=?, draw_at=?, public_hidden=NULL WHERE id=?",
+                (now - 2 * 3600, now - 2 * 3600, p_recent["id"]),
+            )
+
+        # 1. 默认 12 小时自动隐藏：用户前端仅见 2h 池，17h 存量池已自动隐藏；管理后台均保留
+        pub1 = (await c.get("/claim/status")).json()["pools"]
+        assert [p["id"] for p in pub1] == [p_recent["id"]]
+
+        admin_list = (await c.get(API + "/pools")).json()
+        by_id = {p["id"]: p for p in admin_list["items"]}
+        assert by_id[p_old["id"]]["public_visible"] is False
+        assert by_id[p_old["id"]]["public_visibility"] == "auto"
+        assert by_id[p_recent["id"]]["public_visible"] is True
+        assert by_id[p_recent["id"]]["public_visibility"] == "auto"
+
+        # 2. 手动隐藏未满 12 小时的历史池 -> 用户前端立即消失，再恢复则回到 auto 可见
+        hide_res = await c.post(
+            f"{API}/pools/{p_recent['id']}/visibility", json={"hidden": True}
+        )
+        assert hide_res.status_code == 200
+        assert hide_res.json()["public_visible"] is False
+        assert hide_res.json()["public_visibility"] == "hidden"
+        assert (await c.get("/claim/status")).json()["pools"] == []
+
+        unhide_res = await c.post(
+            f"{API}/pools/{p_recent['id']}/visibility", json={"hidden": False}
+        )
+        assert unhide_res.status_code == 200
+        assert unhide_res.json()["public_visible"] is True
+        assert unhide_res.json()["public_visibility"] == "auto"
+        assert [p["id"] for p in (await c.get("/claim/status")).json()["pools"]] == [
+            p_recent["id"]
+        ]
+
+        # 3. 手动强制显示已超 12 小时的存量池 -> 用户前端重新可见，再隐藏则消失
+        force_show = await c.post(
+            f"{API}/pools/{p_old['id']}/visibility", json={"hidden": False}
+        )
+        assert force_show.status_code == 200
+        assert force_show.json()["public_visible"] is True
+        assert force_show.json()["public_visibility"] == "visible"
+        pub_ids = {p["id"] for p in (await c.get("/claim/status")).json()["pools"]}
+        assert pub_ids == {p_old["id"], p_recent["id"]}
+
+        rehide = await c.post(
+            f"{API}/pools/{p_old['id']}/visibility", json={"hidden": True}
+        )
+        assert rehide.status_code == 200
+        assert rehide.json()["public_visible"] is False
+
+        # 4. 调整全局自动隐藏时长为 1 小时 -> 2 小时前的自动池也自动隐藏；非法值返 400
+        bad_cfg = await c.put(
+            API + "/pools/settings", json={"history_hide_after_hours": -1}
+        )
+        assert bad_cfg.status_code == 400
+
+        upd_cfg = await c.put(
+            API + "/pools/settings", json={"history_hide_after_hours": 1.0}
+        )
+        assert upd_cfg.status_code == 200
+        assert upd_cfg.json() == {"history_hide_after_hours": 1.0}
+        assert (await c.get("/claim/status")).json()["pools"] == []

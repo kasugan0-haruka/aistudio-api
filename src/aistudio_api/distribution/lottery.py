@@ -34,6 +34,72 @@ logger = get_logger("distribution.lottery")
 
 BJT = ZoneInfo("Asia/Shanghai")
 DEFAULT_VERIFY_TTL_DAYS = 14
+DEFAULT_HISTORY_HIDE_HOURS = 12.0
+_LOTTERY_SETTINGS_KEY = "lottery_display"
+
+
+def _read_lottery_settings_from_conn(conn: sqlite3.Connection | None) -> dict[str, Any]:
+    default = {"history_hide_after_hours": DEFAULT_HISTORY_HIDE_HOURS}
+    if conn is None:
+        return default
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='admin_settings'"
+    ).fetchone()
+    if not has_table:
+        return default
+    row = conn.execute(
+        "SELECT value FROM admin_settings WHERE name=?", (_LOTTERY_SETTINGS_KEY,)
+    ).fetchone()
+    if not row:
+        return default
+    try:
+        parsed = json.loads(row[0])
+    except (TypeError, ValueError):
+        return default
+    if not isinstance(parsed, dict):
+        return default
+    raw_hours = parsed.get("history_hide_after_hours", DEFAULT_HISTORY_HIDE_HOURS)
+    if isinstance(raw_hours, bool):
+        return default
+    try:
+        hours = float(raw_hours)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(hours) or hours < 0 or hours > 87600:
+        return default
+    return {"history_hide_after_hours": hours}
+
+
+def get_lottery_settings(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    """Read lottery public display settings (defaults to hiding drawn pools after 12h)."""
+    if conn is not None:
+        return _read_lottery_settings_from_conn(conn)
+    with distribution_store.connect(create=False) as db_conn:
+        return _read_lottery_settings_from_conn(db_conn)
+
+
+def update_lottery_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    """Persist lottery public display settings in `admin_settings`."""
+    if not isinstance(payload, dict) or "history_hide_after_hours" not in payload:
+        raise ValueError("缺少 history_hide_after_hours 参数")
+    raw_hours = payload.get("history_hide_after_hours")
+    if isinstance(raw_hours, bool) or raw_hours is None:
+        raise ValueError("history_hide_after_hours 必须是 0 到 87600 之间的数字")
+    try:
+        hours = float(raw_hours)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("history_hide_after_hours 必须是 0 到 87600 之间的数字") from exc
+    if not math.isfinite(hours) or hours < 0.0 or hours > 87600.0:
+        raise ValueError("history_hide_after_hours 必须在 0 到 87600 小时之间")
+    value = {"history_hide_after_hours": round(hours, 4)}
+    with distribution_store.connect(create=True) as conn:
+        assert conn is not None
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO admin_settings VALUES(?,?)",
+                (_LOTTERY_SETTINGS_KEY, json.dumps(value)),
+            )
+    return value
 
 
 def parse_timestamp(raw: object, *, field_name: str = "timestamp") -> float:
@@ -82,12 +148,46 @@ def _row_to_pool(
     *,
     signup_count: int = 0,
     won_count: int = 0,
+    now_ts: float | None = None,
+    hide_after_hours: float = DEFAULT_HISTORY_HIDE_HOURS,
 ) -> dict[str, Any]:
+    now = time.time() if now_ts is None else now_ts
     winner_count = int(row["winner_count"])
     mode = str(row["mode"] or "scheduled")
     status = str(row["status"] or "open")
     remaining_slots = (
         max(0, winner_count - won_count) if status in ("open", "upcoming") else 0
+    )
+    draw_at = float(row["draw_at"])
+    drawn_at = float(row["drawn_at"]) if row["drawn_at"] is not None else None
+    drawn_ref = drawn_at if drawn_at is not None else draw_at
+    try:
+        col_val = row["public_hidden"]
+    except IndexError:
+        col_val = None
+    raw_hidden = int(col_val) if col_val is not None else None
+    if raw_hidden == 1:
+        public_visibility = "hidden"
+    elif raw_hidden == 0:
+        public_visibility = "visible"
+    else:
+        public_visibility = "auto"
+
+    if status == "cancelled" or raw_hidden == 1:
+        public_visible = False
+    elif raw_hidden == 0 or status in ("open", "upcoming"):
+        public_visible = True
+    elif status == "drawn":
+        public_visible = bool(
+            hide_after_hours > 0 and (now - drawn_ref) < hide_after_hours * 3600.0
+        )
+    else:
+        public_visible = False
+
+    public_auto_hide_at = (
+        drawn_ref + hide_after_hours * 3600.0
+        if status == "drawn" and raw_hidden is None
+        else None
     )
     return {
         "id": str(row["id"]),
@@ -98,7 +198,7 @@ def _row_to_pool(
         "signup_start_at": float(row["signup_start_at"])
         if row["signup_start_at"] is not None
         else None,
-        "draw_at": float(row["draw_at"]),
+        "draw_at": draw_at,
         "winner_count": winner_count,
         "win_probability": float(row["win_probability"])
         if row["win_probability"] is not None
@@ -116,7 +216,10 @@ def _row_to_pool(
         "reward_max_concurrency": int(row["reward_max_concurrency"] or 0),
         "created_at": float(row["created_at"]),
         "updated_at": float(row["updated_at"]),
-        "drawn_at": float(row["drawn_at"]) if row["drawn_at"] is not None else None,
+        "drawn_at": drawn_at,
+        "public_visibility": public_visibility,
+        "public_visible": public_visible,
+        "public_auto_hide_at": public_auto_hide_at,
         "signup_count": signup_count,
         "won_count": won_count,
         "remaining_slots": remaining_slots,
@@ -508,6 +611,77 @@ def cancel_pool(pool_id: str, *, now_ts: float | None = None) -> dict[str, Any] 
         return _row_to_pool(refreshed, signup_count=counts[0], won_count=counts[1])
 
 
+def set_pool_visibility(
+    pool_id: str,
+    payload: dict[str, Any],
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Control whether a lottery pool (especially drawn history) is visible on `/claim`."""
+    now = time.time() if now_ts is None else now_ts
+    pid = (pool_id or "").strip()
+    if not pid:
+        return None
+    if not isinstance(payload, dict):
+        raise ValueError("请求格式无效")
+
+    with distribution_store.connect(create=True) as conn:
+        assert conn is not None
+        row = conn.execute("SELECT * FROM lottery_pools WHERE id=?", (pid,)).fetchone()
+        if row is None:
+            return None
+        if str(row["status"]) == "cancelled":
+            raise ValueError("已取消的奖池不会在用户前端展示")
+
+        hide_hours = _read_lottery_settings_from_conn(conn)["history_hide_after_hours"]
+        vis = payload.get("visibility")
+        hidden = payload.get("hidden")
+        new_flag: int | None
+        if vis is not None:
+            vis_str = str(vis).strip().lower()
+            if vis_str == "auto":
+                new_flag = None
+            elif vis_str == "hidden":
+                new_flag = 1
+            elif vis_str == "visible":
+                new_flag = 0
+            else:
+                raise ValueError("visibility 必须是 'auto'、'hidden' 或 'visible'")
+        elif isinstance(hidden, bool):
+            if hidden:
+                new_flag = 1
+            else:
+                drawn_ref = (
+                    float(row["drawn_at"])
+                    if row["drawn_at"] is not None
+                    else float(row["draw_at"])
+                )
+                expired_auto = str(row["status"]) == "drawn" and (
+                    hide_hours <= 0 or (now - drawn_ref) >= hide_hours * 3600.0
+                )
+                new_flag = 0 if expired_auto else None
+        else:
+            raise ValueError("请提供布尔值 hidden 或 visibility ('auto' / 'hidden' / 'visible')")
+
+        with conn:
+            conn.execute(
+                "UPDATE lottery_pools SET public_hidden=?, updated_at=? WHERE id=?",
+                (new_flag, now, pid),
+            )
+        refreshed = conn.execute(
+            "SELECT * FROM lottery_pools WHERE id=?", (pid,)
+        ).fetchone()
+        assert refreshed is not None
+        counts = _pool_entry_counts(conn, [pid]).get(pid, (0, 0))
+        return _row_to_pool(
+            refreshed,
+            signup_count=counts[0],
+            won_count=counts[1],
+            now_ts=now,
+            hide_after_hours=hide_hours,
+        )
+
+
 def delete_pool(pool_id: str) -> bool:
     pid = (pool_id or "").strip()
     if not pid:
@@ -546,14 +720,19 @@ def _admin_entries(
 
 
 def list_pools(
-    *, include_entries_summary: bool = True, tick: bool = True
+    *,
+    include_entries_summary: bool = True,
+    tick: bool = True,
+    now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
     """List all admin pools (returns `[]` initially; ZERO auto-created pools!)."""
+    now = time.time() if now_ts is None else now_ts
     if tick:
-        tick_lottery_scheduler()
+        tick_lottery_scheduler(now_ts=now)
     with distribution_store.connect(create=False) as conn:
         if conn is None:
             return []
+        hide_hours = _read_lottery_settings_from_conn(conn)["history_hide_after_hours"]
         rows = conn.execute(
             "SELECT * FROM lottery_pools ORDER BY created_at DESC"
         ).fetchall()
@@ -570,27 +749,43 @@ def list_pools(
         for r in rows:
             pid = str(r["id"])
             sc, wc = counts_map.get(pid, (0, 0))
-            item = _row_to_pool(r, signup_count=sc, won_count=wc)
+            item = _row_to_pool(
+                r,
+                signup_count=sc,
+                won_count=wc,
+                now_ts=now,
+                hide_after_hours=hide_hours,
+            )
             if include_entries_summary:
                 item["winners"] = winners_by_pool.get(pid, [])
             result.append(item)
         return result
 
 
-def get_pool_detail(pool_id: str) -> dict[str, Any] | None:
-    tick_lottery_scheduler()
+def get_pool_detail(
+    pool_id: str, *, now_ts: float | None = None
+) -> dict[str, Any] | None:
+    now = time.time() if now_ts is None else now_ts
+    tick_lottery_scheduler(now_ts=now)
     pid = (pool_id or "").strip()
     if not pid:
         return None
     with distribution_store.connect(create=False) as conn:
         if conn is None:
             return None
+        hide_hours = _read_lottery_settings_from_conn(conn)["history_hide_after_hours"]
         row = conn.execute("SELECT * FROM lottery_pools WHERE id=?", (pid,)).fetchone()
         if row is None:
             return None
         entries = _admin_entries(conn, [pid])
         winners = [e for e in entries if e["status"] == "won"]
-        pool_dict = _row_to_pool(row, signup_count=len(entries), won_count=len(winners))
+        pool_dict = _row_to_pool(
+            row,
+            signup_count=len(entries),
+            won_count=len(winners),
+            now_ts=now,
+            hide_after_hours=hide_hours,
+        )
         pool_dict["entries"] = entries
         pool_dict["winners"] = winners
         return pool_dict
@@ -603,23 +798,47 @@ def list_public_pools(
     user_roles: list[str] | None = None,
     now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Return non-cancelled pools (`open`, `upcoming`, or `drawn` within 48h) for `/claim/status`."""
+    """Return publicly visible pools (`open`, `upcoming`, or unhidden `drawn` within hide window) for `/claim/status`."""
     now = time.time() if now_ts is None else now_ts
     with distribution_store.portal_reader("lottery_pools") as conn:
         if conn is None:
             return []
-        cutoff_48h = now - 48.0 * 3600.0
-        rows = conn.execute(
-            """
-            SELECT * FROM lottery_pools
-            WHERE status IN ('open', 'upcoming')
-               OR (status = 'drawn' AND drawn_at IS NOT NULL AND drawn_at >= ?)
-            ORDER BY
-                CASE status WHEN 'open' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END,
-                draw_at ASC
-            """,
-            (cutoff_48h,),
-        ).fetchall()
+        hide_hours = _read_lottery_settings_from_conn(conn)["history_hide_after_hours"]
+        cutoff = now - hide_hours * 3600.0
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(lottery_pools)").fetchall()
+        }
+        if "public_hidden" in cols:
+            rows = conn.execute(
+                """
+                SELECT * FROM lottery_pools
+                WHERE (status IN ('open', 'upcoming') AND COALESCE(public_hidden, 0) != 1)
+                   OR (
+                       status = 'drawn'
+                       AND (
+                           public_hidden = 0
+                           OR (public_hidden IS NULL AND ? > 0 AND COALESCE(drawn_at, draw_at) > ?)
+                       )
+                   )
+                ORDER BY
+                    CASE status WHEN 'open' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END,
+                    draw_at ASC
+                """,
+                (hide_hours, cutoff),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM lottery_pools
+                WHERE status IN ('open', 'upcoming')
+                   OR (status = 'drawn' AND ? > 0 AND COALESCE(drawn_at, draw_at) > ?)
+                ORDER BY
+                    CASE status WHEN 'open' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END,
+                    draw_at ASC
+                """,
+                (hide_hours, cutoff),
+            ).fetchall()
         if not rows:
             return []
         pids = [str(r["id"]) for r in rows]
@@ -679,7 +898,13 @@ def list_public_pools(
         for r in rows:
             pid = str(r["id"])
             sc, wc = counts_map.get(pid, (0, 0))
-            pool_dict = _row_to_pool(r, signup_count=sc, won_count=wc)
+            pool_dict = _row_to_pool(
+                r,
+                signup_count=sc,
+                won_count=wc,
+                now_ts=now,
+                hide_after_hours=hide_hours,
+            )
             req_roles = pool_dict["allowed_role_ids"]
             role_ok = (not req_roles) or bool(role_set.intersection(req_roles))
             pool_dict["eligible"] = bool(user_verified and role_ok)
@@ -719,10 +944,10 @@ def execute_scheduled_draw(
                 return pool
             if pool["status"] == "drawn":
                 conn.commit()
-                return get_pool_detail(pid)
+                return get_pool_detail(pid, now_ts=now)
             if not force and float(pool["draw_at"]) > now:
                 conn.commit()
-                return get_pool_detail(pid)
+                return get_pool_detail(pid, now_ts=now)
 
             if pool["mode"] == "instant":
                 conn.execute(
@@ -730,7 +955,7 @@ def execute_scheduled_draw(
                     (now, now, pid),
                 )
                 conn.commit()
-                return get_pool_detail(pid)
+                return get_pool_detail(pid, now_ts=now)
 
             already_won_count = int(
                 conn.execute(
@@ -790,7 +1015,7 @@ def execute_scheduled_draw(
         from . import ge_channel
 
         ge_channel.sync_keys_to_ge()
-    return get_pool_detail(pid)
+    return get_pool_detail(pid, now_ts=now)
 
 
 def draw_pool_now(

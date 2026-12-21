@@ -135,6 +135,11 @@ export interface AvailableModelsCatalog {
 export type LotteryPoolMode = 'scheduled' | 'instant'
 export type LotteryPoolStatus = 'upcoming' | 'open' | 'drawn' | 'cancelled'
 export type LotteryEntryStatus = 'registered' | 'won' | 'lost'
+export type LotteryPoolVisibility = 'auto' | 'hidden' | 'visible'
+
+export interface LotteryDisplaySettings {
+  history_hide_after_hours: number
+}
 
 export interface LotteryEntry {
   pool_id: string
@@ -169,6 +174,9 @@ export interface LotteryPool {
   created_at: number
   updated_at: number
   drawn_at: number | null
+  public_visibility?: LotteryPoolVisibility
+  public_visible?: boolean
+  public_auto_hide_at?: number | null
   signup_count: number
   won_count: number
   remaining_slots: number

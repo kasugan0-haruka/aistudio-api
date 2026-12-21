@@ -196,7 +196,8 @@ CREATE TABLE IF NOT EXISTS lottery_pools (
     reward_max_concurrency INTEGER NOT NULL DEFAULT 2,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    drawn_at REAL
+    drawn_at REAL,
+    public_hidden INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS lottery_entries (
@@ -655,6 +656,7 @@ class DistributionStore:
                     "country": "TEXT NOT NULL DEFAULT ''",
                     "last_ua": "TEXT NOT NULL DEFAULT ''",
                 },
+                "lottery_pools": {"public_hidden": "INTEGER"},
                 "lottery_entries": {"join_ip": "TEXT"},
                 "redeem_claims": {"claim_ip": "TEXT", "claimed_at": "REAL"},
             }.items():

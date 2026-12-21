@@ -169,6 +169,32 @@ export const distributionApi = {
     return res.items || []
   },
 
+  getLotterySettings(): Promise<{ history_hide_after_hours: number }> {
+    return request<{ history_hide_after_hours: number }>('/api/distribution/pools/settings')
+  },
+
+  updateLotterySettings(payload: {
+    history_hide_after_hours: number
+  }): Promise<{ history_hide_after_hours: number }> {
+    return request<{ history_hide_after_hours: number }>('/api/distribution/pools/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  setPoolVisibility(
+    poolId: string,
+    payload: { hidden?: boolean; visibility?: 'auto' | 'hidden' | 'visible' }
+  ): Promise<LotteryPool> {
+    return request<LotteryPool>(
+      `/api/distribution/pools/${encodeURIComponent(poolId)}/visibility`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    )
+  },
+
   getPoolDetail(poolId: string): Promise<LotteryPoolDetail> {
     return request<LotteryPoolDetail>(`/api/distribution/pools/${encodeURIComponent(poolId)}`)
   },

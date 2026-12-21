@@ -309,6 +309,21 @@ async def list_lottery_pools() -> dict[str, Any]:
     return {"items": lottery.list_pools(include_entries_summary=True)}
 
 
+@router.get("/pools/settings")
+async def get_lottery_display_settings() -> dict[str, Any]:
+    return lottery.get_lottery_settings()
+
+
+@router.put("/pools/settings")
+async def update_lottery_display_settings(
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    try:
+        return lottery.update_lottery_settings(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/pools/{pool_id}")
 async def get_lottery_pool(pool_id: str) -> dict[str, Any]:
     detail = lottery.get_pool_detail(pool_id)
@@ -334,6 +349,20 @@ async def update_lottery_pool(
 ) -> dict[str, Any]:
     try:
         updated = lottery.update_pool(pool_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="未找到该奖池")
+    return updated
+
+
+@router.post("/pools/{pool_id}/visibility")
+async def set_lottery_pool_visibility(
+    pool_id: str,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    try:
+        updated = lottery.set_pool_visibility(pool_id, payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if updated is None:

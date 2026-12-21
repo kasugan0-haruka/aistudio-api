@@ -54,6 +54,8 @@ import {
   Copy,
   Edit3,
   ExternalLink,
+  Eye,
+  EyeOff,
   History,
   Lock,
   Play,
@@ -169,6 +171,10 @@ function applyModelToActiveForm(modelId: string) {
 const editingPoolId = ref<string | null>(null)
 const savingPool = ref(false)
 const poolActionBusyId = ref<string | null>(null)
+const savedHistoryHideHours = ref<number>(12)
+const historyHideHoursInput = ref<number>(12)
+const historyHideEditing = ref(false)
+const savingHistoryHide = ref(false)
 const poolDetailModalOpen = ref(false)
 const poolDetailLoading = ref(false)
 const activePoolDetail = ref<LotteryPoolDetail | null>(null)
@@ -407,6 +413,51 @@ async function handleCancelPool(pool: LotteryPool) {
     toast.error(err instanceof Error ? err.message : '取消奖池失败')
   } finally {
     poolActionBusyId.value = null
+  }
+}
+
+async function handleTogglePoolVisibility(pool: LotteryPool) {
+  const nextHidden = Boolean(pool.public_visible)
+  poolActionBusyId.value = pool.id
+  try {
+    await distributionApi.setPoolVisibility(pool.id, { hidden: nextHidden })
+    toast.success(
+      nextHidden
+        ? `已从用户前端隐藏「${pool.title}」`
+        : `已在用户前端恢复显示「${pool.title}」`
+    )
+    await refreshAll()
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '更新奖池前端可见性失败')
+  } finally {
+    poolActionBusyId.value = null
+  }
+}
+
+async function handleSaveHistoryHideHours() {
+  const val = Number(historyHideHoursInput.value)
+  if (!Number.isFinite(val) || val < 0 || val > 87600) {
+    toast.error('隐藏时长需在 0 到 87600 小时之间（0 表示开奖即隐藏）')
+    return
+  }
+  savingHistoryHide.value = true
+  try {
+    const res = await distributionApi.updateLotterySettings({
+      history_hide_after_hours: val,
+    })
+    savedHistoryHideHours.value = res.history_hide_after_hours
+    historyHideHoursInput.value = res.history_hide_after_hours
+    historyHideEditing.value = false
+    toast.success(
+      res.history_hide_after_hours === 0
+        ? '已设置为开奖后立即从用户前端隐藏'
+        : `已设置开奖 ${res.history_hide_after_hours} 小时后自动从用户前端隐藏`
+    )
+    await refreshAll()
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '保存自动隐藏设置失败')
+  } finally {
+    savingHistoryHide.value = false
   }
 }
 
@@ -886,14 +937,22 @@ async function ensureCatalogLoaded() {
 async function fetchSubData() {
   loadingSubData.value = true
   try {
-    const [poolRes, grpRes, redeemRes, batchRes, playersRes] = await Promise.allSettled([
-      distributionApi.listPools(),
-      distributionApi.listGroups(),
-      distributionApi.listRedeemCodes(),
-      distributionApi.listIssuanceBatches(80),
-      distributionApi.listPlayers({ limit: 300 }),
-    ])
+    const [poolRes, lotteryCfgRes, grpRes, redeemRes, batchRes, playersRes] =
+      await Promise.allSettled([
+        distributionApi.listPools(),
+        distributionApi.getLotterySettings(),
+        distributionApi.listGroups(),
+        distributionApi.listRedeemCodes(),
+        distributionApi.listIssuanceBatches(80),
+        distributionApi.listPlayers({ limit: 300 }),
+      ])
     if (poolRes.status === 'fulfilled') pools.value = poolRes.value
+    if (lotteryCfgRes.status === 'fulfilled') {
+      savedHistoryHideHours.value = lotteryCfgRes.value.history_hide_after_hours
+      if (!historyHideEditing.value) {
+        historyHideHoursInput.value = lotteryCfgRes.value.history_hide_after_hours
+      }
+    }
     if (grpRes.status === 'fulfilled') groups.value = grpRes.value
     if (redeemRes.status === 'fulfilled') redeemCampaigns.value = redeemRes.value
     if (batchRes.status === 'fulfilled') batches.value = batchRes.value
@@ -1816,10 +1875,41 @@ function verdictPill(verdict: string) {
 
             <!-- Active & Historical Lottery Pools List -->
             <div class="space-y-3">
-              <div class="flex items-center justify-between">
+              <div class="flex flex-wrap items-center justify-between gap-2">
                 <h4 class="text-xs font-bold text-gray-700 uppercase tracking-wider">
                   抽奖池列表 ({{ pools.length }})
                 </h4>
+
+                <form
+                  class="flex items-center gap-1.5 text-xs text-gray-600 bg-white border border-gray-200/85 rounded-xl px-2.5 py-1.5 shadow-2xs"
+                  @submit.prevent="handleSaveHistoryHideHours"
+                >
+                  <EyeOff class="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                  <span>开奖后</span>
+                  <input
+                    v-model.number="historyHideHoursInput"
+                    type="number"
+                    min="0"
+                    max="87600"
+                    step="any"
+                    class="w-16 px-2 py-0.5 text-xs font-mono text-center bg-gray-50 border border-gray-200 rounded-lg focus:outline-none focus:bg-white focus:border-brand-500 tabular-nums"
+                    @focus="historyHideEditing = true"
+                    @blur="historyHideEditing = false"
+                  >
+                  <span>小时隐藏历史</span>
+                  <Button
+                    type="submit"
+                    :variant="
+                      Number(historyHideHoursInput) !== savedHistoryHideHours
+                        ? 'primary'
+                        : 'secondary'
+                    "
+                    size="sm"
+                    :loading="savingHistoryHide"
+                  >
+                    保存
+                  </Button>
+                </form>
               </div>
 
               <div
@@ -1849,6 +1939,19 @@ function verdictPill(verdict: string) {
                       >
                         {{ pool.mode === 'scheduled' ? '定时开奖' : '即抽即开' }}
                       </Badge>
+                      <Badge
+                        v-if="pool.status === 'drawn'"
+                        size="sm"
+                        :variant="pool.public_visible ? 'green' : 'gray'"
+                      >
+                        {{
+                          pool.public_visible
+                            ? pool.public_visibility === 'visible'
+                              ? '前端常驻显示'
+                              : '前端展示中'
+                            : '前端已隐藏'
+                        }}
+                      </Badge>
                       <span class="font-bold text-sm text-gray-900 truncate">{{ pool.title }}</span>
                     </div>
 
@@ -1861,6 +1964,16 @@ function verdictPill(verdict: string) {
                           class="ml-1 px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-700 font-mono text-[11px]"
                         >
                           {{ formatRemainingCountdown(pool.draw_at, capacityStore.nowSec) }}
+                        </span>
+                        <span
+                          v-else-if="
+                            pool.status === 'drawn' &&
+                            pool.public_visible &&
+                            pool.public_auto_hide_at
+                          "
+                          class="ml-1 text-[11px] text-gray-400"
+                        >
+                          ({{ formatBeijingTime(pool.public_auto_hide_at) }} 自动隐藏)
                         </span>
                       </span>
 
@@ -1897,6 +2010,17 @@ function verdictPill(verdict: string) {
                     >
                       <Users class="w-3.5 h-3.5" />
                       <span>名单</span>
+                    </Button>
+                    <Button
+                      v-if="pool.status === 'drawn'"
+                      variant="secondary"
+                      size="sm"
+                      :loading="poolActionBusyId === pool.id"
+                      @click="handleTogglePoolVisibility(pool)"
+                    >
+                      <EyeOff v-if="pool.public_visible" class="w-3.5 h-3.5 text-gray-500" />
+                      <Eye v-else class="w-3.5 h-3.5 text-brand-600" />
+                      <span>{{ pool.public_visible ? '前端隐藏' : '前端显示' }}</span>
                     </Button>
                     <Button
                       v-if="pool.status === 'open' || pool.status === 'upcoming'"
