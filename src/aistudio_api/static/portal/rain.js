@@ -97,26 +97,35 @@
         axis = vec2(-1., 0.);
       #else
         float age = mod(time - birth.x + .001, 64.) - .001;
+        if (age >= birth.y) {
+          gl_Position = vec4(2., 2., 2., 1.);
+          return;
+        }
         uint s = uint(birth.z);
         float x = spawnX.x + (randomValue(s) - .5) * spawnX.y;
         float y = (randomValue(s) * 2. - 1.) * 1024.;
         float v0 = 30. * .5 * randomValue(s);
+        // Keep the seed sequence intact, but cull before exp and rotation.
+        float size = mix(50., 100., randomValue(s)) * .6;
+        float angle = randomValue(s) * ${TAU};
+        // One random frame for the entire lifetime. UVs from TEXS0003.
+        float frame = min(4., floor(randomValue(s) * 5.));
+        // fadeouttime is where fading STARTS. A newly emitted drop is at full alpha.
+        opacity = mix(.05, 1., randomValue(s)) * clamp((1. - age / birth.y) / .9, 0., 1.);
+        if (opacity <= .001) {
+          gl_Position = vec4(2., 2., 2., 1.);
+          return;
+        }
         // dv/dt = g - drag*v. Use the integral directly, even after a frame skip.
         float terminal = 5. * .5 / 2.;
         y += terminal * age + (v0 - terminal) * .5 * (1. - exp(-2. * age));
-        float size = mix(50., 100., randomValue(s)) * .6;
-        float angle = randomValue(s) * ${TAU};
         axis = vec2(cos(angle), sin(angle));
         vec2 down = vec2(-axis.y, axis.x);
         // Measured local sprite edge = half the overridden size, BEFORE XY scaling.
         vec2 delta = (axis * local.x + down * local.y) * (size * .5 * widthScale);
         pos = vec2(x, 2160. - 1148.35242 + y * 1.18549)
             + delta * vec2(2.02020, 1.18549);
-        // One random frame for the entire lifetime. UVs from TEXS0003.
-        float frame = min(4., floor(randomValue(s) * 5.));
         uv = vec2((frame + st.x) * .2, st.y);
-        // fadeouttime is where fading STARTS. A newly emitted drop is at full alpha.
-        opacity = mix(.05, 1., randomValue(s)) * clamp((1. - age / birth.y) / .9, 0., 1.);
       #endif
       // Tangents are normalized before applying refract amount, regardless of size.
       axis *= .05 * strength * opacity;

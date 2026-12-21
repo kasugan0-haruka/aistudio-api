@@ -43,8 +43,8 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html, body { margin: 0; min-height: 100%; }
-body { min-height: 100dvh; overflow-x: hidden; background: #0c0c18; }
+html, body { margin: 0; min-height: 100%; overflow: hidden; }
+body { min-height: 100dvh; background: #0c0c18; }
 button { font: inherit; color: inherit; }
 :where(.copy-panel, .draw-card, .dock-track, .tab, .btn, .icon-btn) {
   -webkit-user-select: none;
@@ -70,6 +70,7 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 .hero-shade { position: absolute; inset: 0 auto 0 0; inline-size: 60%; opacity: 0;
   background: linear-gradient(90deg, rgb(6 6 14 / .86) 0%, rgb(6 6 14 / .74) 30%, rgb(6 6 14 / .5) 50%, rgb(6 6 14 / .22) 70%, rgb(6 6 14 / .06) 86.6666667%, transparent 100%); }
 .ready .hero-inner { opacity: 1; }
+.ready .hero-shade { opacity: .002; }
 @media (prefers-reduced-motion: no-preference) {
   .hero-shade, .copy-panel, .draw-card { will-change: opacity; }
   .hero-inner, .dock-pill, .view { will-change: transform; }
@@ -131,17 +132,27 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 /* ================= 布局 ================= */
 /* 两页各自滚动。停放时保留真实尺寸，让玻璃提前生成贴图，矮屏也不会撑高另一页。 */
 .screens { position: relative; block-size: 100dvh; }
+.stage, .pool-list {
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: none;
+}
+.stage::-webkit-scrollbar, .pool-list::-webkit-scrollbar { display: none; }
 .stage {
   position: absolute;
   inset: 0;
   z-index: 1;
   padding: 32px clamp(18px, 6vw, 96px) max(128px, calc(env(safe-area-inset-bottom) + 68px));
-  overflow: hidden auto;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-content: safe center;
 }
 .stage[data-parked] { visibility: hidden; pointer-events: none; }
+/* 仅让指定表面参与绘制。透明度要盖过 paintPanel 写入的行内值。 */
+.stage[data-parked][inert] [data-warming] {
+  visibility: visible; opacity: .004 !important; pointer-events: none; animation: none;
+}
 .view { inline-size: min(clamp(400px, 30vw, 540px), 100%); display: grid; gap: 10px; }
 /* 仅移动容器。透明度留给玻璃表面，避免父级截断 backdrop 取样。 */
 .ready .view .rise { opacity: 1; }
@@ -306,6 +317,9 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
 
 /* ================= 开奖入口 ================= */
 #view-draw { inline-size: min(100%, clamp(270px, 21vw, 316px)); }
+#view-draw, .pool-list, .draw-card { grid-template-columns: minmax(0, 1fr); min-inline-size: 0; }
+.pool-list > li, .draw-card > *, .count, .count > * { min-inline-size: 0; }
+.draw-name, .draw-desc, .count span, #detail-title, #draw-desc { overflow-wrap: anywhere; }
 /* 奖池列表：原位竖向滚动，高度取视口的一大半，卡片超出时下一张会露出半截提示可滚动。
    不用 mask 做边缘渐隐：mask 会让卡片的 backdrop-filter 取不到背景。
    内留 8px 边距给悬停放大和焦点描边，再用负外边距抵消，对齐位置不变。 */
@@ -316,15 +330,14 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
   display: grid;
   gap: 10px;
   max-block-size: min(66dvh, 620px, max(144px, 100dvh - 160px));
-  overflow-y: auto;
-  overscroll-behavior-y: contain;
   scroll-snap-type: y proximity;
   scroll-padding-block: 8px;
-  scrollbar-width: thin;
-  scrollbar-color: rgb(220 228 255 / .22) transparent;
 }
 .pool-list > li { scroll-snap-align: start; }
 .pool-list .draw-card { inline-size: 100%; }
+.draw-card[data-offscreen] {
+  backdrop-filter: none !important; -webkit-backdrop-filter: none !important; will-change: auto;
+}
 .draw-desc {
   margin-block-start: 8px;
   font-size: 13px;
@@ -343,7 +356,6 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
   cursor: pointer;
   position: relative;
   display: grid;
-  min-inline-size: 0;
   padding: 17px 20px 19px;
   text-align: start;
   color: #f4f6ff;
@@ -355,8 +367,10 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
 .draw-name { padding-inline-end: 24px; font-size: 18px; font-weight: 550; letter-spacing: .035em; line-height: 26px; }
 .draw-arrow { position: absolute; inset-block-start: 20px; inset-inline-end: 20px; inline-size: 20px; block-size: 20px;
   opacity: 0; color: #ffd5e9; transform: translateX(-6px); }
-.count { display: flex; align-items: baseline; gap: 8px; margin-top: 13px; }
-.count b { font-size: 38px; font-weight: 500; line-height: 1; font-variant-numeric: tabular-nums; }
+.count { display: flex; align-items: baseline; gap: 8px; margin-top: 13px; font-size: 38px; min-block-size: 1em;
+  contain: layout paint; overflow-clip-margin: 6px; }
+.count b { flex: none; block-size: 1em; font-weight: 500; line-height: 1; font-variant-numeric: tabular-nums; }
+.count b[data-count] { contain: size layout paint; overflow-clip-margin: 6px; }
 .count span { font-size: 13px; color: rgb(232 236 255 / .76); }
 .line-bar { margin-top: 12px; block-size: 1.5px; border-radius: 999px; background: rgb(235 238 255 / .2); overflow: hidden; contain: layout paint; }
 .line-bar > i { position: absolute; inset: 0; transform: scaleX(0); transform-origin: left; border-radius: 999px; background: var(--accent); box-shadow: 0 0 8px rgb(255 95 168 / .45); }
@@ -411,10 +425,16 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
   border-radius: 999px; background: rgb(var(--dock-pink));
   box-shadow: 0 0 9px rgb(var(--dock-pink) / .5); }
 .tab { position: relative; z-index: 1; padding: 9px 21px 10.5px; border: 0; border-radius: 999px; background: transparent; cursor: pointer;
+  display: grid; place-items: center; flex: none; inline-size: 93.1px; block-size: 37.5px;
   font-family: "KasuganoNav", "MiSans", "HarmonyOS Sans SC", "PingFang SC", sans-serif;
   font-size: 18px; line-height: 1; font-weight: 460; letter-spacing: .28em; text-indent: .28em;
-  color: rgb(242 245 255 / .7); text-shadow: 0 1px 4px rgb(4 4 14 / .62); transition: color .25s, font-weight .2s; }
-.tab[aria-selected="true"] { color: #fff; font-weight: 660; text-shadow: 0 1px 5px rgb(4 4 14 / .72); }
+  color: rgb(242 245 255 / .7); text-shadow: 0 1px 4px rgb(4 4 14 / .62); transition: color .25s; }
+/* 两套字形始终占用同一格，选中时只交叉淡化。 */
+.tab > span { grid-area: 1 / 1; white-space: nowrap; pointer-events: none; transition: opacity .2s; }
+.tab > [aria-hidden] { font-weight: 660; opacity: 0; text-shadow: 0 1px 5px rgb(4 4 14 / .72); }
+.tab[aria-selected="true"] { color: #fff; }
+.tab[aria-selected="true"] > :first-child { opacity: 0; }
+.tab[aria-selected="true"] > [aria-hidden] { opacity: 1; }
 .tab:focus, .tab:focus-visible { outline: none; }
 :is(.copy-panel, .draw-card, .tab, .icon-btn, .btn):active { --rim-hi: .88; color: #fff; }
 .icon-btn:active { scale: .96; background-color: rgb(255 255 255 / .1); }
@@ -474,7 +494,7 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
   }
   .dock { inset-block-end: var(--dock-bottom); }
   .dock-track { gap: 10px; padding: 0 11px; --lg-spot: 120px 56px; }
-  .tab { min-block-size: var(--dock-height); padding: 6px 14px 7px; font-size: 12px; }
+  .tab { inline-size: 62.08px; block-size: var(--dock-height); padding: 6px 14px 7px; font-size: 12px; }
   .dock-pill {
     inset-block-end: 3.2px; block-size: 1.35px; inline-size: 14px;
     box-shadow: 0 0 6px rgb(var(--dock-pink) / .5);
@@ -485,13 +505,12 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
        (pointer: coarse) and (max-width: 1024px) and (max-height: 540px) {
   .draw-card { padding: 12px 16px; }
   .draw-desc { -webkit-line-clamp: 1; line-clamp: 1; }
-  .count { margin-top: 8px; }
-  .count b { font-size: 32px; }
+  .count { margin-top: 8px; font-size: 32px; }
   .pool-list { max-block-size: min(calc(100dvh - var(--stage-top) - var(--panel-bottom) + 16px), max(154px, calc(38dvh - var(--panel-bottom) + 16px))); }
 }
 @media (prefers-reduced-motion: reduce) {
   .hero-inner { transform: none !important; }
-  .dock-track, .tab, .btn, .icon-btn { transition: none; }
+  .dock-track, .tab, .tab > span, .btn, .icon-btn { transition: none; }
 }
 </style>
 </head>
@@ -566,16 +585,17 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
 <nav class="dock" aria-label="页面切换">
   <div class="dock-track" role="tablist">
     <span class="dock-pill" aria-hidden="true"></span>
-    <button class="tab" role="tab" id="tab-home" aria-controls="view-home" aria-selected="true" data-target="home">首页</button>
-    <button class="tab" role="tab" id="tab-draw" aria-controls="view-draw" aria-selected="false" data-target="draw" tabindex="-1">开奖</button>
+    <button class="tab" role="tab" id="tab-home" aria-controls="view-home" aria-selected="true" data-target="home"><span>首页</span><span aria-hidden="true">首页</span></button>
+    <button class="tab" role="tab" id="tab-draw" aria-controls="view-draw" aria-selected="false" data-target="draw" tabindex="-1"><span>开奖</span><span aria-hidden="true">开奖</span></button>
   </div>
 </nav>
 
 
-<script src="/claim/rain.js?v=2"></script>
+<script src="/claim/rain.js?v=3"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const fineHover = matchMedia('(hover: hover) and (pointer: fine)');
 
 let appStatus = {
   oauth_configured: true,
@@ -793,6 +813,7 @@ function computePoolMetrics(pool) {
 
 // 奖池 ID 对应稳定的按钮和玻璃表面，null 单独留给空态。
 const cards = new Map();
+const activeCards = new Set();
 let barRaf = 0;
 
 function createCard(id) {
@@ -839,6 +860,7 @@ function renderPoolList() {
   for (const [id, card] of cards) {
     if (ids.has(id)) continue;
     cancelAnimationFrame(card.countRaf);
+    cardWarmup.unobserve(card.btn);
     card.li.remove();
     cards.delete(id);
     changed = true;
@@ -858,6 +880,7 @@ function renderPoolList() {
         }
       }
       cards.set(id, card);
+      cardWarmup.observe(card.btn);
       changed = true;
     }
     if (card.li !== next) {
@@ -880,6 +903,8 @@ function renderPoolList() {
     if (card.num.dataset.count !== String(num)) {
       cancelAnimationFrame(card.countRaf);
       card.num.dataset.count = String(num);
+      // 按最终位数预留等宽数字盒，跨过 9 → 10 时后缀也无需挪动。
+      card.num.style.inlineSize = String(num).length + 'ch';
       setText(card.num, parked ? '0' : String(num));
     }
     if (card.fill.dataset.pct !== String(pct)) {
@@ -918,12 +943,17 @@ function fillSlots() {
 
 function countUp(card, to, dur = 800) {
   cancelAnimationFrame(card.countRaf);
-  if (reduceMotion.matches || !to) { setText(card.num, String(to)); return; }
+  if (reduceMotion.matches || !to || !activeCards.has(card.btn)) { setText(card.num, String(to)); return; }
   const t0 = performance.now() + 150;
   const ease = t => 1 - Math.pow(1 - t, 4);
+  let last = 0;
   const step = now => {
     const p = Math.min(1, Math.max(0, (now - t0) / dur));
-    setText(card.num, String(Math.round(to * ease(p))));
+    const value = Math.round(to * ease(p));
+    if (value !== last) {
+      last = value;
+      setText(card.num, String(value));
+    }
     if (p < 1) card.countRaf = requestAnimationFrame(step);
   };
   card.countRaf = requestAnimationFrame(step);
@@ -1341,16 +1371,22 @@ const heroShade = $('.hero-shade'), heroInner = $('.hero-inner');
 const copyURL = $('#copy-url'), copyKey = $('#copy-key');
 const mix = (a, b, t) => a + (b - a) * t;
 
-// 复用 CSS 的弹簧和推镜曲线。空目标只提供时间函数，不参与页面样式与布局。
+// 只在启动时用 WAAPI 采样 CSS 曲线。插值只限制输入，保留弹簧的过冲。
 function easing(property) {
   const css = getComputedStyle(document.documentElement).getPropertyValue(property).trim();
   const curve = CSS.supports('animation-timing-function', css) ? css : 'ease-out';
   const effect = new KeyframeEffect(null, [], { duration: 1000, fill: 'both', easing: curve });
   const clock = new Animation(effect, null);
+  const lut = new Float32Array(1025);
+  for (let i = 0; i < lut.length; i++) {
+    clock.currentTime = i * 1000 / 1024;
+    lut[i] = effect.getComputedTiming().progress;
+  }
+  clock.cancel();
   return t => {
     if (t <= 0 || t >= 1) return clamp01(t);
-    clock.currentTime = t * 1000;
-    return effect.getComputedTiming().progress;
+    const x = t * 1024, i = Math.floor(x);
+    return mix(lut[i], lut[i + 1], x - i);
   };
 }
 const spring = easing('--ease-spring'), easeHero = easing('--ease-hero');
@@ -1361,8 +1397,102 @@ let navFrame = 0, gesture = null, dragClick = null;
 let pan = -1.5, zoom = .05;
 const pose = { out: 0, shift: 0, alpha: 1, keyAlpha: 1, hero: 0, shade: 0, mark: 0, pill: 0 };
 
+// 缓冲区负责恢复滤镜，实际可见区负责预热。两者都由浏览器异步算交集，起拖时不读布局。
+const cardWarmup = (() => {
+  const inView = new Set(), warmed = new WeakSet();
+  let ready = false, pulse = null, frame = 0, remaining = 0;
+  const buffer = new IntersectionObserver(entries => {
+    for (const { target: el, isIntersecting } of entries) {
+      if (!el.isConnected) continue;
+      el.toggleAttribute('data-offscreen', !isIntersecting);
+      if (isIntersecting) {
+        activeCards.add(el);
+        el.style.opacity = visible === 'draw' ? pose.alpha : 1;
+      } else {
+        activeCards.delete(el);
+        liquidGlass.suspend(el);
+      }
+    }
+    schedule();
+  }, { root: poolList, rootMargin: '96px 0px' });
+  const viewport = new IntersectionObserver(entries => {
+    for (const { target: el, isIntersecting } of entries) {
+      if (!el.isConnected) continue;
+      if (isIntersecting) inView.add(el);
+      else {
+        inView.delete(el);
+        setData(el, 'warming', undefined);
+        if (el === pulse) pulse = null;
+      }
+    }
+    schedule();
+  });
+
+  function pause() {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    if (pulse) {
+      setData(pulse, 'warming', undefined);
+      pulse = null;
+    }
+  }
+  function schedule() {
+    if (!ready || frame || gesture || navFrame || document.hidden || !stages.draw.inert ||
+        !stages.draw.hasAttribute('data-parked')) return;
+    frame = requestAnimationFrame(batch);
+  }
+  function batch() {
+    frame = 0;
+    if (gesture || navFrame || document.hidden || !stages.draw.hasAttribute('data-parked')) {
+      pause();
+      return;
+    }
+    if (pulse) {
+      if (--remaining === 0) {
+        setData(pulse, 'warming', undefined);
+        warmed.add(pulse);
+        pulse = null;
+      }
+    } else {
+      for (const el of inView) {
+        if (warmed.has(el) || !activeCards.has(el)) continue;
+        pulse = el;
+        remaining = 2;
+        setData(el, 'warming', '');
+        break;
+      }
+      if (!pulse) return;
+    }
+    schedule();
+  }
+
+  function start() {
+    ready = true;
+    schedule();
+  }
+  heroInner.addEventListener('animationend', e => { if (e.animationName === 'hero-in') start(); });
+  heroInner.addEventListener('animationcancel', e => { if (e.animationName === 'hero-in') start(); });
+  document.addEventListener('visibilitychange', schedule);
+  return {
+    start, pause, schedule,
+    observe(el) { buffer.observe(el); viewport.observe(el); },
+    unobserve(el) {
+      buffer.unobserve(el);
+      viewport.unobserve(el);
+      activeCards.delete(el);
+      inView.delete(el);
+      if (pulse === el) pulse = null;
+    },
+    invalidate(el) {
+      warmed.delete(el);
+      if (el === pulse) remaining = 2;
+      schedule();
+    },
+  };
+})();
+
 function paintScene() {
-  heroShade.style.opacity = pose.shade;
+  heroShade.style.opacity = document.documentElement.classList.contains('ready') ? Math.max(.002, pose.shade) : pose.shade;
   heroInner.style.transform = 'translate3d(' + (pan * pose.hero) + '%,0,0) scale(' + (1 + zoom * pose.hero) + ')';
   mark.style.opacity = clamp01(1 - pose.mark);
   mark.style.transform = 'translate3d(' + (-14 * pose.mark) + 'px,0,0)';
@@ -1379,7 +1509,7 @@ function paintPanel() {
     copyURL.style.opacity = pose.alpha;
     copyKey.style.opacity = pose.keyAlpha;
   } else {
-    for (const card of cards.values()) card.btn.style.opacity = pose.alpha;
+    for (const btn of activeCards) btn.style.opacity = pose.alpha;
   }
 }
 
@@ -1429,8 +1559,8 @@ function takeOver() {
     pose.alpha = Number(getComputedStyle(copyURL).opacity);
     pose.keyAlpha = Number(getComputedStyle(copyKey).opacity);
   } else {
-    const first = cards.values().next().value;
-    pose.alpha = first ? Number(getComputedStyle(first.btn).opacity) : 1;
+    const first = activeCards.values().next().value;
+    pose.alpha = first ? Number(getComputedStyle(first).opacity) : 1;
   }
   stage.classList.add('taken');
   paintPanel();
@@ -1450,6 +1580,7 @@ function handOff() {
   const stage = stages[visible];
   stage.removeAttribute('data-parked');
   stage.inert = false;
+  cardWarmup.pause();
   if (!reduceMotion.matches && !document.hidden) stage.classList.add('is-entering');
   if (visible === 'draw') {
     drawStart = performance.now();
@@ -1469,11 +1600,15 @@ function finishSwitch() {
   }
   pose.hero = pose.shade = pose.mark = pose.pill = order.indexOf(current);
   paintScene();
+  liquidGlass.reset();
+  cardWarmup.schedule();
 }
 
 // 退出与回弹都从上一次实际画出的值开始。交接不必等待遮罩、推镜或弹簧结束。
 function settle(name, dragged = false) {
   takeOver();
+  liquidGlass.freeze();
+  cardWarmup.pause();
   selectTab(name);
   if (reduceMotion.matches || document.hidden || !document.documentElement.classList.contains('ready')) {
     finishSwitch();
@@ -1518,6 +1653,10 @@ function settle(name, dragged = false) {
       paintPanel();
     }
     navFrame = elapsed < endMs ? requestAnimationFrame(step) : 0;
+    if (!navFrame) {
+      liquidGlass.reset();
+      cardWarmup.schedule();
+    }
   }
   navFrame = requestAnimationFrame(step);
 }
@@ -1526,10 +1665,7 @@ function switchView(name) {
   if (!order.includes(name)) return;
   if (detail.open) detail.close();
   if (gesture) cancelGesture();
-  if (name !== current) {
-    liquidGlass.reset();
-    settle(name);
-  }
+  if (name !== current) settle(name);
 }
 
 tabs.forEach(tab => tab.addEventListener('click', () => switchView(tab.dataset.target)));
@@ -1606,9 +1742,11 @@ function moveGesture(e) {
     g.axis = 'x';
     try { g.surface.setPointerCapture(g.id); } catch {}
     takeOver();
+    liquidGlass.freeze();
+    cardWarmup.pause();
     g.from = { ...pose };
     document.body.setAttribute('data-dragging', '');
-    // 目标页继续停放。当前页仍保有捕获链，松手前不触碰 SVG 或开奖数据。
+    // 目标页继续停放，松手前不改写 SVG 或开奖数据。
   }
   if (!navFrame && !reduceMotion.matches) {
     navFrame = requestAnimationFrame(() => {
@@ -1637,12 +1775,16 @@ function releaseSpeed(samples, upTime) {
   return (last.x - anchor.x) / Math.max(20, dt);
 }
 
+// click 紧随 pointerup，给导航机会接管复位，避免同帧上传 idle 大图。
+function deferReset(keep) {
+  requestAnimationFrame(() => { if (!gesture && !navFrame) liquidGlass.reset(keep); });
+}
+
 function cancelGesture() {
   const g = gesture;
   gesture = null;
   if (!g) return;
-  liquidGlass.reset();
-  if (g.axis !== 'x') return;
+  if (g.axis !== 'x') return deferReset();
   document.body.removeAttribute('data-dragging');
   try { if (g.surface.hasPointerCapture(g.id)) g.surface.releasePointerCapture(g.id); } catch {}
   settle(current, true);
@@ -1652,14 +1794,10 @@ function endGesture(e) {
   const g = gesture;
   if (!g || e.pointerId !== g.id) return;
   gesture = null;
-  if (!g.axis) {
-    liquidGlass.reset(e.pointerType === 'touch' ? null : e.target);
-    return;
-  }
+  if (!g.axis) return deferReset(e.pointerType === 'touch' ? null : e.target);
   // 捕获可能把 click 的目标改到容器上。只匹配本指针松手产生的那一次点击。
   dragClick = { id: g.id, time: e.timeStamp, x: e.clientX, y: e.clientY };
-  liquidGlass.reset();
-  if (g.axis !== 'x') return;
+  if (g.axis !== 'x') return deferReset();
   document.body.removeAttribute('data-dragging');
   const u = dragPosition(g, e.clientX);
   const speed = releaseSpeed(g.samples, e.timeStamp);
@@ -1693,6 +1831,7 @@ addEventListener('resize', () => { cancelGesture(); measureTabs(); });
 function stopNavigation() {
   cancelGesture();
   if (navFrame) finishSwitch();
+  cardWarmup.pause();
   clearEntrance(stages[visible]);
   liquidGlass.reset();
 }
@@ -1709,12 +1848,10 @@ const liquidGlass = (() => {
   const SELECTOR = '.dock-track, .copy-panel, .draw-card, .draw-detail';
   const defs = $('#lg-svg-defs');
   const canRefract = Boolean(defs) && ('chrome' in window) && !/Firefox/i.test(navigator.userAgent);
-  if (!canRefract) return { sync() {}, reset() {} };
-  // 触屏也使用共享的静态 RGB 折射贴图，仅鼠标追光需要逐帧重算。
-  const fineHover = matchMedia('(hover: hover) and (pointer: fine)');
+  if (!canRefract) return { sync() {}, reset() {}, freeze() {}, suspend() {} };
 
   const NS = 'http://www.w3.org/2000/svg';
-  const surfaces = new Map(), lenses = new Map();
+  const surfaces = new Map(), lenses = new Map(), tracking = new Set();
   let uid = 0, useBmp;
 
   const ro = new ResizeObserver(entries => {
@@ -1785,10 +1922,9 @@ const liquidGlass = (() => {
     for (const el of surfaces.keys()) ro.observe(el, { box: 'border-box' });
   });
 
-  // 同尺寸共用几何基底、工作缓冲及静态贴图，各表面独立保存追光状态和已提交的图。
-  function createLens(cssW, cssH, cssR) {
+  // 静态和追光网格使用同一套 CSS 像素几何，分别按各自的采样密度生成基底。
+  function createGrid(cssW, cssH, cssR, dpi) {
     const hx = cssW * .5, hy = cssH * .5, minHalf = Math.min(hx, hy);
-    const dpi = cssW * cssH <= 16000 ? 2 : minHalf < 40 ? 1.5 : Math.min(1, 220 / Math.max(cssW, cssH));
     const w = Math.max(24, Math.round(cssW * dpi));
     const h = Math.max(16, Math.round(cssH * dpi));
     const pixels = useBmp ? bmpPixels(w, h) : pngPixels(w, h);
@@ -1801,9 +1937,6 @@ const liquidGlass = (() => {
     const bx = Math.max(0, hx - r), by = Math.max(0, hy - r);
     const depth = Math.min(r * .64, 6.8 + Math.min(4.2, Math.max(0, minHalf - 12.5) * .08));
     const bend = depth * 1.32;
-    const sig2 = 310 + Math.min(1500, Math.max(0, minHalf - 13) * 22);
-    const aspectY = minHalf < 30 ? 1.45 : 1.08;
-    const lensGain = minHalf < 30 ? .24 : .18;
     const px = Float64Array.from({ length: w }, (_, x) => (x + .5) / dpi - hx);
     let peak = 1;
     for (let y = 0, i = 0; y < h; y++) {
@@ -1842,30 +1975,58 @@ const liquidGlass = (() => {
       return { href, scale };
     }
 
-    buf.set(base);
-    const idle = encode(peak);
+    return { w, h, px, buf, base, peak, encode };
+  }
+
+  function createLens(cssW, cssH, cssR) {
+    const hx = cssW * .5, hy = cssH * .5, minHalf = Math.min(hx, hy);
+    const dpi = cssW * cssH <= 16000 ? 2 : minHalf < 40 ? 1.5 : Math.min(1, 220 / Math.max(cssW, cssH));
+    const still = createGrid(cssW, cssH, cssR, dpi);
+    if (!still) return null;
+    still.buf.set(still.base);
+    const idle = still.encode(still.peak);
     // 静态图提前请求解码。动态帧同步提交，避免按压和松开时排队。
     const preview = new Image();
     preview.src = idle.href;
     preview.decode?.().catch(() => {});
-    const weights = new Float64Array(w * h);
-    let lastX, lastY;
+    // 大卡复用现有网格，小表面只在首次追光时分配低分辨率工作区。
+    const liveDpi = Math.min(dpi, 1.25);
+    let live = liveDpi === dpi ? still : null;
+    const sig2 = 310 + Math.min(1500, Math.max(0, minHalf - 13) * 22);
+    const aspectY = minHalf < 30 ? 1.45 : 1.08;
+    const lensGain = minHalf < 30 ? .24 : .18;
+    let wx, wy, lastX, lastY;
     function map(st) {
       if (st.amp <= .004) return idle;
-      // 鼠标中心完全相同时复用高斯权重，振幅、速度和峰值仍逐帧计算。
-      const moved = st.mx !== lastX || st.my !== lastY;
-      lastX = st.mx; lastY = st.my;
+      live ??= createGrid(cssW, cssH, cssR, liveDpi);
+      if (!live) return idle;
+      const { w, h, px, base, buf, encode } = live;
       const mxPx = st.mx * cssW - hx, myPx = st.my * cssH - hy;
       const flowX = st.vx * cssW * .16, flowY = st.vy * cssH * .22;
+      // 二维高斯可分离，沿单轴移动时只更新该轴的权重。
+      if (st.mx !== lastX) {
+        wx ??= new Float64Array(w);
+        for (let x = 0; x < w; x++) {
+          const qx = px[x] - mxPx;
+          wx[x] = Math.exp(-qx * qx / sig2);
+        }
+        lastX = st.mx;
+      }
+      if (st.my !== lastY) {
+        wy ??= new Float64Array(h);
+        for (let y = 0; y < h; y++) {
+          const qy = ((y + .5) / liveDpi - hy - myPx) * aspectY;
+          wy[y] = Math.exp(-qy * qy / sig2);
+        }
+        lastY = st.my;
+      }
       let maxD = 1;
       for (let y = 0, i = 0; y < h; y++) {
-        const qy = (y + .5) / dpi - hy - myPx;
-        const y2 = (qy * aspectY) * (qy * aspectY);
+        const qy = (y + .5) / liveDpi - hy - myPx;
         const dyGain = -qy * (lensGain * 1.25) - flowY * .42;
         for (let x = 0; x < w; x++, i += 2) {
           const qx = px[x] - mxPx;
-          if (moved) weights[i >> 1] = Math.exp(-(qx * qx + y2) / sig2);
-          const wave = weights[i >> 1] * st.amp;
+          const wave = wx[x] * wy[y] * st.amp;
           const dx = base[i] + (-qx * lensGain - flowX * .42) * wave;
           const dy = base[i + 1] + dyGain * wave;
           buf[i] = dx; buf[i + 1] = dy;
@@ -1894,14 +2055,16 @@ const liquidGlass = (() => {
     defs.appendChild(filterEl);
 
     let cssW = 0, cssH = 0, cssR = 16, raf = 0, lens, lastMap;
-    const st = { mx: .5, my: .5, vx: 0, vy: 0, tx: .5, ty: .5, amp: 0, tAmp: 0, hover: false };
+    const st = { mx: .5, my: .5, vx: 0, vy: 0, tx: .5, ty: .5, amp: 0, tAmp: 0, glow: 0, hover: false };
+    let lastUpdate = -Infinity;
 
     function resize(nw, nh, nr) {
       if (nw < 16 || nh < 12) return;
       if (nw === cssW && nh === cssH && Math.abs(nr - cssR) < .5) return;
       const key = `${nw}x${nh}:${nr}`;
-      lens = lenses.get(key) || createLens(nw, nh, nr);
-      if (!lens) return;
+      const next = lenses.get(key) || createLens(nw, nh, nr);
+      if (!next) return;
+      lens = next;
       // 窗口连续缩放时，只留最近几种尺寸，仍在用的镜片由各表面持有。
       lenses.delete(key);
       lenses.set(key, lens);
@@ -1911,7 +2074,8 @@ const liquidGlass = (() => {
       const bf = `url(#${fid}) saturate(1.14) brightness(1.03)`;
       el.style.backdropFilter = bf;
       el.style.webkitBackdropFilter = bf;
-      renderMap();
+      renderMap(lens.idle);
+      if (el.classList.contains('draw-card')) cardWarmup.invalidate(el);
     }
 
     function setScale(node, scale) {
@@ -1919,9 +2083,7 @@ const liquidGlass = (() => {
       if (node.getAttribute('scale') !== value) node.setAttribute('scale', value);
     }
 
-    function renderMap() {
-      if (!lens) return;
-      const map = lens.map(st);
+    function renderMap(map) {
       if (map.href !== lastMap?.href) feImg.setAttribute('href', map.href);
       if (map.scale !== lastMap?.scale) {
         setScale(dispR, map.scale * 1.045);
@@ -1931,78 +2093,85 @@ const liquidGlass = (() => {
       lastMap = map;
     }
 
-    let tracking = false;
-    function reset() {
-      if (!tracking) return;
-      tracking = false;
+    function freeze() {
       cancelAnimationFrame(raf);
       raf = 0;
+    }
+    function reset() {
+      if (!tracking.delete(el)) return;
+      freeze();
       st.hover = false;
-      st.amp = st.tAmp = st.vx = st.vy = 0;
+      st.amp = st.tAmp = st.glow = st.vx = st.vy = 0;
       st.mx = st.my = st.tx = st.ty = .5;
-      // 未离开 idle 的表面不清样式、不重传 feImage。
-      if (!lens || lastMap === lens.idle) return;
       for (const key of ['--mx', '--my', '--ang', '--glow']) el.style.removeProperty(key);
-      renderMap();
+      if (lens && lastMap !== lens.idle) renderMap(lens.idle);
     }
 
-    function step() {
+    function step(now) {
       raf = 0;
       // 按住时连上一帧排队的追光也冻结，锁定方向时不重编、不复位。
-      if (gesture) return;
+      if (gesture || navFrame) return;
       const prevX = st.mx, prevY = st.my;
       st.mx += (st.tx - st.mx) * .4;
       st.my += (st.ty - st.my) * .4;
       st.vx = st.mx - prevX;
       st.vy = st.my - prevY;
-      st.amp += (st.tAmp - st.amp) * (st.hover ? .32 : .24);
-      if (st.amp <= .004 && !st.hover) { reset(); return; }
+      st.glow += ((st.hover ? 1 : 0) - st.glow) * (st.hover ? .32 : .24);
+      st.amp += (st.tAmp - st.amp) * (st.tAmp ? .32 : .24);
+      if (!st.hover && st.glow <= .004) { reset(); return; }
 
       setVar(el, '--mx', (st.mx * 100).toFixed(1) + '%');
       setVar(el, '--my', (st.my * 100).toFixed(1) + '%');
-      setVar(el, '--glow', Math.min(1, st.amp).toFixed(3));
+      setVar(el, '--glow', st.glow.toFixed(3));
       const ang = Math.atan2(st.my - .5, st.mx - .5) * 180 / Math.PI + 90;
-      if (st.amp > .02) setVar(el, '--ang', ang.toFixed(1) + 'deg');
+      if (st.glow > .02) setVar(el, '--ang', ang.toFixed(1) + 'deg');
 
-      renderMap();
-
-      const moving = st.hover
-        ? (Math.hypot(st.tx - st.mx, st.ty - st.my) > .001 || Math.abs(st.tAmp - st.amp) > .003)
-        : st.amp > 0;
-      if (moving) raf = requestAnimationFrame(step);
+      // 悬停静止时保留镜面追光，只让折射流自然衰减并切回高精度图。
+      if (st.amp > .997 && Math.hypot(st.tx - st.mx, st.ty - st.my) <= .001) st.tAmp = 0;
+      if (!st.tAmp && st.amp <= .004) {
+        st.amp = 0;
+        if (lastMap !== lens.idle) renderMap(lens.idle);
+      } else if (now - lastUpdate >= 13.5) {
+        lastUpdate = now;
+        renderMap(lens.map(st));
+      }
+      if (!st.hover || st.amp > 0) raf = requestAnimationFrame(step);
     }
     const kick = () => { if (!raf && !reduceMotion.matches) raf = requestAnimationFrame(step); };
 
     function point(e) {
-      if (!lens || e.buttons !== 0 || gesture || navFrame || e.pointerType === 'touch' ||
+      if (!lens || el.hasAttribute('data-offscreen') || e.buttons !== 0 || gesture || navFrame || e.pointerType === 'touch' ||
           !fineHover.matches || reduceMotion.matches || document.hidden) return;
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) return;
       st.tx = clamp01((e.clientX - r.left) / r.width);
       st.ty = clamp01((e.clientY - r.top) / r.height);
-      if (!tracking) { st.mx = st.tx; st.my = st.ty; }
-      tracking = st.hover = true;
+      if (!tracking.has(el)) { st.mx = st.tx; st.my = st.ty; }
+      tracking.add(el);
+      st.hover = true;
       st.tAmp = 1;
       kick();
     }
     el.addEventListener('pointerenter', point);
     el.addEventListener('pointermove', point);
     el.addEventListener('pointerup', e => {
-      if (e.pointerType === 'touch' || !fineHover.matches) reset();
+      if (navFrame) return;
+      if (e.pointerType === 'touch' || !fineHover.matches) deferReset();
       else if (!dragClick) point(e);
     });
-    el.addEventListener('pointercancel', reset);
+    el.addEventListener('pointercancel', () => { if (!navFrame) reset(); });
     el.addEventListener('pointerleave', e => {
-      if (gesture || e.buttons !== 0) return;
+      if (gesture || navFrame || e.buttons !== 0) return;
       if (e.pointerType === 'touch') reset();
-      else if (tracking) { st.hover = false; st.tAmp = 0; kick(); }
+      else if (tracking.has(el)) { st.hover = false; st.tAmp = 0; kick(); }
     });
 
     if (useBmp !== undefined) ro.observe(el, { box: 'border-box' });
     return {
-      resize, reset,
+      resize, reset, freeze,
       destroy() {
-        if (raf) cancelAnimationFrame(raf);
+        tracking.delete(el);
+        freeze();
         ro.unobserve(el);
         filterEl.remove();
       },
@@ -2021,14 +2190,15 @@ const liquidGlass = (() => {
     });
   }
 
+  function freeze() {
+    for (const el of tracking) surfaces.get(el).freeze();
+  }
   function reset(keep) {
-    for (const [el, surface] of surfaces) {
-      if (!keep || !el.contains(keep)) surface.reset();
-    }
+    for (const el of tracking) if (!keep || !el.contains(keep)) surfaces.get(el).reset();
   }
   fineHover.addEventListener('change', () => reset());
   addEventListener('blur', () => reset());
-  return { sync, reset };
+  return { sync, reset, freeze, suspend: el => surfaces.get(el)?.reset() };
 })();
 
 // ================= 启动：图片解码完成后再开始“虚→实” =================
@@ -2046,8 +2216,8 @@ function revealPage() {
   clearTimeout(revealTimer);
   fitWordmark();
   document.documentElement.classList.add('ready');
+  if (reduceMotion.matches) cardWarmup.start();
   measureTabs();
-  document.fonts?.ready.then(measureTabs);
 }
 // 品牌字的底边跟随复制胶囊的实际位置（各断点下胶囊高度不同），用 offsetTop 不受入场位移影响
 function fitWordmark() {
