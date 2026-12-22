@@ -306,7 +306,7 @@
   const particleFS = `
     precision highp float;
     uniform sampler2D hero, atlas;
-    uniform float lod, camMotion;
+    uniform float lod;
     in vec2 uv;
     in vec2 sceneUV;
     flat in vec2 axis;
@@ -317,8 +317,9 @@
       #ifdef TRAIL
         // light_shafts_0 is RG88. ConvertTextureFormat = .rrrg, R is white.
         float mask = texture(atlas, uv).r;
-        vec2 normal = vec2(1., mask * 2. - 1.);
         float alpha = opacity * mask;
+        if (alpha <= 0.002) discard;
+        vec2 normal = vec2(1., mask * 2. - 1.);
       #else
         // AG from the RGBA8888 normals was repacked to RG. Normal mask
         // and blank albedo are both constant white over all five frames.
@@ -326,13 +327,6 @@
         float alpha = opacity;
       #endif
       vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
-      // Smooth bilateral ocular shield: preserve raindrop alpha & glint while preventing high-contrast lashes/irises from warping
-      vec2 eyeR = vec2(0.6388, 0.5098);
-      vec2 eyeL = vec2(0.3685, 0.5080);
-      vec2 eyeGuardRad = vec2(0.076, 0.106);
-      float dEye = min(length((sceneUV - eyeR) / eyeGuardRad), length((sceneUV - eyeL) / eyeGuardRad));
-      float eyeShield = 1.0 - smoothstep(0.78, 1.48, dEye);
-      offset *= 1.0 - mix(0.78, 0.95, camMotion) * eyeShield;
       // The scene's copybackground samples the clean image, not other droplets.
       // Fix the background LOD so steep changes in refraction don't blur the image.
       color = vec4(gradeHero(sceneUV + offset).rgb, alpha);
@@ -433,7 +427,8 @@
     let camPan = Number(opts.camera?.pan) || 0;
     let camTilt = Number(opts.camera?.tilt) || 0;
     let camZoom = Number(opts.camera?.zoom) || 0;
-    let camMotion = 0, viewDirty = true;
+    let camMotion = 0, rainRate = 1, fadeElapsed = 0, viewDirty = true;
+    let lastBeadTime = -1, lastStreakTime = -1, lastStreakEpoch = -1, lastPulse0 = -1, lastPulse1 = -1;
     let focus = Math.max(0, Math.min(1, Number(opts.focus) || 0)), focusDirty = true;
     let focusOrigin = focus > 0.005 ? performance.now() : 0;
     let nextBurstAt = focusOrigin ? (.95 + Math.random() * .4) : 0, activeBurst = null;
@@ -513,6 +508,7 @@
       trails = Math.ceil(fullTrails * (trailWidth / trailSpan));
       emitter = makeEmitter(drops, 400 * dropWidth / dropSpan);
       elapsed = 0;
+      lastBeadTime = lastStreakTime = lastStreakEpoch = -1;
       gl.useProgram(beads.p);
       gl.uniform2f(beads.u.spawnX, local ? centre : 1897.10767, dropWidth);
       gl.useProgram(streaks.p);
@@ -539,7 +535,6 @@
         if (viewDirty) {
           gl.uniform4fv(u.crop, viewCrop);
           gl.uniform1f(u.lod, viewLod);
-          if (u.camMotion) gl.uniform1f(u.camMotion, camMotion);
         }
         if (focusDirty && u.focus) gl.uniform1f(u.focus, focus);
       }
@@ -626,7 +621,8 @@
       if (!focusOrigin || focus <= .005) return [0, 0];
       const t = (performance.now() - focusOrigin) * .001;
       if (!activeBurst && t >= nextBurstAt) {
-        activeBurst = spawnIrisBurst(t);
+        if (camMotion) nextBurstAt = Math.max(nextBurstAt, t + .24);
+        else activeBurst = spawnIrisBurst(t);
       }
       if (!activeBurst) return [0, 0];
       const dt = t - activeBurst.start;
@@ -671,9 +667,10 @@
       const t = Number(tiltVal) || 0;
       const z = Number(zoomVal) || 0;
       const m = moving ? 1 : 0;
+      camMotion = m;
       if (Math.abs(h - camHero) >= 1e-5 || Math.abs(p - camPan) >= 1e-5 ||
-          Math.abs(t - camTilt) >= 1e-5 || Math.abs(z - camZoom) >= 1e-5 || m !== camMotion) {
-        camHero = h; camPan = p; camTilt = t; camZoom = z; camMotion = m;
+          Math.abs(t - camTilt) >= 1e-5 || Math.abs(z - camZoom) >= 1e-5) {
+        camHero = h; camPan = p; camTilt = t; camZoom = z;
         viewDirty = true;
       }
       applyFocusValue(focusVal);
@@ -686,11 +683,11 @@
       if (shadersReady && !mapsReady && focusDirty) paintBase();
     }
 
-    function paintBase(pulse = evalIrisPulse()) {
+    function paintBase(pulse = evalIrisPulse(), pulseChanged = true) {
       syncView();
       gl.disable(gl.BLEND);
       gl.useProgram(bg.p);
-      if (focus > 0.001 && bg.u.irisPulse) {
+      if (pulseChanged && bg.u.irisPulse) {
         gl.uniform2f(bg.u.irisPulse, pulse[0], pulse[1]);
       }
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -701,17 +698,28 @@
       if (stopped || document.hidden) return;
       opts.beforeFrame?.(now);
       if (stopped || document.hidden) return;
-      if (!dirty && !viewDirty && !focusDirty && now + .5 < waitUntil) {
+      const rawDt = last !== null ? Math.min(.25, Math.max(0, now - last) * .001) : 0;
+      // Smoothly freeze rain simulation during camera transitions, then gently resume after settle
+      const nextRate = camMotion
+        ? Math.max(0, rainRate - rawDt * 20)
+        : Math.min(1, rainRate + rawDt * 5.5);
+      const rainFrozen = nextRate <= 1e-4 && rainRate <= 1e-4;
+      if (!dirty && !viewDirty && !focusDirty && (rainFrozen ? (!fadeIn && !activeBurst) : (now + .5 < waitUntil))) {
+        last = now;
+        rainRate = nextRate;
         raf = requestAnimationFrame(frame);
         return;
       }
       waitUntil = (dirty ? now : Math.max(waitUntil, now - 1)) + frameInterval;
-      if (last !== null) elapsed += Math.min(.25, Math.max(0, now - last) * .001);
       last = now;
+      rainRate = nextRate;
+      const simDt = rawDt * rainRate;
+      elapsed += simDt;
       if (dirty) resize();
       if (fadeIn) {
         // A delayed atlas must not pop thousands of fully refracting drops into view.
-        const p = Math.min(1, elapsed / .32);
+        fadeElapsed += rawDt;
+        const p = Math.min(1, fadeElapsed / .32);
         const gain = p * p * (3 - 2 * p);
         gl.useProgram(beads.p);
         gl.uniform1f(beads.u.strength, gain * dropStrength);
@@ -720,21 +728,35 @@
         fadeIn = p < 1;
       }
       const t = elapsed + 10; // Rain_main.starttime, no pre-roll for the fast layer
-      if (emitter.emit(t)) {
+      if ((simDt > 0 || emitter.count === 0) && emitter.emit(t)) {
         gl.bufferData(gl.ARRAY_BUFFER, emitter.data, gl.STREAM_DRAW);
       }
       const pulse = evalIrisPulse();
-      paintBase(pulse);
+      const pulseChanged = pulse[0] !== lastPulse0 || (pulse[0] > 0 && pulse[1] !== lastPulse1);
+      lastPulse0 = pulse[0];
+      lastPulse1 = pulse[1];
+      paintBase(pulse, pulseChanged);
       gl.enable(gl.BLEND);
       gl.useProgram(beads.p);
-      if (focus > 0.001 && beads.u.irisPulse) gl.uniform2f(beads.u.irisPulse, pulse[0], pulse[1]);
-      gl.uniform1f(beads.u.time, t % 64);
+      if (pulseChanged && beads.u.irisPulse) gl.uniform2f(beads.u.irisPulse, pulse[0], pulse[1]);
+      const beadTime = t % 64;
+      if (beadTime !== lastBeadTime) {
+        lastBeadTime = beadTime;
+        gl.uniform1f(beads.u.time, beadTime);
+      }
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, emitter.count);
       gl.useProgram(streaks.p);
-      if (focus > 0.001 && streaks.u.irisPulse) gl.uniform2f(streaks.u.irisPulse, pulse[0], pulse[1]);
-      const epoch = Math.floor(elapsed / 768);
-      gl.uniform1ui(streaks.u.epoch, epoch * 256);
-      gl.uniform1f(streaks.u.time, elapsed % 768);
+      if (pulseChanged && streaks.u.irisPulse) gl.uniform2f(streaks.u.irisPulse, pulse[0], pulse[1]);
+      const epoch = Math.floor(elapsed / 768) * 256;
+      if (epoch !== lastStreakEpoch) {
+        lastStreakEpoch = epoch;
+        gl.uniform1ui(streaks.u.epoch, epoch);
+      }
+      const streakTime = elapsed % 768;
+      if (streakTime !== lastStreakTime) {
+        lastStreakTime = streakTime;
+        gl.uniform1f(streaks.u.time, streakTime);
+      }
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, trails);
       raf = requestAnimationFrame(frame);
     }

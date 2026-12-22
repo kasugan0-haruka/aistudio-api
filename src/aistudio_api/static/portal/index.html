@@ -377,9 +377,21 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
   font: 400 12.5px/22px "JetBrains Mono", "Cascadia Code", "MiSans", "HarmonyOS Sans SC", "PingFang SC", Consolas, monospace;
   letter-spacing: .02em;
   text-shadow: 0 1px 4px rgb(4 4 14 / .68);
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
+}
+.rp-input:not(:placeholder-shown) {
   -webkit-user-select: text;
   user-select: text;
-  touch-action: manipulation;
+}
+.screens, .sr-only, .redeem-panel, input:placeholder-shown, input::placeholder {
+  -webkit-user-select: none;
+  user-select: none;
+}
+body[data-dragging], body[data-dragging] * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
 }
 .rp-input::placeholder {
   color: rgb(224 231 255 / .48);
@@ -898,7 +910,7 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
 </nav>
 
 
-<script src="/claim/rain.js?v=31"></script>
+<script src="/claim/rain.js?v=32"></script>
 <script defer src="/claim/probe.js?v=2"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
@@ -3135,7 +3147,11 @@ function beginGesture(e) {
       e.target.closest('input, textarea, select, a, [contenteditable], .redeem-panel') ||
       !document.documentElement.classList.contains('ready')) return;
   const mouse = e.pointerType === 'mouse';
-  if (mouse && window.getSelection()?.isCollapsed === false) return;
+  const sel = mouse ? window.getSelection() : null;
+  if (sel && !sel.isCollapsed) {
+    if (String(sel).trim()) return;
+    sel.removeAllRanges();
+  }
   const width = window.innerWidth;
   if (!mouse && (e.clientX < 24 || e.clientX > width - 24)) return;
   const distance = mouse ? Math.max(420, Math.min(width * .34, 580)) : Math.max(200, Math.min(width * .56, 270));
@@ -3187,6 +3203,7 @@ function moveGesture(e) {
     if (Math.hypot(dx, dy) < (g.mouse ? 5 : 8)) return;
     if (Math.abs(dx) < 1.35 * Math.abs(dy)) { g.axis = 'y'; return; }
     g.axis = 'x';
+    window.getSelection()?.removeAllRanges();
     try { g.surface.setPointerCapture(g.id); } catch {}
     takeOver();
     liquidGlass.freeze();
@@ -3195,6 +3212,7 @@ function moveGesture(e) {
     document.body.setAttribute('data-dragging', '');
     // 目标页继续停放，松手前不改写 SVG 或开奖数据。
   }
+  if (e.cancelable) e.preventDefault();
   if (!navFrame && !reduceMotion.matches) {
     scheduleNav(() => {
       cancelNav();
