@@ -1,6 +1,10 @@
 import { request } from './client.ts'
 import type {
   AvailableModelsCatalog,
+  ClearNotes,
+  NoteStatus,
+  PublicNote,
+  PublicNoteInput,
   PublicPool,
   PublicPoolSettings,
   CallAdmissionPauseState,
@@ -59,6 +63,8 @@ function buildQueryString(params: Record<string, string | number | boolean | nul
   return qs ? `?${qs}` : ''
 }
 
+const notesUrl = '/api/distribution/public-pool/notes'
+
 export const distributionApi = {
   getPublicPool: () => request<PublicPool>('/api/distribution/public-pool'),
   savePublicPool: (settings: PublicPoolSettings) => request<PublicPool>('/api/distribution/public-pool', {
@@ -71,9 +77,15 @@ export const distributionApi = {
   clearPublicCredit: (model: string) => request<PublicPool>('/api/distribution/public-pool/clear', {
     method: 'POST', body: JSON.stringify({ model }),
   }),
-  hidePublicNote: (id: number) => request<PublicPool>('/api/distribution/public-pool/notes/' + id, {
-    method: 'DELETE',
-  }),
+  getPublicNotes: (q = '', status: NoteStatus = 'all') =>
+    request<{ items: PublicNote[] }>(notesUrl + buildQueryString({ q, status })),
+  addPublicNote: (note: PublicNoteInput) =>
+    request<PublicNote>(notesUrl, { method: 'POST', body: JSON.stringify(note) }),
+  editPublicNote: (id: number, note: Partial<PublicNoteInput>) =>
+    request<PublicNote>(notesUrl + '/' + id, { method: 'PUT', body: JSON.stringify(note) }),
+  deletePublicNote: (id: number) => request<{ deleted: number }>(notesUrl + '/' + id, { method: 'DELETE' }),
+  clearPublicNotes: (target: ClearNotes) =>
+    request<{ deleted: number }>(notesUrl + '/clear', { method: 'POST', body: JSON.stringify(target) }),
 
   // ─── Identity Groups ───
   async listGroups(): Promise<IdentityGroup[]> {

@@ -297,9 +297,11 @@ def batches(limit):
     now = time.time()
     items = {}
     with db.connect() as conn:
+        # 公共池共用一个来源标记，不能把所有人的历次申领展示为可整批撤回的单次发放。
         rows = conn.execute(
             """SELECT * FROM token_grants WHERE batch_id IN
-            (SELECT batch_id FROM token_grants GROUP BY batch_id ORDER BY MAX(created_at) DESC LIMIT ?)
+            (SELECT batch_id FROM token_grants WHERE source_type<>'public_pool'
+             GROUP BY batch_id ORDER BY MAX(created_at) DESC LIMIT ?)
             ORDER BY created_at DESC""",
             (limit,),
         )

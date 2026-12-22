@@ -649,7 +649,7 @@ async def claim_discord_callback(
     )
     grp = distribution_store.get_group(str(personal_tok.get("group_id") or "default"))
     eff_am = personal_tok.get("allowed_models") or grp["allowed_models"]
-    if enforcer.allows_any_ge_model(eff_am) or uid in public_pool.ge_users(time.time()):
+    if enforcer.allows_any_ge_model(eff_am):
         ge_channel.sync_keys_to_ge()
     redirect.delete_cookie(_COOKIE_STATE, path="/claim")
     _set_claim_cookie(redirect, request, _COOKIE_SESSION, uid, _SESSION_TTL_SECONDS)
@@ -689,7 +689,12 @@ def _claim_action(
 
 def set_claim_error_cookies(request: Request, response: Response) -> None:
     # FastAPI replaces the injected Response on HTTP / validation errors.
-    if request.scope.get("endpoint") in (claim_join_pool, claim_redeem, claim_donate):
+    if request.scope.get("endpoint") in (
+        claim_join_pool,
+        claim_redeem,
+        claim_donate,
+        claim_public_pool,
+    ):
         _device_id(request, response)
         if getattr(request.state, "preauth_consumed", False):
             response.delete_cookie(_COOKIE_PREAUTH, path="/claim")
@@ -714,6 +719,13 @@ async def claim_join_pool(
         "entry": entry,
         "status": build_claim_status(request),
     }
+
+
+@router.post("/public-pool/claim")
+def claim_public_pool(request: Request, response: Response, payload: public_pool.Claim):
+    uid, meta, _ = _claim_action(request, response)
+    public_pool.claim(uid, payload, client_ip=meta.ip)
+    return {"ok": True, "status": build_claim_status(request)}
 
 
 @router.post("/public-pool/donate")

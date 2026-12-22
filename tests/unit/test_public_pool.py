@@ -71,10 +71,119 @@ def gift(n=1, model=C, note=""):
     pool.donate(UID, pool.Donation(amount=n, model=model, note=note))
 
 
+def claim(n=1, model=C, **kwargs):
+    pool.claim(UID, pool.Claim(model=model, amount=n), **kwargs)
+
+
+def test_claim_split_merge_rolling_quota_and_no_redonation(player):
+    now = lottery.quota_day_end(time.time())
+    end = now + 86400
+    early = now + 3600
+    pool.add(pool.Credit(model=C, amount=16, expires_at=None))
+    pool.add(pool.Credit(model=C, amount=2, expires_at=early))
+    claim(1, now_ts=now)
+    claim(3, now_ts=now + 1)
+    grants = db.list_active_grants_for_user(UID, now_ts=now + 1)
+    assert len(grants) == 2
+    assert not issuance.batches(10)["items"]
+    assert all(
+        g["source_type"] == g["source_id"] == "public_pool"
+        and g["batch_id"] == "batch_public_pool"
+        and g["allowed_models"] == [C]
+        for g in grants
+    )
+    assert {g["expires_at"]: g["quota_requests"] for g in grants} == {early: 2, end: 2}
+    assert not pool.snapshot(UID)["donatable"]
+    with pytest.raises(HTTPException, match="可捐额度不足"):
+        gift(note="不能循环捐赠")
+    claim(3, now_ts=now + 2)
+    claim(3, now_ts=now + 3)
+    with pytest.raises(HTTPException) as err:
+        claim(now_ts=now + 599)
+    assert err.value.status_code == 429 and "约 1 秒" in err.value.detail
+    assert balance()["remaining"] == 8
+    assert pool.snapshot(UID, now_ts=now + 600)["claim_quota"] == {
+        "limit": 10,
+        "window_seconds": 600,
+        "used": 9,
+        "remaining": 1,
+        "reset_in_seconds": 1,
+    }
+    claim(now_ts=now + 600)
+    assert pool.snapshot(UID, now_ts=now + 1200)["claim_quota"]["remaining"] == 10
+
+
+def test_claim_after_revocation_uses_new_grant_and_records_ip(player):
+    pool.add(pool.Credit(model=C, amount=4))
+    claim(client_ip="192.0.2.8")
+    (old,) = db.list_active_grants_for_user(UID)
+    assert db.delete_grant(old["id"])
+    claim(3)
+    (new,) = db.list_active_grants_for_user(UID)
+    assert new["id"] != old["id"] and new["quota_requests"] == 3
+    assert pool.snapshot(UID)["claim_quota"]["used"] == 4
+    with db.connect() as conn:
+        assert (
+            conn.execute(
+                "SELECT claim_ip FROM public_claims ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+            == "192.0.2.8"
+        )
+
+
 def balance(model=C):
     return next(
         row for row in pool.snapshot(admin=True)["models"] if row["model"] == model
     )
+
+
+def test_claim_validation_rollback_and_concurrency(player):
+    pool.add(pool.Credit(model=C, amount=2))
+    for invalid in (True, 1.0, 0, 2, 4):
+        with pytest.raises(ValidationError):
+            pool.Claim(model=C, amount=invalid)
+    with pytest.raises(HTTPException, match="剩余额度不足"):
+        claim(3)
+    assert balance()["remaining"] == 2 and not db.list_active_grants_for_user(UID)
+    pool.configure(pool.Settings(enabled=False))
+    with pytest.raises(HTTPException, match="公共池已暂停"):
+        claim()
+    pool.configure(pool.Settings())
+    db.update_unified_token(player, {"unlimited_quota": True})
+    with pytest.raises(HTTPException, match="常驻畅享"):
+        claim()
+    db.update_unified_token(player, {"unlimited_quota": False})
+    pool.add(pool.Credit(model=H, amount=20))
+
+    def attempt(_):
+        try:
+            claim(3, H)
+            return 200
+        except HTTPException as exc:
+            return exc.status_code
+
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        assert sorted(executor.map(attempt, range(5))) == [200, 200, 200, 429, 429]
+    claim()
+    assert balance()["remaining"] == 1 and balance(H)["remaining"] == 11
+    assert pool.snapshot(UID)["claim_quota"]["used"] == 10
+
+
+def test_public_notes_migration_only_once(player):
+    now = time.time()
+    with db.connect() as conn, conn:
+        conn.execute("DELETE FROM admin_settings WHERE name='public_notes_migrated'")
+        conn.execute(
+            "INSERT INTO public_donations VALUES(1,?,?,1,?,'旧留言',?)",
+            (UID, C, now, now + 86400),
+        )
+    db.reset_cache()
+    (note,) = pool.list_notes(q=UID)
+    assert note["content"] == "旧留言" and note["author"] == "<b>玩家</b>"
+    assert note["expires_at"] == now + 86400
+    pool.delete_note(note["id"])
+    db.reset_cache()
+    assert not pool.list_notes()
 
 
 def test_patterns():
@@ -119,6 +228,11 @@ async def test_catalog_and_models(player, monkeypatch):
     assert [i["id"] for i in catalog["items"]] == [C, H, "ge/" + C]
     db.update_unified_token(player, {"allowed_models": [H]})
     pool.add(pool.Credit(model=C + "-假流式-low", amount=1))
+    with pytest.raises(HTTPException):
+        enforcer.check_model_allowed(req(player, "GET"), C)
+    with pytest.raises(HTTPException):
+        acquire(player)
+    claim()
     enforcer.check_model_allowed(req(player, "GET"), C + "-nt")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -137,7 +251,8 @@ async def test_catalog_and_models(player, monkeypatch):
     lease.settle(True)
     assert balance()["used"] == 1
     pool.add(pool.Credit(model="ge/" + C, amount=1))
-    assert UID in pool.ge_users(time.time())
+    assert not enforcer.filter_model_items(req(player, "GET"), [{"id": "ge/" + C}])
+    claim(model="ge/" + C)
     assert enforcer.filter_model_items(
         req(player, "GET"), [{"id": "ge/" + C + "（不支持工具调用）"}]
     )
@@ -154,17 +269,21 @@ def test_admin_expiry_clear_and_faults(player):
     debt = capacity.liabilities(C, [], list(pool.obligations(now)))
     assert debt["outstanding_total"] == debt["public_pool_unspent"] == 4
     assert pool.snapshot(now_ts=now + 60)["models"][0]["remaining"] == 1
-    assert acquire(player, simulate=True).public_batch_id
+    with pytest.raises(HTTPException):
+        acquire(player)
+    assert not players.simulate(db.get_managed_token(player), C)["allowed"]
+    claim()
+    assert acquire(player, simulate=True).grant_id
     simulated = players.simulate(db.get_managed_token(player), C)
     assert (
         simulated["funding_source"] == "public_pool"
-        and simulated["remaining_in_source"] == 4
+        and simulated["remaining_in_source"] == 1
     )
     lease = acquire(player)
     assert balance()["remaining"] == 3
     lease.settle(False)
     lease.settle(True)
-    assert balance()["remaining"] == 4
+    assert balance()["remaining"] == 3
     guard = enforcer.LeaseGuard(acquire(player))
     del guard
     assert balance()["inflight"] == 0
@@ -175,6 +294,9 @@ def test_admin_expiry_clear_and_faults(player):
     assert balance()["remaining"] == 1
     lease.settle(True)
     assert balance()["used"] == 0
+    with pytest.raises(HTTPException):
+        acquire(player)
+    claim()
     lease = acquire(player)
     with pytest.raises(HTTPException):
         acquire(player)
@@ -189,6 +311,7 @@ def test_grant_base_public_order_and_journal(player):
         issuance.Direct(player_identifiers=[UID], quota_requests=1, allowed_models=[C])
     )
     pool.add(pool.Credit(model=C, amount=2))
+    claim()
     grant = acquire(player)
     assert grant.grant_id
     grant.settle(True)
@@ -196,7 +319,7 @@ def test_grant_base_public_order_and_journal(player):
     assert base.funded_by_base
     base.settle(True)
     public = acquire(player, C + "-抗截断:xhigh")
-    assert public.public_batch_id and not public.funded_by_base
+    assert public.grant_id and not public.funded_by_base
     event = {}
     marker = call_journal._current.set({"request_id": "test"})
     try:
@@ -218,13 +341,15 @@ def test_grant_base_public_order_and_journal(player):
 @pytest.mark.parametrize("limit", ["rpm_limit", "max_concurrency"])
 def test_pool_limits(player, model_only, limit):
     for model in (C, H):
-        pool.add(pool.Credit(model=model, amount=5, expires_at=None))
+        pool.add(pool.Credit(model=model, amount=5, expires_at=time.time() + 3600))
+        claim(3, model)
     setting = {limit: 1}
     pool.configure(
         pool.Settings(**({"model_limits": {C: setting}} if model_only else setting))
     )
     now = time.time()
     lease = acquire(player, now_ts=now)
+    assert balance()["inflight"] == pool.snapshot(admin=True)["inflight"] == 1
     with pytest.raises(HTTPException) as err:
         acquire(player, C + "-nt", now_ts=now + 1)
     assert (
@@ -237,6 +362,7 @@ def test_pool_limits(player, model_only, limit):
         with pytest.raises(HTTPException):
             acquire(player, H, now_ts=now + 1)
     lease.settle(False)
+    assert balance()["inflight"] == pool.snapshot(admin=True)["inflight"] == 0
     if limit == "rpm_limit":
         with pytest.raises(HTTPException):
             acquire(player, now_ts=now + 59)
@@ -292,12 +418,13 @@ def test_base_reservations_atomicity_and_note(player):
         gift(note="🌊" * 21)
     assert err.value.status_code == 400
     gift(note="  " + "🌊" * 20 + "\n\r\0 ")
-    note = pool.snapshot()["donations"][0]
-    assert note["note"] == "🌊" * 20 and "discord_id" not in note
-    assert not pool.snapshot(now_ts=note["created_at"] + 86400)["donations"]
+    note = pool.snapshot()["notes"][0]
+    assert note["author"] == "<b>玩家</b>"
+    assert note["content"] == "🌊" * 20 and "discord_id" not in note
+    assert not pool.snapshot(now_ts=note["created_at"] + 86400)["notes"]
     assert not pool.snapshot(now_ts=lottery.quota_day_end(note["created_at"]))["models"]
-    pool.hide_note(note["id"])
-    assert not pool.snapshot()["donations"] and balance()["remaining"] == 1
+    pool.delete_note(note["id"])
+    assert not pool.snapshot()["notes"] and balance()["remaining"] == 1
 
     def attempt(_):
         try:
@@ -321,6 +448,9 @@ def test_donor_guard(player, invalid):
     assert not pool.snapshot(UID)["donatable"]
     with pytest.raises(HTTPException):
         gift()
+    with pytest.raises(HTTPException) as exc:
+        claim()
+    assert exc.value.status_code == (400 if "unlimited_quota" in invalid else 403)
     assert not pool.snapshot()["models"]
 
 
@@ -336,13 +466,22 @@ async def test_claim_donate(player):
         assert result.status_code == 200
         data = result.json()["status"]["public_pool"]
         assert data["donatable"] == [{"model": C, "max": 1}]
-        assert data["donations"][0]["note"] == payload["note"]
+        assert data["notes"][0]["content"] == payload["note"]
         assert (
             await client.post(url, json={**payload, "note": "云" * 21})
         ).status_code == 400
+        response = await client.post(
+            "/claim/public-pool/claim", json={"model": C, "amount": 1}
+        )
+        assert response.status_code == 200
+        assert response.json()["status"]["public_pool"]["claim_quota"]["remaining"] == 9
         db.revoke_verified_user(UID)
         assert (await client.post(url, json=payload)).status_code == 403
-        assert not pool.available_models(enforcer.get_request_policy(req(player)))
+        assert (
+            await client.post(
+                "/claim/public-pool/claim", json={"model": C, "amount": 1}
+            )
+        ).status_code == 403
 
 
 def test_empty_selection_and_deadlines(player):
@@ -412,6 +551,8 @@ def test_exact_scheduled_expiry_and_instant_opening(player):
 async def test_public_failure_cleanup(player):
     pool.add(pool.Credit(model=C, amount=1))
 
+    claim()
+
     async def disconnected():
         yield "data: {}"
         raise ConnectionError
@@ -421,7 +562,8 @@ async def test_public_failure_cleanup(player):
             disconnected(), acquire(player)
         ):
             pass
-    assert balance()["inflight"] == 0 and balance()["remaining"] == 1
+    assert balance()["inflight"] == 0 and balance()["remaining"] == 0
+    assert db.list_active_grants_for_user(UID)[0]["used_requests"] == 0
 
 
 def test_frontend_defaults_and_zero():

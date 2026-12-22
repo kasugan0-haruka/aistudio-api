@@ -511,6 +511,14 @@ async def test_probe_contract_and_binding(monkeypatch):
             "primary_key",
             "key_disabled",
             "pools",
+            "public_pool",
+        }
+        assert set(status.json()["public_pool"]) == {
+            "enabled",
+            "models",
+            "donatable",
+            "claim_quota",
+            "notes",
         }
         assert all(
             s not in status.text for s in ("verified-ua", "8.8.8.8", storage, "did_")

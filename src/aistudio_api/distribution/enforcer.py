@@ -385,6 +385,15 @@ def authenticate_connection(
             else list(grp["allowed_models"])
         )
         active_grants = list(managed.get("active_grants") or [])
+        if getattr(conn, "method", None) == "GET" and any(
+            g.get("source_type") == "public_pool" for g in active_grants
+        ):
+            from . import public_pool
+
+            if not public_pool.limits()["enabled"]:
+                active_grants = [
+                    g for g in active_grants if g.get("source_type") != "public_pool"
+                ]
         effective_am = _union_model_patterns(base_am, active_grants)
         tok_rpm = int(managed["rpm_limit"] or 0)
         grp_rpm = int(grp["rpm_limit"] or 0)
@@ -491,28 +500,11 @@ def _user_has_usable_quota_for_model(
         return False
 
     for g in policy.active_grants:
-        if g.get("is_exhausted"):
-            continue
-        if not matches_model_patterns(g.get("allowed_models"), requested_model):
-            continue
-        g_q = int(g.get("quota_requests") or 0)
-        g_used = int(g.get("used_requests") or 0)
-        g_mq = dict(g.get("model_quotas") or {})
-        g_used_mq = dict(g.get("used_model_quotas") or {})
-
-        if g_q == 0 and not g_mq:
-            continue
-        if g_q > 0 and not g_mq:
-            if g_used < g_q:
-                return True
-        elif g_q == 0 and g_mq:
-            gb = select_model_quota_bucket(g_mq, requested_model)
-            if gb is not None and g_used_mq.get(gb[0], 0) < gb[1]:
-                return True
-        else:
-            gb = select_model_quota_bucket(g_mq, requested_model)
-            if g_used < g_q and (gb is None or g_used_mq.get(gb[0], 0) < gb[1]):
-                return True
+        if (
+            not g.get("is_exhausted")
+            and finite_available(g, requested_model, grant=True)[0]
+        ):
+            return True
 
     if not matches_model_patterns(policy.base_allowed_models, requested_model):
         return False
@@ -537,14 +529,6 @@ def check_model_allowed(request: Request, requested_model: str) -> ResolvedToken
         return policy
     if not policy.is_admin and not policy.is_anonymous and request.method != "GET":
         _enforce_call_admission_not_paused(policy)
-    if policy.account_uid and (
-        request.method == "GET"
-        or not matches_model_patterns(policy.allowed_models, requested_model)
-    ):
-        from . import public_pool
-
-        if base_model_id(requested_model) in public_pool.available_models(policy):
-            return policy
     if policy.account_uid and request.method == "GET":
         if not _user_has_usable_quota_for_model(policy, requested_model):
             raise HTTPException(
@@ -595,16 +579,11 @@ def filter_model_items(
     if policy.is_admin or policy.is_anonymous:
         return items
     if policy.account_uid:
-        from . import public_pool
-
-        public = public_pool.available_models(policy)
         return [
             item
             for item in items
-            if (
-                base_model_id(name := str(item.get("id") or item.get("name") or ""))
-                in public
-                or _user_has_usable_quota_for_model(policy, name)
+            if _user_has_usable_quota_for_model(
+                policy, str(item.get("id") or item.get("name") or "")
             )
         ]
     if not policy.allowed_models or "*" in policy.allowed_models:
@@ -633,7 +612,6 @@ _inflight_by_grant_bucket: dict[tuple[str, str], int] = {}
 _inflight_by_group: dict[str, int] = {}
 _public_rpm: dict[str, deque[float]] = {}
 _public_inflight: dict[str, int] = {}
-_public_by_batch: dict[int, int] = {}
 
 
 def _check_public_limits(model: str, settings: dict, now: float) -> None:
@@ -674,7 +652,6 @@ def reset_enforcer_state() -> None:
         _inflight_by_group.clear()
         _public_rpm.clear()
         _public_inflight.clear()
-        _public_by_batch.clear()
     set_current_request_caller(None)
 
 
@@ -783,7 +760,7 @@ class TokenLease:
     grant_id: str | None = None
     grant_bucket_pattern: str | None = None
     funded_by_base: bool = False
-    public_batch_id: int | None = None
+    funded_by_public: bool = False
     date_key: str = ""
     _active: bool = False
     _released: bool = False
@@ -805,13 +782,10 @@ class TokenLease:
             else:
                 _inflight_by_key.pop(key, None)
 
-            if self.public_batch_id is not None:
+            if self.funded_by_public:
                 for scope in ("*", base_model_id(self.requested_model)):
                     _public_inflight[scope] -= 1
-                _public_by_batch[self.public_batch_id] -= 1
-                if not _public_by_batch[self.public_batch_id]:
-                    del _public_by_batch[self.public_batch_id]
-            elif self.grant_id:
+            if self.grant_id:
                 new_gr = _inflight_by_grant.get(self.grant_id, 1) - 1
                 if new_gr > 0:
                     _inflight_by_grant[self.grant_id] = new_gr
@@ -868,7 +842,6 @@ class TokenLease:
                     date_key=self.date_key or _today_bjt_key(time.time()),
                     grant_id=self.grant_id,
                     grant_bucket_pattern=self.grant_bucket_pattern,
-                    public_batch_id=self.public_batch_id,
                 )
             from . import call_journal
 
@@ -1044,7 +1017,7 @@ def acquire_token_lease(
         selected_grant_bucket: str | None = None
         selected_base_bucket: str | None = None
         funded_by_base = False
-        public_batch_id = None
+        funded_by_public = False
 
         if policy.account_uid:
             if policy.is_managed:
@@ -1077,12 +1050,17 @@ def acquire_token_lease(
 
             active_grants = m_row["active_grants"]
             policy.active_grants = active_grants
+            # 先用常规授权包，再用基础额度，最后才用已申领的公共池额度。
+            public_grant = None
             saw_matching_exhausted_grant = False
             for g in active_grants:
                 if not matches_model_patterns(g["allowed_models"], requested_model):
                     continue
                 available, bucket = finite_available(g, requested_model, grant=True)
                 if available:
+                    if g["source_type"] == "public_pool":
+                        public_grant = public_grant or g
+                        continue
                     selected_grant = g
                     selected_grant_bucket = bucket
                     break
@@ -1124,13 +1102,7 @@ def acquire_token_lease(
                     )
                     funded_by_base = True
                 except HTTPException as exc:
-                    from . import public_pool
-
-                    model = base_model_id(requested_model)
-                    public_batch_id, limits = public_pool.select_batch(
-                        policy, model, now
-                    )
-                    if public_batch_id is None:
+                    if not public_grant:
                         if (
                             exc.status_code == 429
                             and not simulate
@@ -1140,24 +1112,34 @@ def acquire_token_lease(
                         ):
                             call_journal.personal_quota()
                         raise
-                    _check_public_limits(model, limits, now)
-                eff_conc = _combine_positive_limit(
-                    policy.token_max_concurrency, policy.group_max_concurrency
-                )
-                eff_rpm = _combine_positive_limit(
-                    policy.token_rpm_limit, policy.group_rpm_limit
-                )
-            else:
-                eff_conc = _combine_positive_limit(
-                    policy.token_max_concurrency,
-                    policy.group_max_concurrency,
-                    int(selected_grant["max_concurrency"] or 0),
-                )
-                eff_rpm = _combine_positive_limit(
-                    policy.token_rpm_limit,
-                    policy.group_rpm_limit,
-                    int(selected_grant["rpm_limit"] or 0),
-                )
+                    selected_grant = public_grant
+
+            if selected_grant and selected_grant["source_type"] == "public_pool":
+                from . import public_pool
+
+                limits = public_pool.limits()
+                if not limits["enabled"]:
+                    raise HTTPException(
+                        403,
+                        {
+                            "message": "公共池已暂停",
+                            "code": "public_pool_paused",
+                            "type": "permission_error",
+                        },
+                    )
+                _check_public_limits(base_model_id(requested_model), limits, now)
+                funded_by_public = True
+
+            eff_conc = _combine_positive_limit(
+                policy.token_max_concurrency,
+                policy.group_max_concurrency,
+                int(selected_grant["max_concurrency"] or 0) if selected_grant else 0,
+            )
+            eff_rpm = _combine_positive_limit(
+                policy.token_rpm_limit,
+                policy.group_rpm_limit,
+                int(selected_grant["rpm_limit"] or 0) if selected_grant else 0,
+            )
         else:
             if not matches_model_patterns(policy.allowed_models, requested_model):
                 raise HTTPException(
@@ -1223,21 +1205,18 @@ def acquire_token_lease(
                 grant_id=selected_grant["id"] if selected_grant else None,
                 grant_bucket_pattern=selected_grant_bucket,
                 funded_by_base=funded_by_base,
-                public_batch_id=public_batch_id,
+                funded_by_public=funded_by_public,
                 _released=True,
                 _settled=True,
             )
 
         _inflight_by_key[key] = inflight_key + 1
         grant_id_val: str | None = None
-        if public_batch_id is not None:
+        if funded_by_public:
             for scope in ("*", base_model_id(requested_model)):
                 _public_rpm[scope].append(now)
                 _public_inflight[scope] = _public_inflight.get(scope, 0) + 1
-            _public_by_batch[public_batch_id] = (
-                _public_by_batch.get(public_batch_id, 0) + 1
-            )
-        elif selected_grant is not None:
+        if selected_grant is not None:
             grant_id_val = str(selected_grant["id"])
             _inflight_by_grant[grant_id_val] = (
                 _inflight_by_grant.get(grant_id_val, 0) + 1
@@ -1265,7 +1244,7 @@ def acquire_token_lease(
             grant_id=grant_id_val,
             grant_bucket_pattern=selected_grant_bucket,
             funded_by_base=funded_by_base,
-            public_batch_id=public_batch_id,
+            funded_by_public=funded_by_public,
             date_key=date_key,
             _active=True,
             _settled=False,

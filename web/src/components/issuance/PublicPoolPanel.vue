@@ -5,10 +5,11 @@ import type { AvailableModelsCatalog, PublicPool, PublicPoolSettings } from '@/t
 import { usePolling } from '@/composables/usePolling.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useToastStore } from '@/stores/toast.ts'
-import { beijingDatetimeLocalToIso, buildBeijingQuickPreset, formatBeijingTime } from '@/utils/beijingTime.ts'
+import { beijingDatetimeLocalToIso, buildBeijingQuickPreset } from '@/utils/beijingTime.ts'
 import { baseModels } from '@/utils/distributionModels.ts'
 import Button from '@/components/ui/Button.vue'
 import IssuancePreviewCard from './IssuancePreviewCard.vue'
+import PublicNotesPanel from './PublicNotesPanel.vue'
 
 const props = defineProps<{ catalog: AvailableModelsCatalog | null }>()
 const model = defineModel<string>({ required: true })
@@ -88,7 +89,7 @@ function add() {
 }
 
 async function clear(name: string) {
-  if (await confirm({ title: '清零未用次数', message: '确认撤回 ' + name + ' 的全部未用次数？已放行请求仍可完成。', variant: 'danger' })) {
+  if (await confirm({ title: '清零待领次数', message: '确认撤回 ' + name + ' 的全部待领次数？已领取的个人额度不受影响。', variant: 'danger' })) {
     await perform(() => api.clearPublicCredit(name), '已清零未用额度')
   }
 }
@@ -190,7 +191,7 @@ async function clear(name: string) {
         <div class="overflow-x-auto">
           <table class="w-full text-left whitespace-nowrap tabular-nums">
             <thead>
-              <tr><th>基础模型</th><th>可用</th><th>已用</th><th>在途</th><th>RPM</th><th>并发</th><th /></tr>
+              <tr><th>基础模型</th><th>待领</th><th>已领</th><th>在途</th><th>RPM</th><th>并发</th><th /></tr>
             </thead>
             <tbody>
               <tr
@@ -244,42 +245,6 @@ async function clear(name: string) {
           保存设置
         </Button>
       </form>
-
-      <section class="panel">
-        <h3>本额度日捐赠流水与近期留言</h3>
-        <p
-          v-if="!pool?.donations.length"
-          class="mt-4 text-gray-500"
-        >
-          本额度日还没有捐赠
-        </p>
-        <div
-          v-for="entry in pool?.donations"
-          :key="entry.id"
-          class="mt-3 pt-3 border-t border-gray-100 flex items-center gap-3"
-        >
-          <div class="flex-1 min-w-0 break-words">
-            <span
-              v-if="entry.previous_day"
-              class="text-gray-500"
-            >上个额度日留言 · </span>
-            <span class="font-semibold">{{ entry.donor }}</span> · {{ entry.model }} × {{ entry.amount }}
-            <span class="ml-2 text-gray-400">{{ formatBeijingTime(entry.created_at) }}</span>
-            <p class="mt-1">
-              {{ entry.note }}
-            </p>
-          </div>
-          <button
-            v-if="entry.note"
-            type="button"
-            class="text-rose-600"
-            :disabled="busy"
-            @click="perform(() => api.hidePublicNote(entry.id), '留言已清除')"
-          >
-            清除留言
-          </button>
-        </div>
-      </section>
     </div>
     <div class="xl:col-span-5">
       <IssuancePreviewCard
@@ -287,6 +252,10 @@ async function clear(name: string) {
         context-label="添额后公共池将计入已发未用额度"
       />
     </div>
+    <PublicNotesPanel
+      class="panel xl:col-span-12"
+      :models="names"
+    />
   </div>
 </template>
 

@@ -192,8 +192,9 @@ def settle(lease, success):
         return
     e["_success"] = success
     if success and lease.policy.track_usage and lease.policy.key:
-        if lease.public_batch_id is not None:
+        if lease.funded_by_public:
             e.update(
+                grant_id=lease.grant_id,
                 settlement_delta=-1,
                 settlement_status="charged_public_pool",
                 settlement_label="-1 公共池",

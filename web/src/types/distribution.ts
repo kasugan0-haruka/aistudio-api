@@ -1095,5 +1095,22 @@ export interface PublicPoolSettings extends PoolLimits {
 export interface PublicPool extends PublicPoolSettings {
   inflight: number
   models: { model: string; remaining: number; used: number; total: number; inflight: number }[]
-  donations: { previous_day: boolean; id: number; donor: string; amount: number; model: string; note: string; created_at: number }[]
+}
+
+export type NoteStatus = 'all' | 'active' | 'expired'
+export type ClearNotes = { ids: number[] } | { scope: NoteStatus }
+
+export interface PublicNoteInput {
+  content: string
+  author?: string
+  model?: string
+  amount?: number
+  expires_at?: number | null
+}
+
+export interface PublicNote extends Required<PublicNoteInput> {
+  id: number
+  discord_id: string | null
+  created_at: number
+  updated_at: number
 }

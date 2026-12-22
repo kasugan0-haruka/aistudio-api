@@ -148,7 +148,7 @@ def _collect_ge_eligible_keys(now_ts: float | None = None) -> list[dict[str, Any
     now = time.time() if now_ts is None else now_ts
     from . import public_pool
 
-    public_users = public_pool.ge_users(now)
+    public_enabled = public_pool.limits()["enabled"]
     eligible: list[dict[str, Any]] = []
     seen: set[str] = set()
 
@@ -191,6 +191,7 @@ def _collect_ge_eligible_keys(now_ts: float | None = None) -> list[dict[str, Any
                 g
                 for g in (tok.get("active_grants") or [])
                 if (g.get("expires_at") is None or float(g["expires_at"]) > now)
+                and (public_enabled or g.get("source_type") != "public_pool")
                 and not g.get("is_exhausted")
                 and allows_any_ge_model(g.get("allowed_models"))
                 and _has_available_ge_quota(
@@ -201,8 +202,6 @@ def _collect_ge_eligible_keys(now_ts: float | None = None) -> list[dict[str, Any
                     used_model_quotas=dict(g.get("used_model_quotas") or {}),
                 )
             ]
-            if tok.get("source") == "user" and tok.get("discord_id") in public_users:
-                base_ge_ok = True
             if not base_ge_ok and not ge_grants:
                 continue
 

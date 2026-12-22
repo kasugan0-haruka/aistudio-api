@@ -324,18 +324,6 @@ def simulate(token, model):
             explanation="❌ " + detail.get("message", "调用被拒绝"),
         )
         return result
-    if lease.public_batch_id is not None:
-        from . import public_pool
-
-        count = public_pool.remaining(result["base_model"])
-        result.update(
-            allowed=True,
-            reason_code="OK",
-            funding_source="public_pool",
-            remaining_in_source=count,
-            explanation=f"✅ 个人可用额度不足，将扣减公共池（当前剩余 {count} 次）",
-        )
-        return result
     source = next(
         (g for g in lease.policy.active_grants if g["id"] == lease.grant_id), token
     )
@@ -347,6 +335,8 @@ def simulate(token, model):
         )
     title = source.get("title")
     label = f"活动包「{title}」" if lease.grant_id else "常驻额度"
+    if lease.funded_by_public:
+        label = "已领公共池额度"
     expires = source["expires_at"]
     expiry = (
         datetime.fromtimestamp(expires, journal.BJT).strftime("%Y-%m-%d %H:%M 到期")
@@ -359,7 +349,11 @@ def simulate(token, model):
         reason_code="OK",
         grant_id=lease.grant_id,
         grant_title=title,
-        funding_source="grant" if lease.grant_id else "base",
+        funding_source="public_pool"
+        if lease.funded_by_public
+        else "grant"
+        if lease.grant_id
+        else "base",
         remaining_in_source=count,
         explanation=f"✅ 可正常调用，将优先扣减{label}（当前{left}，{expiry}）",
     )

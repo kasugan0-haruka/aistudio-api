@@ -328,10 +328,29 @@ def clear_public_credit(req: public_pool.Clear):
     return get_public_pool()
 
 
-@router.delete("/public-pool/notes/{identifier}")
-def remove_public_note(identifier: int):
-    public_pool.hide_note(identifier)
-    return get_public_pool()
+@router.get("/public-pool/notes")
+def get_public_notes(q: str = "", status: public_pool.NoteStatus = "all"):
+    return {"items": public_pool.list_notes(q, status)}
+
+
+@router.post("/public-pool/notes")
+def add_public_note(req: public_pool.NoteCreate):
+    return public_pool.save_note(req)
+
+
+@router.post("/public-pool/notes/clear")
+def clear_public_notes(req: public_pool.ClearNotes):
+    return public_pool.clear_notes(req)
+
+
+@router.put("/public-pool/notes/{note_id}")
+def edit_public_note(note_id: int, req: public_pool.NoteEdit):
+    return public_pool.save_note(req, note_id)
+
+
+@router.delete("/public-pool/notes/{note_id}")
+def remove_public_note(note_id: int):
+    return public_pool.delete_note(note_id)
 
 
 # ─── Custom Scheduled & Instant Lottery Pools CRUD (Starts 100% Empty!) ───

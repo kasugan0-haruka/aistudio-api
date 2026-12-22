@@ -111,6 +111,27 @@ CREATE TABLE IF NOT EXISTS public_donations (
     note TEXT NOT NULL, note_expires_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS donations_time ON public_donations(created_at);
+CREATE TABLE IF NOT EXISTS public_claims (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    discord_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK(amount IN (1, 3)),
+    claim_ip TEXT NOT NULL DEFAULT '',
+    claimed_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_public_claims_user_time ON public_claims(discord_id, claimed_at);
+CREATE TABLE IF NOT EXISTS public_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    discord_id TEXT,
+    author TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    amount INTEGER NOT NULL DEFAULT 0,
+    content TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_public_notes_expires ON public_notes(expires_at, created_at DESC);
 CREATE TABLE IF NOT EXISTS public_batches (
     id INTEGER PRIMARY KEY, model TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount>0),
     used INTEGER NOT NULL DEFAULT 0 CHECK(used BETWEEN 0 AND amount),
@@ -763,6 +784,17 @@ class DistributionStore:
                 ("default", "默认分组", "默认全局准入分组", now, now),
             )
             self._import_legacy_verified_users(conn)
+            if conn.execute(
+                "INSERT OR IGNORE INTO admin_settings VALUES('public_notes_migrated','true')"
+            ).rowcount:
+                conn.execute(
+                    """INSERT INTO public_notes(discord_id,author,model,amount,content,created_at,expires_at,updated_at)
+                       SELECT d.discord_id,COALESCE(NULLIF(u.display_name,''),NULLIF(u.username,''),'匿名玩家'),
+                              d.model,d.amount,d.note,d.created_at,d.note_expires_at,d.created_at
+                       FROM public_donations d LEFT JOIN verified_users u ON u.discord_id=d.discord_id
+                       WHERE d.note<>''"""
+                )
+                conn.execute("UPDATE public_donations SET note='' WHERE note<>''")
             self._provision_personal_tokens_in_conn(conn, now=now)
 
         from .evidence.schema import migrate
@@ -1428,21 +1460,13 @@ class DistributionStore:
         date_key: str,
         grant_id: str | None = None,
         grant_bucket_pattern: str | None = None,
-        public_batch_id: int | None = None,
     ) -> None:
         """仅在请求真实成功时扣减 1 次配额（无故障计费落盘）。"""
         now = time.time()
         with self.connect(create=True) as conn:
             assert conn is not None
             with conn:
-                if public_batch_id is not None:
-                    # 已准入的请求即使跨过到期或清零时刻，也只结算原批次。
-                    if not conn.execute(
-                        "UPDATE public_batches SET used=used+1 WHERE id=? AND used<amount",
-                        (public_batch_id,),
-                    ).rowcount:
-                        raise RuntimeError("公共池预占批次异常")
-                elif grant_id:
+                if grant_id:
                     g_row = conn.execute(
                         "SELECT used_requests, used_model_quotas_json FROM token_grants WHERE id=?",
                         (grant_id,),

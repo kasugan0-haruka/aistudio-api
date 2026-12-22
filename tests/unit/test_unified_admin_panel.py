@@ -1301,6 +1301,71 @@ async def test_call_admission_pause_custom_message(panel):
 
 
 @pytest.mark.asyncio
+async def test_public_notes_library(panel):
+    url = API + "/public-pool/notes"
+    async with panel as client:
+
+        async def add(text, **kwargs):
+            res = await client.post(url, json={"content": text, **kwargs})
+            assert res.status_code == 200
+            return res.json()
+
+        async def notes(**query):
+            return (await client.get(url, params=query)).json()["items"]
+
+        for content in ("\n ", "云" * 21):
+            assert (
+                await client.post(url, json={"content": content})
+            ).status_code == 400
+        first = await add("早\n安")
+        assert first["content"] == "早安" and first["author"] == "公益站寄语"
+        assert first["expires_at"] - first["created_at"] == pytest.approx(86400, abs=1)
+        path = f"{url}/{first['id']}"
+        edited = await client.put(
+            path,
+            json={
+                "author": "小明",
+                "model": CARBON,
+                "amount": 3,
+                "content": "晚安",
+                "expires_at": None,
+            },
+        )
+        assert edited.json()["expires_at"] is None
+        for term in ("小明", "晚安", CARBON.upper()):
+            assert [row["id"] for row in await notes(q=term, status="active")] == [
+                first["id"]
+            ]
+        assert not await notes(q="早安")
+        assert (await client.put(path, json={"expires_at": 1})).json()[
+            "content"
+        ] == "晚安"
+        assert not await notes(status="active")
+        assert len(await notes(status="expired")) == 1
+        assert (await client.delete(path)).status_code == 200
+        assert (await client.delete(path)).status_code == 404
+        ids = [(await add(text))["id"] for text in ("一", "二")]
+        await add("长期", expires_at=None)
+        await add("过期", expires_at=1)
+        for invalid in ({}, {"ids": []}, {"ids": ids, "scope": "all"}):
+            assert (await client.post(url + "/clear", json=invalid)).status_code == 400
+        for body, count in [
+            ({"ids": ids}, 2),
+            ({"scope": "expired"}, 1),
+            ({"scope": "active"}, 1),
+        ]:
+            assert (await client.post(url + "/clear", json=body)).json()[
+                "deleted"
+            ] == count
+        await add("甲")
+        await add("乙", expires_at=1)
+        assert (await client.post(url + "/clear", json={"scope": "all"})).json()[
+            "deleted"
+        ] == 2
+        assert not await notes()
+
+
+@pytest.mark.asyncio
 async def test_public_pool_admin_and_capacity(panel, monkeypatch):
     monkeypatch.setattr(capacity, "account_stats", lambda state: {})
     monkeypatch.setattr(capacity, "_ge_admin", lambda: None)
