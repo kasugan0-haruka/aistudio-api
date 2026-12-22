@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 from .enforcer import allows_any_ge_model
+from .evidence import query
 from .store import (
     _ensure_user_personal_token_in_tx,
     _json_int_dict,
@@ -88,7 +89,9 @@ def update_lottery_settings(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         hours = float(raw_hours)
     except (TypeError, ValueError) as exc:
-        raise ValueError("history_hide_after_hours 必须是 0 到 87600 之间的数字") from exc
+        raise ValueError(
+            "history_hide_after_hours 必须是 0 到 87600 之间的数字"
+        ) from exc
     if not math.isfinite(hours) or hours < 0.0 or hours > 87600.0:
         raise ValueError("history_hide_after_hours 必须在 0 到 87600 小时之间")
     value = {"history_hide_after_hours": round(hours, 4)}
@@ -661,7 +664,9 @@ def set_pool_visibility(
                 )
                 new_flag = 0 if expired_auto else None
         else:
-            raise ValueError("请提供布尔值 hidden 或 visibility ('auto' / 'hidden' / 'visible')")
+            raise ValueError(
+                "请提供布尔值 hidden 或 visibility ('auto' / 'hidden' / 'visible')"
+            )
 
         with conn:
             conn.execute(
@@ -767,6 +772,19 @@ def get_pool_detail(
 ) -> dict[str, Any] | None:
     now = time.time() if now_ts is None else now_ts
     tick_lottery_scheduler(now_ts=now)
+    detail = _pool_detail(pool_id, now)
+    if detail:
+        entries = detail["entries"]
+        try:
+            query.pool_peers(entries)
+        except Exception:
+            logger.exception("读取奖池关联失败")
+            for entry in entries:
+                entry["pool_evidence_peers"] = []
+    return detail
+
+
+def _pool_detail(pool_id: str, now: float) -> dict[str, Any] | None:
     pid = (pool_id or "").strip()
     if not pid:
         return None
@@ -944,10 +962,10 @@ def execute_scheduled_draw(
                 return pool
             if pool["status"] == "drawn":
                 conn.commit()
-                return get_pool_detail(pid, now_ts=now)
+                return _pool_detail(pid, now)
             if not force and float(pool["draw_at"]) > now:
                 conn.commit()
-                return get_pool_detail(pid, now_ts=now)
+                return _pool_detail(pid, now)
 
             if pool["mode"] == "instant":
                 conn.execute(
@@ -955,7 +973,7 @@ def execute_scheduled_draw(
                     (now, now, pid),
                 )
                 conn.commit()
-                return get_pool_detail(pid, now_ts=now)
+                return _pool_detail(pid, now)
 
             already_won_count = int(
                 conn.execute(
@@ -1015,7 +1033,7 @@ def execute_scheduled_draw(
         from . import ge_channel
 
         ge_channel.sync_keys_to_ge()
-    return get_pool_detail(pid, now_ts=now)
+    return _pool_detail(pid, now)
 
 
 def draw_pool_now(

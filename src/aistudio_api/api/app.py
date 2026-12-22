@@ -53,6 +53,7 @@ from .middlewares import (
 from .routes_accounts import router as accounts_router
 from .routes_claim import router as claim_router, set_claim_error_cookies
 from .routes_distribution import router as distribution_router
+from .routes_evidence import public as evidence_public
 from .routes_gemini import router as gemini_router
 from .routes_live import router as live_router
 from .routes_models import router as models_router
@@ -144,6 +145,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="AI Studio API", lifespan=lifespan)
 app.include_router(system_public_router)
 app.include_router(claim_router)
+app.include_router(evidence_public)
 app.include_router(system_protected_router, dependencies=[Depends(require_web_auth)])
 app.include_router(distribution_router, dependencies=[Depends(require_web_auth)])
 app.include_router(
@@ -239,7 +241,6 @@ async def validation_exception_handler(
     return response
 
 
-app.add_middleware(call_journal.JournalMiddleware)
 app.middleware("http")(logging_and_dump_middleware)
 
 
@@ -266,6 +267,8 @@ async def spa_navigation_middleware(request: Request, call_next):
 
 
 app.middleware("http")(extension_cors_middleware)
+# Observe the real downstream send, outside BaseHTTPMiddleware's intermediate queues.
+app.add_middleware(call_journal.JournalMiddleware)
 
 
 @app.get("/")

@@ -210,6 +210,7 @@ def _record_openai_failure(
             "model_not_allowed",
             "token_quota_exhausted",
             "token_rate_limited",
+            "calls_temporarily_paused",
         ):
             return
         empty = is_empty_output_error(exc)

@@ -1203,3 +1203,98 @@ async def test_lottery_history_auto_and_manual_visibility_control(panel):
         assert upd_cfg.status_code == 200
         assert upd_cfg.json() == {"history_hide_after_hours": 1.0}
         assert (await c.get("/claim/status")).json()["pools"] == []
+
+
+@pytest.mark.asyncio
+async def test_call_admission_pause_custom_message(panel):
+    async with panel as c:
+        await c.post(DIRECT, json={**REWARD, "player_identifiers": [USER]})
+        ukey = key_for(USER)
+
+        init_state = (await c.get(API + "/calls/pause")).json()
+        assert init_state["paused"] is False
+
+        custom_msg = "服务器正在维护升级，大约 10 分钟后恢复哦～"
+        paused_res = await c.put(
+            API + "/calls/pause",
+            json={"paused": True, "message": custom_msg},
+        )
+        assert paused_res.status_code == 200
+        assert paused_res.json()["paused"] is True
+        assert paused_res.json()["message"] == custom_msg
+
+        # 1. OpenAI /v1/chat/completions 被 503 拒绝并返回自定义文字，不扣额度、不写失败槽
+        r_oai = await c.post(
+            "/v1/chat/completions",
+            headers=auth(ukey),
+            json={
+                "model": CARBON,
+                "messages": [{"role": "user", "content": "测试暂停拦截"}],
+            },
+        )
+        assert r_oai.status_code == 503
+        err_oai = r_oai.json()["error"]
+        assert err_oai["message"] == custom_msg
+        assert err_oai["code"] == "calls_temporarily_paused"
+
+        # 2. Gemini 原生 :generateContent 同样返回 503 与自定义文字
+        r_gem = await c.post(
+            f"/v1beta/models/{CARBON}:generateContent",
+            headers=auth(ukey),
+            json={"contents": [{"role": "user", "parts": [{"text": "测试暂停"}]}]},
+        )
+        assert r_gem.status_code == 503
+        assert r_gem.json()["error"]["message"] == custom_msg
+
+        # 3. GET /v1/models 列表刷新与后台 simulate 诊断不受影响，管理员主密钥亦不受限
+        assert (await c.get("/v1/models", headers=auth(ukey))).status_code == 200
+        sim = (
+            await c.post(f"{API}/players/{USER}/simulate", json={"model": CARBON})
+        ).json()
+        assert sim["allowed"] is True and sim["remaining_in_source"] == 5
+        admin_lease = enforcer.acquire_token_lease(
+            players.request_as({"key": "test-admin"}, "POST"), CARBON
+        )
+        assert admin_lease.policy.is_admin is True
+
+        # 4. /calls 返回当前暂停状态且记录为 0 暂停接单 (rejected)，不产生上游失败槽
+        calls_data = (await c.get(API + "/calls")).json()
+        assert calls_data["admission_pause"]["paused"] is True
+        assert calls_data["admission_pause"]["message"] == custom_msg
+        latest_call = calls_data["items"][0]
+        assert latest_call["status"] == "rejected"
+        assert latest_call["http_status"] == 503
+        assert latest_call["settlement_status"] == "free_paused"
+        assert latest_call["settlement_label"] == "0 暂停接单"
+        assert latest_call["settlement_delta"] == 0
+        assert latest_call["attempt_count"] == 0
+        pdetail = (await c.get(f"{API}/players/{USER}")).json()
+        assert pdetail["failure_slots"] == []
+        assert pdetail["grants"][0]["used_requests"] == 0
+
+        # 5. Overview 顶部告警提示已暂停
+        ov = (await c.get(API + "/overview")).json()
+        assert any(a["code"] == "calls_paused" for a in ov["alerts"])
+
+        # 6. 热更新文案与恢复接单
+        updated_msg = "维护延长 5 分钟，马上好啦！"
+        await c.put(API + "/calls/pause", json={"paused": True, "message": updated_msg})
+        r_oai2 = await c.post(
+            "/v1/chat/completions",
+            headers=auth(ukey),
+            json={"model": CARBON, "messages": [{"role": "user", "content": "再试"}]},
+        )
+        assert r_oai2.status_code == 503
+        assert r_oai2.json()["error"]["message"] == updated_msg
+
+        resumed = (
+            await c.put(
+                API + "/calls/pause", json={"paused": False, "message": updated_msg}
+            )
+        ).json()
+        assert resumed["paused"] is False
+        assert resumed["message"] == updated_msg
+        user_lease = enforcer.acquire_token_lease(
+            players.request_as({"key": ukey}, "POST"), CARBON
+        )
+        user_lease.release()

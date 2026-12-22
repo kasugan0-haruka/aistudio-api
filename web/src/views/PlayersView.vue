@@ -30,6 +30,7 @@ import FootprintIp from '@/components/players/FootprintIp.vue'
 import Modal from '@/components/ui/Modal.vue'
 import ModelSelectorField from '@/components/distribution/ModelSelectorField.vue'
 import ModelQuotaBucketsField from '@/components/distribution/ModelQuotaBucketsField.vue'
+import RelationBadges from '@/components/players/RelationBadges.vue'
 import PlayerDrawer from '@/components/players/PlayerDrawer.vue'
 import {
   Check,
@@ -63,9 +64,10 @@ const activeSubView = ref<SubView>('players')
 
 // ─── 主视图：统一账号账本 ───
 const players = ref<PlayerListItem[]>([])
+const selected = ref<string[]>([])
 const playersTotal = ref(0)
 const playersLoading = ref(false)
-const playerQuery = ref(String(route.query.q || ''))
+const playerQuery = ref(privacyStore.screenshotMode ? '' : String(route.query.q || ''))
 const playerFilter = ref<PlayerListFilter>('all')
 const pageSize = 100
 const currentPage = ref(1)
@@ -81,13 +83,23 @@ const filterOptions: Array<{ key: PlayerListFilter; label: string }> = [
   { key: 'has_quota', label: '有可用额度' },
   { key: 'exhausted', label: '额度已耗尽' },
   { key: 'recent_error', label: '近期报错' },
-  { key: 'shared_ip', label: '同 IP / 同设备' },
+  { key: 'strong', label: '🔴 强关联' },
+  { key: 'suspected', label: '🟠 疑似关联' },
+  { key: 'pending_review', label: '待复核' },
+  { key: 'shared_ip', label: '历史足迹重叠' },
   { key: 'disabled', label: '已停用' },
 ]
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 
+function compareSelected() {
+  const pair = { left: selected.value[0], right: selected.value[1] }
+  void router.push({ name: 'player-compare', ...(privacyStore.screenshotMode ? { state: pair } : { query: pair }) })
+}
+
+let seq = 0
 async function fetchPlayers() {
+  const current = ++seq
   playersLoading.value = true
   try {
     const res = await distributionApi.listPlayers({
@@ -96,22 +108,24 @@ async function fetchPlayers() {
       limit: pageSize,
       offset: (currentPage.value - 1) * pageSize,
     })
+    if (current !== seq) return
     players.value = res.items || []
     playersTotal.value = res.total || 0
   } catch (err: unknown) {
-    toast.error(err instanceof Error ? err.message : '加载玩家账本失败')
+    if (current === seq) toast.error(err instanceof Error ? err.message : '加载玩家账本失败')
   } finally {
-    playersLoading.value = false
+    if (current === seq) playersLoading.value = false
   }
 }
 
 watch(playerQuery, () => {
+  seq++
   clearTimeout(searchTimer)
   searchTimer = setTimeout(() => {
     currentPage.value = 1
     void fetchPlayers()
-  }, 250)
-})
+  }, privacyStore.screenshotMode ? 0 : 250)
+}, { flush: 'sync' })
 
 function selectFilter(f: PlayerListFilter) {
   playerFilter.value = f
@@ -138,6 +152,8 @@ const busyGrantId = ref<string | null>(null)
 
 watch(() => privacyStore.screenshotMode, (masked) => {
   if (masked) {
+    playerQuery.value = ''
+    if (route.query.q || route.query.inspect) void router.replace({ name: 'players' })
     revealedKeys.value.clear()
     tokenModalOpen.value = false
   }
@@ -199,6 +215,9 @@ onMounted(() => {
     drawerPlayerId.value = route.query.inspect
     drawerAutoGrant.value = false
     drawerOpen.value = true
+  }
+  if (privacyStore.screenshotMode && (route.query.q || route.query.inspect)) {
+    void router.replace({ name: 'players' })
   }
   window.addEventListener('asp:global-refresh', onGlobalRefresh)
 })
@@ -481,7 +500,7 @@ async function handleDeleteToken(tok: UnifiedToken) {
   if (tok.source === 'user') return
   const ok = await confirm({
     title: '删除凭据',
-    message: `确定吊销并删除凭据「${privacyStore.maskPlayerName(tok.name, tok.discord_id)}」吗？`,
+    message: `确定吊销并删除凭据「${privacyStore.maskPlayerName(tok.name, tok.discord_id || tok.player_id)}」吗？`,
     confirmText: '确认删除',
     variant: 'danger',
   })
@@ -489,6 +508,7 @@ async function handleDeleteToken(tok: UnifiedToken) {
   busyKey.value = tok.player_id
   try {
     await distributionApi.deleteAccount(tok.player_id)
+    selected.value = selected.value.filter(id => id !== tok.player_id)
     tokenModalOpen.value = false
     toast.success('已删除账号')
     await fetchPlayers()
@@ -597,7 +617,6 @@ function toggleKeyReveal(key: string) {
             {{ groups.length }}
           </span>
         </button>
-
       </div>
     </div>
 
@@ -612,12 +631,13 @@ function toggleKeyReveal(key: string) {
             <Search class="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               v-model="playerQuery"
-              :type="privacyStore.screenshotMode ? 'password' : 'search'"
+              type="search"
+              :disabled="privacyStore.screenshotMode"
               autocomplete="off"
               autocorrect="off"
               autocapitalize="none"
               spellcheck="false"
-              placeholder="搜昵称、账号 ID、历史 IP、国家码、设备 ID、Key 尾号或分组…"
+              placeholder="搜昵称、UID、Key、国内直连 IP、省市运营商、显卡或扩展名…"
               class="w-full pl-9 pr-3 py-1.5 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500"
             >
           </div>
@@ -641,10 +661,35 @@ function toggleKeyReveal(key: string) {
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <Button variant="primary" size="sm" :disabled="privacyStore.screenshotMode" @click="openCreateTokenModal">
+          <Button
+            variant="secondary"
+            size="sm"
+            :disabled="selected.length !== 2"
+            @click="compareSelected"
+          >
+            1v1 并排比对 · {{ selected.length }}/2
+          </Button>
+          <button
+            v-if="selected.length"
+            class="text-xs text-gray-500 underline"
+            @click="selected = []"
+          >
+            清空选择
+          </button>
+          <Button
+            variant="primary"
+            size="sm"
+            :disabled="privacyStore.screenshotMode"
+            @click="openCreateTokenModal"
+          >
             <Plus class="w-3.5 h-3.5" /> 新建账号
           </Button>
-          <Button variant="secondary" size="sm" :loading="syncingGe" @click="handleSyncGe">
+          <Button
+            variant="secondary"
+            size="sm"
+            :loading="syncingGe"
+            @click="handleSyncGe"
+          >
             <RefreshCw class="w-3.5 h-3.5" /> 同步 GE 密钥
           </Button>
           <Button
@@ -674,14 +719,30 @@ function toggleKeyReveal(key: string) {
           <table class="w-full text-left border-collapse text-xs">
             <thead>
               <tr class="bg-gray-50/85 border-b border-gray-100 text-[11px] font-semibold text-gray-500 whitespace-nowrap">
-                <th class="py-3 px-4">账号 / 密钥</th>
-                <th class="py-3 px-3">身份组</th>
-                <th class="py-3 px-3">模型可用额度</th>
-                <th class="py-3 px-3 text-center">在途 / 并发</th>
-                <th class="py-3 px-3 text-right">今日实扣</th>
-                <th class="py-3 px-3 text-center">24h 报错</th>
-                <th class="py-3 px-3">最后活跃</th>
-                <th class="py-3 px-4 text-right">快捷操作</th>
+                <th class="py-3 px-4">
+                  账号 / 密钥
+                </th>
+                <th class="py-3 px-3">
+                  身份组
+                </th>
+                <th class="py-3 px-3">
+                  模型可用额度
+                </th>
+                <th class="py-3 px-3 text-center">
+                  在途 / 并发
+                </th>
+                <th class="py-3 px-3 text-right">
+                  今日实扣
+                </th>
+                <th class="py-3 px-3 text-center">
+                  24h 报错
+                </th>
+                <th class="py-3 px-3">
+                  最后活跃
+                </th>
+                <th class="py-3 px-4 text-right">
+                  快捷操作
+                </th>
               </tr>
             </thead>
             <tbody class="divide-y divide-gray-100">
@@ -695,10 +756,22 @@ function toggleKeyReveal(key: string) {
                 <!-- 1. 玩家昵称 -->
                 <td class="py-3 px-4">
                   <div class="flex items-center gap-2 flex-wrap">
+                    <input
+                      v-model="selected"
+                      type="checkbox"
+                      :value="p.player_id"
+                      :disabled="selected.length >= 2 && !selected.includes(p.player_id)"
+                      :aria-label="'选择比对 ' + privacyStore.maskPlayerName(p.display_name, p.discord_id || p.player_id)"
+                      class="accent-brand-600 w-4 h-4 cursor-pointer"
+                      @click.stop
+                    >
                     <span class="font-bold text-gray-900">
-                      {{ privacyStore.maskPlayerName(p.display_name, p.discord_id) }}
+                      {{ privacyStore.maskPlayerName(p.display_name, p.discord_id || p.player_id) }}
                     </span>
-                    <Badge size="sm" :variant="p.source === 'config' ? 'blue' : p.source === 'admin' ? 'green' : 'purple'">
+                    <Badge
+                      size="sm"
+                      :variant="p.source === 'config' ? 'blue' : p.source === 'admin' ? 'green' : 'purple'"
+                    >
                       {{ p.source === 'config' ? '常驻' : p.source === 'admin' ? '手动' : 'Discord' }}
                     </Badge>
                     <Badge
@@ -716,17 +789,41 @@ function toggleKeyReveal(key: string) {
                     <span v-if="p.discord_id && !privacyStore.screenshotMode">
                       {{ p.discord_id }}
                     </span>
-                    <span v-if="!privacyStore.screenshotMode" class="inline-flex items-center gap-1.5" @click.stop>
+                    <span
+                      v-if="!privacyStore.screenshotMode"
+                      class="inline-flex items-center gap-1.5"
+                      @click.stop
+                    >
                       <code class="text-gray-600 break-all select-all">{{ revealedKeys.has(p.token_key) ? p.token_key : '••••' + p.key_suffix }}</code>
-                      <button type="button" :title="revealedKeys.has(p.token_key) ? '隐藏 Key' : '显示完整 Key'"
-                        class="p-1 hover:text-brand-600" @click="toggleKeyReveal(p.token_key)">
-                        <EyeOff v-if="revealedKeys.has(p.token_key)" class="w-3.5 h-3.5" />
-                        <Eye v-else class="w-3.5 h-3.5" />
+                      <button
+                        type="button"
+                        :title="revealedKeys.has(p.token_key) ? '隐藏 Key' : '显示完整 Key'"
+                        class="p-1 hover:text-brand-600"
+                        @click="toggleKeyReveal(p.token_key)"
+                      >
+                        <EyeOff
+                          v-if="revealedKeys.has(p.token_key)"
+                          class="w-3.5 h-3.5"
+                        />
+                        <Eye
+                          v-else
+                          class="w-3.5 h-3.5"
+                        />
                       </button>
-                      <button type="button" title="复制完整 Key" class="p-1 hover:text-brand-600"
-                        @click="copy(p.token_key, p.player_id, '已复制完整 Key')">
-                        <Check v-if="copied === p.player_id" class="w-3.5 h-3.5 text-emerald-600" />
-                        <Copy v-else class="w-3.5 h-3.5" />
+                      <button
+                        type="button"
+                        title="复制完整 Key"
+                        class="p-1 hover:text-brand-600"
+                        @click="copy(p.token_key, p.player_id, '已复制完整 Key')"
+                      >
+                        <Check
+                          v-if="copied === p.player_id"
+                          class="w-3.5 h-3.5 text-emerald-600"
+                        />
+                        <Copy
+                          v-else
+                          class="w-3.5 h-3.5"
+                        />
                       </button>
                     </span>
                   </div>
@@ -738,21 +835,14 @@ function toggleKeyReveal(key: string) {
                         :source="p.last_ip_source"
                       />
                     </span>
-                    <Badge
-                      v-if="p.related_user_count > 0"
-                      size="sm"
-                      variant="amber"
-                    >
-                      关联 {{ p.related_user_count }} 人
-                    </Badge>
                   </div>
                   <div class="mt-1 flex flex-wrap gap-x-2 text-[11px] text-gray-500">
                     <span v-if="p.last_ua_summary && !privacyStore.screenshotMode">{{ p.last_ua_summary }}</span>
-                    <span>{{ p.device_count }} 个设备</span>
-                    <span v-if="p.related_user_count">
-                      同 IP {{ p.shared_ip_user_count }} 人 · 同设备 {{ p.shared_device_user_count }} 人
-                    </span>
                   </div>
+                  <RelationBadges
+                    class="mt-1"
+                    :summary="p.evidence_summary"
+                  />
                 </td>
 
                 <!-- 2. 身份组 -->
@@ -837,9 +927,15 @@ function toggleKeyReveal(key: string) {
                   @click.stop
                 >
                   <div class="inline-flex items-center gap-1.5">
-                    <Button v-if="p.source !== 'user'" variant="ghost" size="sm"
-                      title="编辑账号配置" :disabled="privacyStore.screenshotMode"
-                      :loading="busyKey === p.player_id" @click="editAccount(p)">
+                    <Button
+                      v-if="p.source !== 'user'"
+                      variant="ghost"
+                      size="sm"
+                      title="编辑账号配置"
+                      :disabled="privacyStore.screenshotMode"
+                      :loading="busyKey === p.player_id"
+                      @click="editAccount(p)"
+                    >
                       <Edit3 class="w-3.5 h-3.5" /> 编辑
                     </Button>
                     <Button
@@ -923,7 +1019,9 @@ function toggleKeyReveal(key: string) {
           <div class="flex items-start justify-between gap-3">
             <div>
               <div class="flex items-center gap-2 flex-wrap">
-                <h3 class="text-base font-bold text-gray-900">{{ grp.name }}</h3>
+                <h3 class="text-base font-bold text-gray-900">
+                  {{ grp.name }}
+                </h3>
                 <span class="px-2 py-0.5 rounded bg-gray-100 text-gray-600 font-mono text-[11px]">
                   {{ grp.id }}
                 </span>
@@ -1055,7 +1153,9 @@ function toggleKeyReveal(key: string) {
         </div>
 
         <div class="space-y-1.5">
-          <div class="text-xs font-semibold text-gray-700">允许访问模型范围</div>
+          <div class="text-xs font-semibold text-gray-700">
+            允许访问模型范围
+          </div>
           <ModelSelectorField
             v-model="groupForm.allowedModels"
             :catalog="catalog"
@@ -1245,23 +1345,56 @@ function toggleKeyReveal(key: string) {
         <div class="space-y-3 p-3.5 border border-gray-200 rounded-xl text-xs text-gray-700">
           <div class="flex flex-wrap gap-4 items-center">
             <label class="inline-flex items-center gap-2">
-              <input v-model="tokenForm.enabled" type="checkbox" class="accent-emerald-600"> 启用账号
+              <input
+                v-model="tokenForm.enabled"
+                type="checkbox"
+                class="accent-emerald-600"
+              > 启用账号
             </label>
-            <label v-if="editingToken" class="inline-flex items-center gap-2 text-amber-800">
-              <input v-model="tokenForm.resetUsage" type="checkbox" class="accent-amber-600"> 保存时清零基础配额已用计数
+            <label
+              v-if="editingToken"
+              class="inline-flex items-center gap-2 text-amber-800"
+            >
+              <input
+                v-model="tokenForm.resetUsage"
+                type="checkbox"
+                class="accent-amber-600"
+              > 保存时清零基础配额已用计数
             </label>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <label for="account-validity">有效期</label>
-            <select id="account-validity" v-model="tokenForm.expiryMode" class="border border-gray-200 rounded-lg px-2 py-1.5">
-              <option value="never">长期有效</option>
-              <option value="ttl">从保存起算（小时）</option>
-              <option value="datetime">指定时间（北京时间）</option>
+            <select
+              id="account-validity"
+              v-model="tokenForm.expiryMode"
+              class="border border-gray-200 rounded-lg px-2 py-1.5"
+            >
+              <option value="never">
+                长期有效
+              </option>
+              <option value="ttl">
+                从保存起算（小时）
+              </option>
+              <option value="datetime">
+                指定时间（北京时间）
+              </option>
             </select>
-            <input v-if="tokenForm.expiryMode === 'ttl'" v-model.number="tokenForm.ttlHours"
-              type="number" required min="0.1" step="any" class="w-24 border border-gray-200 rounded-lg px-2 py-1.5">
-            <input v-if="tokenForm.expiryMode === 'datetime'" v-model="tokenForm.expiresAtLocal"
-              type="datetime-local" required class="border border-gray-200 rounded-lg px-2 py-1.5">
+            <input
+              v-if="tokenForm.expiryMode === 'ttl'"
+              v-model.number="tokenForm.ttlHours"
+              type="number"
+              required
+              min="0.1"
+              step="any"
+              class="w-24 border border-gray-200 rounded-lg px-2 py-1.5"
+            >
+            <input
+              v-if="tokenForm.expiryMode === 'datetime'"
+              v-model="tokenForm.expiresAtLocal"
+              type="datetime-local"
+              required
+              class="border border-gray-200 rounded-lg px-2 py-1.5"
+            >
           </div>
         </div>
 
@@ -1292,8 +1425,14 @@ function toggleKeyReveal(key: string) {
       </form>
 
       <template #footer>
-        <Button v-if="editingToken && editingToken.source !== 'user'" variant="danger" class="mr-auto"
-          :disabled="savingToken" :loading="busyKey === editingToken.player_id" @click="handleDeleteToken(editingToken)">
+        <Button
+          v-if="editingToken && editingToken.source !== 'user'"
+          variant="danger"
+          class="mr-auto"
+          :disabled="savingToken"
+          :loading="busyKey === editingToken.player_id"
+          @click="handleDeleteToken(editingToken)"
+        >
           <Trash2 class="w-3.5 h-3.5" /> 删除账号
         </Button>
         <Button

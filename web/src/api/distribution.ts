@@ -1,6 +1,7 @@
 import { request } from './client.ts'
 import type {
   AvailableModelsCatalog,
+  CallAdmissionPauseState,
   CalibrateCapacityPayload,
   CapacitySettingsPayload,
   CapacitySnapshot,
@@ -21,6 +22,13 @@ import type {
   MethodBudgetsConfig,
   OverviewResponse,
   OverviewWindow,
+  CompareRequest,
+  EvidenceComparison,
+  EvidenceReview,
+  PayloadsRequest,
+  ReviewRequest,
+  RpComparison,
+  RpLocation,
   PlayerDetailResponse,
   PlayerRpSampleDetail,
   PlayerSimulatePayload,
@@ -348,6 +356,41 @@ export const distributionApi = {
   },
 
   // ─── 2.3 玩家一等公民管理、模拟调用与 RP 原文检视 ───
+  comparePlayers(body: CompareRequest) {
+    return request<EvidenceComparison>('/api/distribution/evidence/compare', {
+      method: 'POST', body: JSON.stringify(body),
+    })
+  },
+
+  async comparePayloads(body: PayloadsRequest, signal?: AbortSignal) {
+    const result = await request<RpComparison>('/api/distribution/evidence/compare/payloads', {
+      method: 'POST', body: JSON.stringify(body), signal, cache: 'no-store',
+    })
+    // Stage A also serializes Block.location as a compact code-point triple.
+    function location(value: RpLocation | [number, number, number]): RpLocation {
+      if (!Array.isArray(value)) return value
+      const [message_index, start, end] = value
+      return { message_index, start, end }
+    }
+    for (const block of result.intervals) {
+      block.left = block.left.map(location)
+      block.right = block.right.map(location)
+    }
+    return result
+  },
+
+  saveEvidenceReview(body: ReviewRequest) {
+    return request<EvidenceReview>('/api/distribution/evidence/reviews', {
+      method: 'POST', body: JSON.stringify(body),
+    })
+  },
+
+  releaseEvidencePin(pinId: number) {
+    return request<{ pin_id: number; released_at: number }>(
+      `/api/distribution/evidence/pins/${pinId}/release`, { method: 'POST' }
+    )
+  },
+
   listPlayers(query: PlayersListQuery = {}): Promise<PlayersListResponse> {
     const qs = buildQueryString({
       q: query.q,
@@ -401,5 +444,19 @@ export const distributionApi = {
       offset: query.offset ?? 0,
     })
     return request<UnifiedCallsResponse>(`/api/distribution/calls${qs}`)
+  },
+
+  getCallAdmissionPause(): Promise<CallAdmissionPauseState> {
+    return request<CallAdmissionPauseState>('/api/distribution/calls/pause')
+  },
+
+  updateCallAdmissionPause(payload: {
+    paused: boolean
+    message: string
+  }): Promise<CallAdmissionPauseState> {
+    return request<CallAdmissionPauseState>('/api/distribution/calls/pause', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
   },
 }

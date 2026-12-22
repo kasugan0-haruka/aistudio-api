@@ -25,6 +25,7 @@ from aistudio_api.distribution.client_meta import (
     ClientMetadata,
     extract_client_metadata,
 )
+from aistudio_api.distribution.evidence import portal, snapshots
 from aistudio_api.distribution.store import (
     distribution_store,
     is_player_ip,
@@ -196,6 +197,46 @@ def _device_id(request: Request, response: Response) -> str:
     return did
 
 
+def add_observation_metadata(
+    request: Request, did: str, meta: ClientMetadata, fields: dict
+) -> None:
+    fields.update(
+        cookie_did=did,
+        gateway_ip=meta.ip,
+        country=meta.country,
+        user_agent=meta.user_agent,
+    )
+    for hint, key in (
+        ("arch", "architecture"),
+        ("bitness", "bitness"),
+        ("model", "model"),
+        ("platform-version", "platform_version"),
+        ("wow64", "wow64"),
+        ("form-factors", "form_factors"),
+        ("full-version-list", "full_version_list"),
+    ):
+        raw = request.headers.get("sec-ch-ua-" + hint, "").strip()
+        if not raw or key in fields:
+            continue
+        if key == "wow64":
+            if raw in {"?0", "?1"}:
+                fields[key] = raw == "?1"
+        elif key in {"form_factors", "full_version_list"}:
+            fields[key] = [
+                part.strip().strip('"') if key == "form_factors" else part.strip()
+                for part in raw.split(",")
+                if part.strip()
+            ]
+        else:
+            fields[key] = raw.strip('"')
+
+
+def _bind_pending(request: Request, uid: str, did: str, meta: ClientMetadata) -> None:
+    if fields := portal.pending(did):
+        add_observation_metadata(request, did, meta, fields)
+        snapshots.submit(uid, fields)
+
+
 def _preauth_points(request: Request, now: float) -> list[dict[str, Any]]:
     raw = read_claim_cookie(
         _COOKIE_PREAUTH,
@@ -285,6 +326,7 @@ _rate_lock = threading.Lock()
 
 
 def reset_claim_rate_limits() -> None:
+    portal.clear_pending()
     with _rate_lock:
         _join_attempts.clear()
 
@@ -362,6 +404,8 @@ def build_claim_status(
     if response is not None:
         device_id = _device_id(request, response)
         _update_preauth(request, response, uid if verified else None, meta, now)
+        if uid and verified:
+            _bind_pending(request, uid, device_id, meta)
 
     active_keys: list[dict[str, Any]] = []
     primary_key: str | None = None
@@ -448,8 +492,19 @@ async def claim_portal_page(request: Request) -> Response:
     if index_file.is_file() and not index_file.is_symlink():
         resp = FileResponse(index_file, media_type="text/html; charset=utf-8")
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        return _portal_response(request, resp)
-    return _portal_response(request, HTMLResponse(_PLACEHOLDER_HTML))
+    else:
+        resp = HTMLResponse(_PLACEHOLDER_HTML)
+    resp.headers["Accept-CH"] = (
+        "Sec-CH-UA, Sec-CH-UA-Mobile, Sec-CH-UA-Platform, Sec-CH-UA-Arch, "
+        "Sec-CH-UA-Bitness, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Model, "
+        "Sec-CH-UA-Platform-Version, Sec-CH-UA-WoW64, Sec-CH-UA-Form-Factors"
+    )
+    return _portal_response(request, resp)
+
+
+@router.get("/probe.js", include_in_schema=False)
+async def claim_probe_js() -> FileResponse:
+    return _serve_portal_static("probe.js")
 
 
 @router.get("/rain.js", include_in_schema=False)
@@ -567,6 +622,7 @@ async def claim_discord_callback(
     redirect = RedirectResponse("/claim", status_code=302)
     meta = extract_client_metadata(request)
     _update_preauth(request, redirect, uid, meta, time.time())
+    device_id = _device_id(request, redirect)
     distribution_store.upsert_verified_user(
         discord_id=uid,
         username=username,
@@ -575,8 +631,9 @@ async def claim_discord_callback(
         client_ip=meta.ip,
         country=meta.country,
         user_agent=meta.user_agent,
-        device_id=_device_id(request, redirect),
+        device_id=device_id,
     )
+    _bind_pending(request, uid, device_id, meta)
     personal_tok = distribution_store.ensure_user_personal_token(
         discord_id=uid,
         username=username,
@@ -612,12 +669,15 @@ def _claim_action(
     _check_join_rate_limit(meta.ip, uid)
     if not uid:
         raise HTTPException(status_code=401, detail="请先通过 Discord 登录认证")
-    if _COOKIE_PREAUTH in request.cookies and distribution_store.get_verified_user(
+    device_id = _device_id(request, response)
+    if distribution_store.get_verified_user(
         uid, verify_ttl_days=_VERIFY_TTL_DAYS, read_only=True
     ):
-        _update_preauth(request, response, uid, meta, time.time())
-        request.state.preauth_consumed = True
-    return uid, meta, _device_id(request, response)
+        _bind_pending(request, uid, device_id, meta)
+        if _COOKIE_PREAUTH in request.cookies:
+            _update_preauth(request, response, uid, meta, time.time())
+            request.state.preauth_consumed = True
+    return uid, meta, device_id
 
 
 def set_claim_error_cookies(request: Request, response: Response) -> None:

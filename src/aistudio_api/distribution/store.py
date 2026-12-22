@@ -254,6 +254,17 @@ def is_player_ip(value: str | None) -> bool:
     return not (addr.is_loopback or addr.is_unspecified or addr.is_multicast)
 
 
+def _record_basic(
+    conn: sqlite3.Connection, uid: str, ip: str, device: str, now: float
+) -> None:
+    from .evidence.schema import basic
+
+    try:
+        basic(conn, uid, ip, device, now)
+    except sqlite3.Error:
+        logger.exception("保存基础观测失败")
+
+
 def record_user_device_in_tx(
     conn: sqlite3.Connection,
     uid: str,
@@ -264,7 +275,7 @@ def record_user_device_in_tx(
     source: str,
     now: float,
 ) -> None:
-    conn.execute(
+    changed = conn.execute(
         """INSERT INTO user_device_records
                (discord_id, device_id, first_seen_at, last_seen_at, last_ip, last_country, last_ua, last_source)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -276,6 +287,8 @@ def record_user_device_in_tx(
                   OR excluded.last_seen_at >= last_seen_at + 3600""",
         (uid, device_id, now, now, ip, country, user_agent, source),
     )
+    if changed.rowcount:
+        _record_basic(conn, uid, "", device_id, now)
 
 
 def record_user_ip_in_tx(
@@ -328,6 +341,7 @@ def record_user_ip_in_tx(
                last_ua=COALESCE(NULLIF(excluded.last_ua, ''), last_ua)""",
         (uid, ip, now, now, source, country, user_agent),
     )
+    _record_basic(conn, uid, ip, "", now)
     return ip
 
 
@@ -585,8 +599,14 @@ class DistributionStore:
         return get_effective_data_dir() / "daily_claim.db"
 
     def reset_cache(self) -> None:
+        from .evidence import archiver
+
+        archiver.reset()
         with self._lock:
             self._initialized_paths.clear()
+
+    def initialized(self, path: Path) -> bool:
+        return path in self._initialized_paths and path.is_file()
 
     def exists_on_disk(self) -> bool:
         path = self.db_path()
@@ -602,6 +622,7 @@ class DistributionStore:
                 return
             uri = path.resolve().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.execute("PRAGMA foreign_keys=ON")
                 conn.row_factory = sqlite3.Row
                 if (
                     path not in self._initialized_paths
@@ -640,6 +661,7 @@ class DistributionStore:
             with closing(sqlite3.connect(path, timeout=10.0)) as conn:
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA journal_mode=WAL")
                 if need_init:
                     self._initialize_db(conn)
@@ -718,6 +740,10 @@ class DistributionStore:
             )
             self._import_legacy_verified_users(conn)
             self._provision_personal_tokens_in_conn(conn, now=now)
+
+        from .evidence.schema import migrate
+
+        migrate(conn, get_effective_data_dir() / "rp_samples")
 
     def _import_legacy_verified_users(self, conn: sqlite3.Connection) -> None:
         """首次初始化时只读迁移旧版 daily_claim.db 中的已验证社区成员（绝不创建任何奖池）。"""

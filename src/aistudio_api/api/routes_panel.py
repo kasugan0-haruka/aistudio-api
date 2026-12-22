@@ -8,10 +8,12 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from aistudio_api.distribution import (
     call_journal as journal,
     capacity,
+    enforcer,
     issuance,
     players,
 )
@@ -118,6 +120,9 @@ def list_players(
         "recent_error",
         "disabled",
         "shared_ip",
+        "strong",
+        "suspected",
+        "pending_review",
     ] = Query(
         "all", alias="filter", description="shared_ip 匹配同 IP 或同设备的关联账号"
     ),
@@ -129,9 +134,9 @@ def list_players(
 
 @router.get("/players/{player_id:path}/rp-samples/{sample_id}")
 def sample(player_id: str, sample_id: str):
-    for row in journal.samples(players.token_for(player_id)["player_id"]):
-        if row["sample_id"] == sample_id:
-            return row
+    row = journal.sample(players.token_for(player_id)["player_id"], sample_id)
+    if row:
+        return row
     raise HTTPException(404, "未找到该请求原文")
 
 
@@ -146,7 +151,7 @@ def simulate(player_id: str, req: Simulation):
 
 @router.get("/players/{player_id:path}")
 async def player_detail(player_id: str, state=Depends(get_runtime_state)):
-    token = players.token_for(player_id)
+    token = await run_in_threadpool(players.token_for, player_id)
     try:
         catalog = await routes_openai.list_models(
             players.request_as(token, "GET"), state
@@ -156,7 +161,22 @@ async def player_detail(player_id: str, state=Depends(get_runtime_state)):
         if exc.status_code not in (401, 403):
             raise
         visible = []
-    return players.detail(token, visible)
+    return await run_in_threadpool(players.detail, token, visible)
+
+
+class CallAdmissionPausePayload(BaseModel):
+    paused: bool
+    message: str = Field(default="", max_length=500)
+
+
+@router.get("/calls/pause")
+def get_calls_pause():
+    return enforcer.get_call_admission_pause()
+
+
+@router.put("/calls/pause")
+def update_calls_pause(req: CallAdmissionPausePayload):
+    return enforcer.set_call_admission_pause(paused=req.paused, message=req.message)
 
 
 @router.get("/calls")
@@ -200,6 +220,7 @@ def calls(
         "inflight": active,
         "items": [] if grouped else page,
         "player_groups": page if grouped else [],
+        "admission_pause": enforcer.get_call_admission_pause(),
     }
 
 
@@ -268,6 +289,16 @@ def overview(window: Window = "quota_day", state=Depends(get_runtime_state)):
     carbon = snap["models"][0]
     all_accounts = {a["account_id"] for m in snap["models"] for a in m["accounts"]}
     alerts = []
+    pause_state = enforcer.get_call_admission_pause()
+    if pause_state["paused"]:
+        alerts.append(
+            {
+                "level": "warning",
+                "code": "calls_paused",
+                "message": f"当前已手动暂停接收用户新调用：{pause_state['message']}",
+                "target_route": "/calls",
+            }
+        )
     seen = set()
     for m in snap["models"]:
         for a in m["accounts"]:

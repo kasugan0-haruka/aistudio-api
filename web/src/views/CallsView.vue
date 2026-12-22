@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { distributionApi } from '@/api/distribution.ts'
 import type {
+  CallAdmissionPauseState,
   CallsWindow,
   FailureSlotDetail,
   InflightCallItem,
@@ -30,6 +31,8 @@ import {
   Filter,
   Layers,
   List,
+  PauseCircle,
+  PlayCircle,
   RefreshCw,
   RotateCw,
   Search,
@@ -64,6 +67,49 @@ const playerGroups = ref<
 const expandedCallIds = ref<Set<string>>(new Set())
 const slotDetailCache = ref<Record<string, FailureSlotDetail>>({})
 const loadingSlotId = ref<string | null>(null)
+
+const DEFAULT_PAUSE_MESSAGE = '网关临时维护中，暂停接收新的调用请求，请稍后再试～'
+const pauseState = ref<CallAdmissionPauseState>({
+  paused: false,
+  message: DEFAULT_PAUSE_MESSAGE,
+  updated_at: 0,
+})
+const pauseDraftMessage = ref(DEFAULT_PAUSE_MESSAGE)
+const pauseDraftDirty = ref(false)
+const pauseSaving = ref(false)
+
+function applyServerPauseState(next?: CallAdmissionPauseState | null, forceSyncDraft = false) {
+  if (!next) return
+  pauseState.value = next
+  if (forceSyncDraft || !pauseDraftDirty.value) {
+    pauseDraftMessage.value = next.message || DEFAULT_PAUSE_MESSAGE
+    pauseDraftDirty.value = false
+  }
+}
+
+async function savePauseState(targetPaused: boolean) {
+  if (pauseSaving.value) return
+  pauseSaving.value = true
+  try {
+    const cleanMsg = pauseDraftMessage.value.trim() || DEFAULT_PAUSE_MESSAGE
+    const updated = await distributionApi.updateCallAdmissionPause({
+      paused: targetPaused,
+      message: cleanMsg,
+    })
+    applyServerPauseState(updated, true)
+    toast.success(
+      targetPaused
+        ? pauseState.value.paused
+          ? '已暂停接收用户新的调用请求，自定义报错已生效'
+          : '已更新暂停状态'
+        : '已恢复接收用户正常调用请求'
+    )
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '更新调用暂停开关失败')
+  } finally {
+    pauseSaving.value = false
+  }
+}
 
 // 玩家抽屉
 const drawerOpen = ref(false)
@@ -125,6 +171,7 @@ async function fetchCalls() {
     inflight.value = res.inflight || []
     items.value = res.items || []
     playerGroups.value = res.player_groups || []
+    applyServerPauseState(res.admission_pause)
   } catch (err: unknown) {
     toast.error(err instanceof Error ? err.message : '加载统一调用记录失败')
   } finally {
@@ -267,6 +314,9 @@ function statusBadgeMeta(item: UnifiedCallItem): {
   if (item.status === 'aborted' || item.http_status === 499) {
     return { text: `${item.http_status || 499} 中断`, variant: 'amber' }
   }
+  if (item.status === 'rejected' && item.settlement_status === 'free_paused') {
+    return { text: `${item.http_status || 503} 暂停拒单`, variant: 'amber' }
+  }
   if (item.status === 'rejected' || item.http_status === 401 || item.http_status === 403) {
     return { text: `${item.http_status} 拒绝`, variant: 'red' }
   }
@@ -331,6 +381,112 @@ async function loadLinkedFailureSlot(slotId: string) {
 
 <template>
   <div class="space-y-4">
+    <!-- 0. 顶部手动「暂停接收用户新调用 & 自定义报错文字」控制条 -->
+    <div
+      class="rounded-2xl border px-4 py-3 shadow-2xs transition-colors"
+      :class="
+        pauseState.paused
+          ? 'bg-rose-50/90 border-rose-300 ring-1 ring-rose-300/50'
+          : 'bg-white border-gray-200/85'
+      "
+    >
+      <div class="flex flex-col lg:flex-row lg:items-center gap-3">
+        <div class="flex items-center gap-2.5 shrink-0">
+          <PauseCircle
+            v-if="pauseState.paused"
+            class="w-4 h-4 text-rose-600 shrink-0 animate-pulse"
+          />
+          <PlayCircle
+            v-else
+            class="w-4 h-4 text-emerald-600 shrink-0"
+          />
+          <div class="text-xs">
+            <div class="flex items-center gap-2">
+              <span
+                class="font-bold"
+                :class="pauseState.paused ? 'text-rose-900' : 'text-gray-900'"
+              >
+                {{ pauseState.paused ? '已暂停接收用户新调用' : '用户调用准入：正常接单中' }}
+              </span>
+              <Badge
+                size="sm"
+                :variant="pauseState.paused ? 'red' : 'green'"
+              >
+                {{ pauseState.paused ? 'HTTP 503 拦截中' : '开放' }}
+              </Badge>
+            </div>
+            <div
+              class="text-[11px] mt-0.5"
+              :class="pauseState.paused ? 'text-rose-700' : 'text-gray-500'"
+            >
+              <template v-if="pauseState.paused">
+                不中断已在途请求、不扣用户额度、管理员主密钥不受限
+                <span v-if="pauseState.updated_at > 0">
+                  · 更新于 {{ formatBeijingTime(pauseState.updated_at, { withSeconds: true }) }}
+                </span>
+              </template>
+              <template v-else>
+                随时手动开启后，新发起的用户请求将立即收到右侧自定义报错文字
+              </template>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex-1 min-w-0 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+          <input
+            v-model="pauseDraftMessage"
+            type="text"
+            maxlength="500"
+            placeholder="输入暂停期间返回给用户的自定义报错文字…"
+            class="flex-1 min-w-0 px-3 py-1.5 rounded-xl border text-xs transition-colors focus:outline-none focus:ring-2"
+            :class="
+              pauseState.paused
+                ? 'bg-white border-rose-300 text-gray-900 focus:ring-rose-500/30 focus:border-rose-400'
+                : 'bg-gray-50/70 border-gray-200 text-gray-800 focus:bg-white focus:ring-brand-500/25 focus:border-brand-400'
+            "
+            @input="pauseDraftDirty = true"
+            @keydown.enter.prevent="savePauseState(pauseState.paused || true)"
+          >
+
+          <div class="flex items-center gap-2 shrink-0">
+            <Button
+              v-if="pauseState.paused && pauseDraftMessage.trim() !== pauseState.message"
+              variant="secondary"
+              size="sm"
+              class="border-rose-300 bg-white hover:bg-rose-50 text-rose-800"
+              :loading="pauseSaving"
+              @click="savePauseState(true)"
+            >
+              <span>更新报错文字</span>
+            </Button>
+
+            <Button
+              v-if="!pauseState.paused"
+              variant="danger"
+              size="sm"
+              :loading="pauseSaving"
+              @click="savePauseState(true)"
+            >
+              <PauseCircle class="w-3.5 h-3.5" />
+              <span>暂停新调用</span>
+            </Button>
+
+            <Button
+              v-else
+              variant="primary"
+              size="sm"
+              class="bg-emerald-600 hover:bg-emerald-700 border-emerald-600 text-white"
+              :loading="pauseSaving"
+              @click="savePauseState(false)"
+            >
+              <PlayCircle class="w-3.5 h-3.5" />
+              <span>恢复正常接单</span>
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- 1. 顶部常驻「实时在途请求条」 -->
     <div
       class="rounded-2xl border px-4 py-3 shadow-2xs transition-colors"

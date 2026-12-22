@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import re
 import secrets
-import tempfile
 import threading
 import time
+import zlib
 from contextvars import ContextVar
 from datetime import datetime, timedelta
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import anyio
@@ -23,13 +19,13 @@ from aistudio_api.infrastructure.config import get_configured_api_key_items
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 from . import diagnostics
+from .evidence import archiver, capture, schema
 from .store import account_uid, distribution_store as db
 
 logger = get_logger("distribution.journal")
 _current: ContextVar[dict | None] = ContextVar("journal", default=None)
 _active = {}
 _lock = threading.RLock()
-_sample_lock = threading.RLock()
 BJT = ZoneInfo("Asia/Shanghai")
 GE_QUOTA_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -47,6 +43,8 @@ def window_start(window, now):
         from aistudio_api.infrastructure.config import get_configured_rotator_settings
 
         cfg = get_configured_rotator_settings()["quota_reset"]
+        if not isinstance(cfg, dict):
+            raise TypeError("quota_reset must be a mapping")
         return (
             datetime.fromisoformat(quota_window(now)[0])
             .replace(
@@ -209,79 +207,83 @@ def settle(lease, success):
         )
 
 
-def _sample_path(uid):
-    safe = (
-        uid
-        if re.fullmatch(r"[0-9]{1,30}", uid)
-        else hashlib.sha256(uid.encode()).hexdigest()
-    )
-    return get_effective_data_dir() / "rp_samples" / (safe + ".json")
+def sample(uid: str, sample_id: str) -> dict | None:
+    from .evidence.query import barrier
+
+    barrier(strict=True)
+    with schema.read_only() as conn:
+        row = conn.execute(
+            """SELECT meta_json, body_z FROM rp_payload JOIN ev_subject USING(subject_id)
+            WHERE account_uid=? AND sample_id=? AND body_z IS NOT NULL""",
+            (uid, sample_id),
+        ).fetchone()
+        if not row:
+            return None
+        item = json.loads(row[0])
+        item.pop("_evidence", None)
+        item["request_payload"] = json.loads(zlib.decompress(row[1]))
+        return item
 
 
-def samples(uid):
-    try:
-        with _sample_lock:
-            return json.loads(_sample_path(uid).read_text(encoding="utf-8"))[:2]
-    except (OSError, ValueError):
-        return []
+def samples(uid: str) -> list[dict]:
+    from .evidence.query import barrier
 
-
-def save_sample(uid, event, payload):
-    cleaner = diagnostics.PayloadSanitizer(full_text=True)
-    messages = payload.get("messages", payload.get("contents", []))
-    system = payload.get("systemInstruction", payload.get("system_instruction"))
-    fingerprint = json.dumps(
-        [messages, system], sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
-    digest = hashlib.sha256(fingerprint.encode()).hexdigest()
-    clean = cleaner.clean(payload)
-
-    def text_chars(value):
-        if isinstance(value, str):
-            return len(value)
-        if isinstance(value, list):
-            return sum(text_chars(part) for part in value)
-        if isinstance(value, dict):
-            return sum(
-                text_chars(value[k]) for k in ("content", "parts", "text") if k in value
-            )
-        return 0
-
-    now = event["finished_at"]
-    path = _sample_path(uid)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with _sample_lock:
-        rows = samples(uid)
-        item = next((r for r in rows if r["content_hash"] == digest), None)
-        if item:
-            rows.remove(item)
-        else:
-            item = {
-                "sample_id": "rp_" + secrets.token_hex(10),
-                "content_hash": digest,
-                "captured_at": event["started_at"],
-                "hit_count": 0,
-            }
-        item.update(
-            updated_at=now,
-            hit_count=item["hit_count"] + 1,
-            model=event["requested_model"],
-            channel=event["channel"],
-            protocol=event["protocol"],
-            stream=event["stream"],
-            http_status=event["http_status"],
-            message_count=len(messages) if isinstance(messages, list) else 1,
-            char_count=text_chars(messages) + text_chars(system),
-            detected_presets=sorted(cleaner.markers),
-            request_payload=clean,
+    barrier()
+    with schema.read_only() as conn:
+        rows = conn.execute(
+            """WITH ranked AS (
+            SELECT p.*,row_number() OVER (PARTITION BY p.content_hash ORDER BY created_at DESC,p.rowid DESC) AS seq
+            FROM rp_payload p JOIN ev_subject s USING(subject_id)
+            WHERE account_uid=? AND body_z IS NOT NULL)
+            SELECT meta_json,body_z FROM ranked WHERE seq=1 ORDER BY created_at DESC LIMIT 2""",
+            (uid,),
         )
-        fd, tmp = tempfile.mkstemp(dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump([item, *rows[:1]], f, ensure_ascii=False)
-            Path(tmp).replace(path)
-        finally:
-            Path(tmp).unlink(missing_ok=True)
+        result = []
+        for meta, body in rows:
+            item = json.loads(meta)
+            item.pop("_evidence", None)
+            item["request_payload"] = json.loads(zlib.decompress(body))
+            result.append(item)
+        return result
+
+
+def save_sample(uid: str, event: dict, payload: dict) -> None:
+    from .evidence.archive_text import prepare
+
+    cleaner = diagnostics.PayloadSanitizer(full_text=True)
+    clean = cleaner.clean(payload)
+    markers = sorted(cleaner.markers)
+    metadata = {
+        k: v
+        for k, v in event.items()
+        if k
+        in (
+            "request_id",
+            "started_at",
+            "finished_at",
+            "requested_model",
+            "channel",
+            "protocol",
+            "stream",
+            "http_status",
+            "deny_reason",
+            "_out_text",
+            "_out_flags",
+        )
+    }
+    size = len(schema.encode(clean).encode()) + len(schema.encode(metadata).encode())
+    archiver.submit(lambda c: prepare(c, uid, metadata, clean, markers), size)
+
+
+def personal_quota() -> None:
+    if (event := _current.get()) and event.get("discord_id"):
+        event["deny_reason"] = "personal_quota"
+
+
+def calls_paused(message: str) -> None:
+    if event := _current.get():
+        event["deny_reason"] = "calls_paused"
+        event["error_message"] = diagnostics.redact_secrets(message)[:500]
 
 
 def persist(event):
@@ -295,7 +297,10 @@ def persist(event):
                 event["discord_id"],
                 event["channel"],
                 event["base_model"],
-                json.dumps(event, ensure_ascii=False),
+                json.dumps(
+                    {k: v for k, v in event.items() if not k.startswith("_")},
+                    ensure_ascii=False,
+                ),
             ),
         )
 
@@ -304,7 +309,13 @@ def _finish(e, status):
     now = time.time()
     attempts = e["attempts"]
     last = attempts[-1] if attempts else {}
-    rejected = (
+    paused = (
+        not attempts
+        and status == 503
+        and e.get("deny_reason") == "calls_paused"
+        and "_success" not in e
+    )
+    rejected = paused or (
         not attempts and status in (400, 401, 403, 422, 429) and "_success" not in e
     )
     aborted = status == 499 or e.get("_upstream_status") == "aborted"
@@ -323,14 +334,17 @@ def _finish(e, status):
             e["error_message"] or last.get("error_message") or f"HTTP {status}"
         )
         if rejected:
-            quota = status == 429 and (
-                "额度" in e["error_message"] or "quota" in e["error_message"]
-            )
-            code, label = (
-                ("free_quota", "0 额度不足")
-                if quota
-                else ("free_rejected", "0 请求拒绝")
-            )
+            if paused:
+                code, label = ("free_paused", "0 暂停接单")
+            else:
+                quota = status == 429 and (
+                    "额度" in e["error_message"] or "quota" in e["error_message"]
+                )
+                code, label = (
+                    ("free_quota", "0 额度不足")
+                    if quota
+                    else ("free_rejected", "0 请求拒绝")
+                )
         elif e["channel"] == "ge" and "skipped" in e["error_message"].lower():
             code, label = "free_ge_skipped", "0 GE跳过"
         elif aborted:
@@ -368,7 +382,7 @@ def _finish(e, status):
         http_status=status,
         attempt_count=len(attempts),
     )
-    persist({k: v for k, v in e.items() if not k.startswith("_")})
+    persist(e)
     if e.get("discord_id") and "_payload" in e:
         save_sample(e["discord_id"], e, e["_payload"])
 
@@ -404,6 +418,7 @@ class JournalMiddleware:
         }
         token = _current.set(e)
         status = 500
+        delivered = capture.Delivered()
 
         async def observe(message):
             nonlocal status
@@ -423,6 +438,17 @@ class JournalMiddleware:
                 except (ValueError, AttributeError, KeyError):
                     pass
             await send(message)
+            if (
+                message["type"] == "http.response.body"
+                and status < 400
+                and e.get("discord_id")
+            ):
+                try:
+                    delivered.accept(
+                        message.get("body", b""), message.get("more_body", False), e
+                    )
+                except Exception:
+                    logger.exception("输出采集失败")
 
         try:
             await self.app(scope, receive, observe)
@@ -431,6 +457,8 @@ class JournalMiddleware:
             raise
         finally:
             _current.reset(token)
+            e["_out_text"] = delivered.text
+            e["_out_flags"] = delivered.flags
             with _lock:
                 active = _active.pop(e["request_id"], None)
             if active:

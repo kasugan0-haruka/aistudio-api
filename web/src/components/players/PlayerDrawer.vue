@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import CompareLink from './CompareLink.vue'
+import PlayerEvidence from './PlayerEvidence.vue'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { distributionApi } from '@/api/distribution.ts'
 import type {
@@ -107,16 +109,19 @@ const slotDetailMap = ref<Record<string, FailureSlotDetail>>({})
 // RP 请求原文展开与缓存（开启截图模式时强制锁死并清空展开态）
 const expandedSampleId = ref<string | null>(null)
 const sampleLoadingId = ref<string | null>(null)
+let sampleEpoch = 0
 const sampleDetailMap = ref<Record<string, PlayerRpSampleDetail>>({})
 
 watch(
   () => privacyStore.screenshotMode,
   (masked) => {
     if (masked) {
+      sampleEpoch++
       expandedSampleId.value = null
       sampleDetailMap.value = {}
     }
-  }
+  },
+  { flush: 'sync' }
 )
 
 const quickModelChoices = computed(() => {
@@ -156,6 +161,7 @@ async function loadPlayerDetail() {
 watch(
   () => [props.modelValue, props.playerId] as const,
   ([open, pid]) => {
+    sampleEpoch++
     if (open && pid) {
       detail.value = null
       sampleDetailMap.value = {}
@@ -163,6 +169,8 @@ watch(
       document.body.style.overflow = 'hidden'
       void loadPlayerDetail()
     } else if (!open) {
+      expandedSampleId.value = null
+      sampleDetailMap.value = {}
       document.body.style.overflow = ''
     }
   },
@@ -236,7 +244,7 @@ async function handleQuickGrant() {
 async function handleRotateKey() {
   const p = detail.value?.player
   if (!p || !p.token_key) return
-  const display = privacyStore.maskPlayerName(p.display_name, p.discord_id)
+  const display = privacyStore.maskPlayerName(p.display_name, p.discord_id || p.player_id)
   const ok = await confirm({
     title: '旋转换 Key（保留全部额度）',
     message: `确定为「${display}」重新签发新 sk-kasu-* 密钥吗？旧密钥将立刻作废，账号、用量与生效中的额度包将保留。`,
@@ -262,7 +270,7 @@ async function handleToggleBan() {
   const p = detail.value?.player
   if (!p || !p.token_key) return
   const nextEnabled = !p.token_enabled
-  const display = privacyStore.maskPlayerName(p.display_name, p.discord_id)
+  const display = privacyStore.maskPlayerName(p.display_name, p.discord_id || p.player_id)
   if (!nextEnabled) {
     const ok = await confirm({
       title: '停用账号',
@@ -290,7 +298,7 @@ async function handleRevokeGrant(g: TokenGrant) {
   const remain = getGrantRemaining(g)
   const ok = await confirm({
     title: '撤回该包未用额度',
-    message: `确定撤回额度包「${g.title || g.id}」尚未使用的剩余次数（约 ${remain} 次）吗？已用历史流水将完整保留。`,
+    message: `确定撤回额度包「${privacyStore.screenshotMode ? '额度包' : g.title || g.id}」尚未使用的剩余次数（约 ${remain} 次）吗？已用历史流水将完整保留。`,
     confirmText: '撤回未用次数',
     variant: 'danger',
   })
@@ -381,13 +389,15 @@ async function toggleRpSample(sampleId: string) {
   expandedSampleId.value = sampleId
   if (sampleDetailMap.value[sampleId]) return
 
+  const epoch = sampleEpoch
   sampleLoadingId.value = sampleId
   try {
     const target = detail.value?.player.player_id || props.playerId
     const res = await distributionApi.getPlayerRpSampleDetail(target, sampleId)
-    if (privacyStore.screenshotMode || target !== detail.value?.player.player_id) return
+    if (epoch !== sampleEpoch || privacyStore.screenshotMode || target !== detail.value?.player.player_id) return
     sampleDetailMap.value = { ...sampleDetailMap.value, [sampleId]: res }
   } catch (err: unknown) {
+    if (epoch !== sampleEpoch || privacyStore.screenshotMode) return
     toast.error(err instanceof Error ? err.message : '加载 RP 请求原文失败')
     expandedSampleId.value = null
   } finally {
@@ -429,9 +439,18 @@ function formatJsonPayload(payload: unknown): string {
               >
                 <div class="flex items-center gap-2 flex-wrap">
                   <h3 class="text-base font-bold text-gray-900 truncate">
-                    {{ privacyStore.maskPlayerName(detail.player.display_name, detail.player.discord_id) }}
+                    {{ privacyStore.maskPlayerName(detail.player.display_name, detail.player.discord_id || detail.player.player_id) }}
                   </h3>
-                  <Badge size="sm" variant="blue">
+                  <CompareLink
+                    class="rounded-lg bg-brand-50 px-2 py-1 font-semibold text-brand-700 text-xs hover:underline"
+                    :pair="{ left: detail.player.player_id }"
+                  >
+                    选号并排比对 ↗
+                  </CompareLink>
+                  <Badge
+                    size="sm"
+                    variant="blue"
+                  >
                     {{ detail.player.source === 'config' ? '常驻' : detail.player.source === 'admin' ? '手动' : 'Discord' }}
                   </Badge>
                   <Badge
@@ -473,9 +492,12 @@ function formatJsonPayload(payload: unknown): string {
                   </span>
                 </div>
                 <div class="flex flex-wrap gap-1.5 text-xs">
-                  <span v-for="(entry, index) in detail.player.available_summary" :key="index"
+                  <span
+                    v-for="(entry, index) in detail.player.available_summary"
+                    :key="index"
                     :title="entry.remaining === -1 ? '不限次数' : '剩余次数'"
-                    class="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-800">
+                    class="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-800"
+                  >
                     {{ entry.model }} · {{ entry.remaining === -1 ? '∞' : entry.remaining }}
                   </span>
                 </div>
@@ -504,6 +526,7 @@ function formatJsonPayload(payload: unknown): string {
               <Button
                 variant="primary"
                 size="sm"
+                :disabled="privacyStore.screenshotMode"
                 @click="quickGrantOpen = !quickGrantOpen"
               >
                 <Gift class="w-3.5 h-3.5" />
@@ -545,7 +568,7 @@ function formatJsonPayload(payload: unknown): string {
             <template v-else-if="detail">
               <!-- Quick Inline Direct Grant Panel -->
               <div
-                v-if="quickGrantOpen"
+                v-if="quickGrantOpen && !privacyStore.screenshotMode"
                 class="p-4 rounded-2xl bg-emerald-50/60 border border-emerald-200/80 space-y-3"
               >
                 <div class="flex items-center justify-between">
@@ -642,13 +665,20 @@ function formatJsonPayload(payload: unknown): string {
                 </div>
               </div>
 
+              <PlayerEvidence
+                :detail="detail"
+                @released="loadPlayerDetail"
+              />
+
               <section
                 v-for="group in footprints"
                 :key="group.title"
                 class="rounded-2xl border border-gray-200/80 p-4 space-y-3 text-xs"
               >
                 <div class="flex items-center justify-between gap-2">
-                  <h3 class="font-bold text-gray-900">{{ group.title }}</h3>
+                  <h3 class="font-bold text-gray-900">
+                    {{ group.title }}
+                  </h3>
                   <span class="text-gray-500">{{ group.count }}</span>
                 </div>
                 <p
@@ -670,8 +700,12 @@ function formatJsonPayload(payload: unknown): string {
                       <div
                         v-if="'device_id' in record"
                         class="font-mono break-all text-indigo-800"
-                      >{{ privacyStore.maskDeviceId(record.device_id) }}
-                        <span v-if="record.device_id.startsWith('ipua_')" class="text-gray-500">（按 IP 与客户端推测）</span>
+                      >
+                        {{ privacyStore.maskDeviceId(record.device_id) }}
+                        <span
+                          v-if="record.device_id.startsWith('ipua_')"
+                          class="text-gray-500"
+                        >（按 IP 与客户端推测）</span>
                       </div>
                       <FootprintIp
                         :ip="'ip' in record ? record.ip : record.last_ip"
@@ -691,69 +725,15 @@ function formatJsonPayload(payload: unknown): string {
                       v-if="record.last_ua && !privacyStore.screenshotMode"
                       class="basis-full text-[11px] text-gray-500"
                     >
-                      <summary class="cursor-pointer">原始 User-Agent</summary>
-                      <p class="mt-1 font-mono break-all">{{ record.last_ua }}</p>
+                      <summary class="cursor-pointer">
+                        原始 User-Agent
+                      </summary>
+                      <p class="mt-1 font-mono break-all">
+                        {{ record.last_ua }}
+                      </p>
                     </details>
                   </li>
                 </ul>
-              </section>
-
-              <section class="rounded-2xl border border-gray-200/80 p-4 space-y-3 text-xs">
-                <h3 class="font-bold text-gray-900">
-                  同 IP / 同设备关联账号 · {{ detail.player.related_user_count }} 人
-                </h3>
-                <div
-                  v-for="group in [
-                    { label: '同 IP', peers: detail.shared_ip_accounts },
-                    { label: '同设备', peers: detail.shared_device_accounts },
-                  ]"
-                  :key="group.label"
-                  class="rounded-xl bg-amber-50 border border-amber-200/70 p-3"
-                >
-                  <h4 class="font-bold text-amber-900">
-                    {{ group.label }} · {{ group.peers.length }} 人
-                  </h4>
-                  <ul
-                    v-if="group.peers.length"
-                    class="mt-1 max-h-48 overflow-y-auto divide-y divide-amber-200/60"
-                  >
-                    <li
-                      v-for="peer in group.peers"
-                      :key="peer.discord_id"
-                      class="py-2 space-y-1"
-                    >
-                      <div class="flex flex-wrap items-center gap-x-2">
-                        <strong>{{ privacyStore.maskPlayerName(peer.display_name || peer.discord_username, peer.discord_id) }}</strong>
-                        <span class="font-mono text-gray-600">{{ privacyStore.maskDiscordId(peer.discord_id) }}</span>
-                        <span
-                          v-if="'shared_ips' in peer"
-                          class="ml-auto text-[11px] text-gray-500"
-                        >{{ formatBeijingTime(peer.last_seen_at) }}</span>
-                      </div>
-                      <div
-                        v-if="'shared_ips' in peer"
-                        class="flex flex-wrap gap-2"
-                      >
-                        <FootprintIp
-                          v-for="ip in peer.shared_ips"
-                          :key="ip"
-                          :ip="ip"
-                          :country="peer.shared_ip_countries[ip] || ''"
-                        />
-                      </div>
-                      <div v-else>
-                        <div
-                          v-for="device in peer.shared_devices"
-                          :key="device.device_id"
-                          class="flex flex-wrap items-center gap-2"
-                        >
-                          <span class="font-mono break-all text-indigo-800">{{ privacyStore.maskDeviceId(device.device_id) }}</span>
-                          <span class="text-[11px] text-gray-500">{{ formatBeijingTime(device.last_seen_at) }}</span>
-                        </div>
-                      </div>
-                    </li>
-                  </ul>
-                </div>
               </section>
 
               <!-- 1. 此刻 /v1/models 可见模型预览（折叠胶囊列表） -->
@@ -869,7 +849,7 @@ function formatJsonPayload(payload: unknown): string {
 
                 <!-- Simulation Output -->
                 <div
-                  v-if="simResult"
+                  v-if="simResult && !privacyStore.screenshotMode"
                   class="p-3.5 rounded-xl border text-xs space-y-2"
                   :class="
                     simResult.allowed
@@ -896,7 +876,7 @@ function formatJsonPayload(payload: unknown): string {
                       @click="
                         copy(
                           privacyStore.sanitizeText(
-                            `【模型可用性诊断】${privacyStore.maskPlayerName(detail.player.display_name, detail.player.discord_id)} · 请求 ${simResult.model}\n结论：${simResult.explanation}`
+                            `【模型可用性诊断】${privacyStore.maskPlayerName(detail.player.display_name, detail.player.discord_id || detail.player.player_id)} · 请求 ${simResult.model}\n结论：${simResult.explanation}`
                           ),
                           'sim_copy',
                           '已复制白话诊断结论'
@@ -912,7 +892,10 @@ function formatJsonPayload(payload: unknown): string {
                     <span>基座: {{ simResult.base_model }}</span>
                     <span>· 渠道: {{ simResult.channel.toUpperCase() }}</span>
                     <span v-if="simResult.grant_title">· 命中包: {{ simResult.grant_title }}</span>
-                    <span v-if="simResult.remaining_in_source === -1" title="不限次数">· ∞</span>
+                    <span
+                      v-if="simResult.remaining_in_source === -1"
+                      title="不限次数"
+                    >· ∞</span>
                     <span v-else-if="simResult.remaining_in_source !== null">· 余 {{ simResult.remaining_in_source }} 次</span>
                     <span>· 状态码: {{ simResult.reason_code }}</span>
                   </div>
@@ -962,7 +945,7 @@ function formatJsonPayload(payload: unknown): string {
                           ▶ 下次优先扣减
                         </span>
                         <span class="text-xs font-bold text-gray-900">
-                          {{ g.title || '未命名额度包' }}
+                          {{ privacyStore.screenshotMode ? '额度包' : g.title || '未命名额度包' }}
                         </span>
                         <span class="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 text-[10px] font-medium">
                           {{ sourceTypeLabel(g.source_type) }}
@@ -1051,7 +1034,7 @@ function formatJsonPayload(payload: unknown): string {
                         </Badge>
                         <span class="font-mono font-semibold text-gray-900">{{ slot.model }}</span>
                         <span class="text-gray-500 truncate max-w-[220px]">
-                          {{ privacyStore.sanitizeText(slot.error_message || '上游响应异常') }}
+                          {{ privacyStore.screenshotMode ? '详情已隐藏' : privacyStore.sanitizeText(slot.error_message || '上游响应异常') }}
                         </span>
                       </div>
 
@@ -1074,7 +1057,7 @@ function formatJsonPayload(payload: unknown): string {
 
                     <!-- Expanded Failure Slot Topology -->
                     <div
-                      v-if="expandedSlotId === slot.slot_id"
+                      v-if="!privacyStore.screenshotMode && expandedSlotId === slot.slot_id"
                       class="px-3.5 py-3 bg-white border-t border-rose-100 text-[11px] font-mono space-y-1.5"
                     >
                       <div
@@ -1148,7 +1131,7 @@ function formatJsonPayload(payload: unknown): string {
                           >
                             {{ sample.channel }}
                           </span>
-                          <span class="font-mono font-bold text-gray-900">{{ sample.model }}</span>
+                          <span class="font-mono font-bold text-gray-900">{{ privacyStore.screenshotMode ? '模型已隐藏' : sample.model }}</span>
                           <Badge
                             size="sm"
                             :variant="sample.http_status >= 200 && sample.http_status < 300 ? 'green' : 'red'"
@@ -1167,7 +1150,7 @@ function formatJsonPayload(payload: unknown): string {
                         </div>
 
                         <div
-                          v-if="sample.detected_presets && sample.detected_presets.length > 0"
+                          v-if="!privacyStore.screenshotMode && sample.detected_presets && sample.detected_presets.length > 0"
                           class="flex flex-wrap gap-1 pt-0.5"
                         >
                           <span

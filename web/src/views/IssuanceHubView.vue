@@ -38,6 +38,7 @@ import { useClipboard } from '@/composables/useClipboard.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import Button from '@/components/ui/Button.vue'
 import Badge from '@/components/ui/Badge.vue'
+import PoolEvidenceBadges from '@/components/players/PoolEvidenceBadges.vue'
 import FootprintIp from '@/components/players/FootprintIp.vue'
 import Modal from '@/components/ui/Modal.vue'
 import ModelSelectorField from '@/components/distribution/ModelSelectorField.vue'
@@ -1638,8 +1639,12 @@ function verdictPill(verdict: string) {
                     :disabled="isPoolModeLocked"
                     class="w-full px-3 py-2 text-xs bg-white border border-gray-200 rounded-xl disabled:bg-gray-100"
                   >
-                    <option value="scheduled">定时报名自动开奖</option>
-                    <option value="instant">名额池即抽即开</option>
+                    <option value="scheduled">
+                      定时报名自动开奖
+                    </option>
+                    <option value="instant">
+                      名额池即抽即开
+                    </option>
                   </select>
                 </div>
               </div>
@@ -1968,8 +1973,8 @@ function verdictPill(verdict: string) {
                         <span
                           v-else-if="
                             pool.status === 'drawn' &&
-                            pool.public_visible &&
-                            pool.public_auto_hide_at
+                              pool.public_visible &&
+                              pool.public_auto_hide_at
                           "
                           class="ml-1 text-[11px] text-gray-400"
                         >
@@ -2018,8 +2023,14 @@ function verdictPill(verdict: string) {
                       :loading="poolActionBusyId === pool.id"
                       @click="handleTogglePoolVisibility(pool)"
                     >
-                      <EyeOff v-if="pool.public_visible" class="w-3.5 h-3.5 text-gray-500" />
-                      <Eye v-else class="w-3.5 h-3.5 text-brand-600" />
+                      <EyeOff
+                        v-if="pool.public_visible"
+                        class="w-3.5 h-3.5 text-gray-500"
+                      />
+                      <Eye
+                        v-else
+                        class="w-3.5 h-3.5 text-brand-600"
+                      />
                       <span>{{ pool.public_visible ? '前端隐藏' : '前端显示' }}</span>
                     </Button>
                     <Button
@@ -2091,8 +2102,12 @@ function verdictPill(verdict: string) {
                   "
                   @click="directForm.targetMode = 'players'"
                 >
-                  <div class="font-bold text-gray-900">① 指定玩家</div>
-                  <div class="text-[11px] text-gray-500 mt-0.5">昵称 / Discord ID 多行粘贴</div>
+                  <div class="font-bold text-gray-900">
+                    ① 指定玩家
+                  </div>
+                  <div class="text-[11px] text-gray-500 mt-0.5">
+                    昵称 / Discord ID 多行粘贴
+                  </div>
                 </button>
 
                 <button
@@ -2105,8 +2120,12 @@ function verdictPill(verdict: string) {
                   "
                   @click="directForm.targetMode = 'group'"
                 >
-                  <div class="font-bold text-gray-900">② 按身份组批量</div>
-                  <div class="text-[11px] text-gray-500 mt-0.5">向组内全部启用成员普发</div>
+                  <div class="font-bold text-gray-900">
+                    ② 按身份组批量
+                  </div>
+                  <div class="text-[11px] text-gray-500 mt-0.5">
+                    向组内全部启用成员普发
+                  </div>
                 </button>
 
                 <button
@@ -2119,8 +2138,12 @@ function verdictPill(verdict: string) {
                   "
                   @click="directForm.targetMode = 'fault_window'; directForm.title = '故障时段自动补偿'"
                 >
-                  <div class="font-bold text-gray-900">③ 按故障时段补偿</div>
-                  <div class="text-[11px] text-gray-500 mt-0.5">自动筛选遭遇 5xx/429 玩家</div>
+                  <div class="font-bold text-gray-900">
+                    ③ 按故障时段补偿
+                  </div>
+                  <div class="text-[11px] text-gray-500 mt-0.5">
+                    自动筛选遭遇 5xx/429 玩家
+                  </div>
                 </button>
               </div>
 
@@ -2163,7 +2186,7 @@ function verdictPill(verdict: string) {
                       class="px-2 py-0.5 rounded-lg text-[11px] bg-white hover:bg-brand-50 border border-gray-200 hover:border-brand-300 text-gray-700 cursor-pointer"
                       @click="appendPlayerToDirect(p)"
                     >
-                      + {{ privacyStore.maskPlayerName(p.display_name, p.discord_id) }}
+                      + {{ privacyStore.maskPlayerName(p.display_name, p.discord_id || p.player_id) }}
                     </button>
                   </div>
                 </div>
@@ -2264,7 +2287,9 @@ function verdictPill(verdict: string) {
               </div>
 
               <div class="space-y-1.5">
-                <div class="text-xs font-semibold text-gray-700">奖励开放模型</div>
+                <div class="text-xs font-semibold text-gray-700">
+                  奖励开放模型
+                </div>
                 <ModelSelectorField
                   v-model="directForm.allowedModels"
                   :catalog="catalog"
@@ -2293,8 +2318,12 @@ function verdictPill(verdict: string) {
                       v-model="directForm.expiryMode"
                       class="w-full px-3 py-1.5 text-xs bg-white border border-gray-200 rounded-xl"
                     >
-                      <option value="ttl">按有效小时数</option>
-                      <option value="datetime">指定北京时间截止点</option>
+                      <option value="ttl">
+                        按有效小时数
+                      </option>
+                      <option value="datetime">
+                        指定北京时间截止点
+                      </option>
                     </select>
                   </div>
 
@@ -2418,7 +2447,9 @@ function verdictPill(verdict: string) {
               </div>
 
               <div class="space-y-1.5">
-                <div class="text-xs font-semibold text-gray-700">奖励开放模型</div>
+                <div class="text-xs font-semibold text-gray-700">
+                  奖励开放模型
+                </div>
                 <ModelSelectorField
                   v-model="redeemForm.allowedModels"
                   :catalog="catalog"
@@ -2638,13 +2669,27 @@ function verdictPill(verdict: string) {
           <table class="w-full text-left border-collapse text-xs">
             <thead>
               <tr class="bg-gray-50/80 border-b border-gray-100 text-[11px] font-semibold text-gray-500">
-                <th class="py-3 px-4">来源 / 批次标题</th>
-                <th class="py-3 px-3">开放模型</th>
-                <th class="py-3 px-3 text-right">人数 × 份额</th>
-                <th class="py-3 px-3">已用 / 总发 (兑现率)</th>
-                <th class="py-3 px-3 text-right">当前剩余有效</th>
-                <th class="py-3 px-3">到期时间</th>
-                <th class="py-3 px-4 text-right">操作</th>
+                <th class="py-3 px-4">
+                  来源 / 批次标题
+                </th>
+                <th class="py-3 px-3">
+                  开放模型
+                </th>
+                <th class="py-3 px-3 text-right">
+                  人数 × 份额
+                </th>
+                <th class="py-3 px-3">
+                  已用 / 总发 (兑现率)
+                </th>
+                <th class="py-3 px-3 text-right">
+                  当前剩余有效
+                </th>
+                <th class="py-3 px-3">
+                  到期时间
+                </th>
+                <th class="py-3 px-4 text-right">
+                  操作
+                </th>
               </tr>
             </thead>
             <tbody class="divide-y divide-gray-100">
@@ -2783,13 +2828,21 @@ function verdictPill(verdict: string) {
           <table class="w-full text-left border-collapse text-xs">
             <thead>
               <tr class="bg-gray-50 text-gray-500 font-semibold border-b border-gray-100">
-                <th class="py-2.5 px-3.5">Discord 玩家</th>
+                <th class="py-2.5 px-3.5">
+                  Discord 玩家
+                </th>
                 <th class="py-2.5 px-3.5">
                   报名 IP
                 </th>
-                <th class="py-2.5 px-3.5">参与时间 (UTC+8)</th>
-                <th class="py-2.5 px-3.5">状态</th>
-                <th class="py-2.5 px-3.5">绑定专属密钥</th>
+                <th class="py-2.5 px-3.5">
+                  参与时间 (UTC+8)
+                </th>
+                <th class="py-2.5 px-3.5">
+                  状态
+                </th>
+                <th class="py-2.5 px-3.5">
+                  绑定专属密钥
+                </th>
               </tr>
             </thead>
             <tbody class="divide-y divide-gray-100">
@@ -2805,6 +2858,10 @@ function verdictPill(verdict: string) {
                   <div class="text-[11px] text-gray-400 font-mono">
                     {{ privacyStore.maskDiscordUsername(entry.username) }} · {{ privacyStore.maskDiscordId(entry.discord_id) }}
                   </div>
+                  <PoolEvidenceBadges
+                    :entry="entry"
+                    :entries="activePoolDetail.entries"
+                  />
                 </td>
                 <td class="py-2.5 px-3.5">
                   <FootprintIp
@@ -2814,7 +2871,7 @@ function verdictPill(verdict: string) {
                   <Badge
                     v-if="entry.same_ip_in_pool > 0"
                     size="sm"
-                    variant="amber"
+                    variant="gray"
                   >
                     同池同 IP 另有 {{ entry.same_ip_in_pool }} 人
                   </Badge>

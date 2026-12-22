@@ -20,6 +20,8 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from aistudio_api.api.dependencies import is_api_key_authorized
 from aistudio_api.api.state import runtime_state
 from aistudio_api.application.account_orchestrator import ensure_active_account
+from aistudio_api.config import settings
+from aistudio_api.distribution import enforcer
 from aistudio_api.infrastructure.account.cookie_codec import (
     build_makersuite_headers,
     filter_minimal_cookies,
@@ -262,6 +264,25 @@ async def bidi_generate_content_ws(websocket: WebSocket, version: str) -> None:
     if not _check_ws_api_key(websocket):
         await websocket.close(code=1008, reason="Unauthorized API key")
         return
+
+    pause_state = enforcer.get_call_admission_pause()
+    if pause_state["paused"]:
+        ws_tok = enforcer.extract_token(websocket)
+        admin_pw = (settings.web_password or "").strip()
+        if not (admin_pw and ws_tok and secrets.compare_digest(ws_tok, admin_pw)):
+            await websocket.accept()
+            await websocket.send_json(
+                {
+                    "error": {
+                        "code": 503,
+                        "message": pause_state["message"],
+                        "status": "UNAVAILABLE",
+                        "reason": "calls_temporarily_paused",
+                    }
+                }
+            )
+            await websocket.close(code=1013)
+            return
 
     await websocket.accept()
     logger.info("Gemini Live WebSocket 已连接: version=%s", version)

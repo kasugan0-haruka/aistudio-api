@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import secrets
@@ -15,6 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from fnmatch import fnmatchcase
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -251,14 +253,13 @@ def _record_api_ip(conn: HTTPConnection, uid: str, now: float) -> None:
     if not is_player_ip(ip):
         return
     # API clients cannot send the browser's /claim-scoped device cookie.
-    # Label fallback observations separately: IP + UA is not proof of a device.
     client_id = conn.headers.get("x-device-id", "").strip()[:256]
-    signal = client_id or (ip + "\0" + ua if ua else "")
-    device = ""
-    if signal:
-        prefix = "api_" if client_id else "ipua_"
-        device = prefix + hashlib.sha256(signal.encode()).hexdigest()[:24]
-    key = (uid, ip, device if client_id else "")
+    device = (
+        "api_" + hashlib.sha256(client_id.encode()).hexdigest()[:24]
+        if client_id
+        else ""
+    )
+    key = (uid, ip, device)
     with _ip_lock:
         last = _ip_throttle.get(key)
         if last is not None and now - last < 3600:
@@ -503,6 +504,8 @@ def check_model_allowed(request: Request, requested_model: str) -> ResolvedToken
     policy = get_request_policy(request)
     if policy.is_admin or policy.is_anonymous:
         return policy
+    if not policy.is_admin and not policy.is_anonymous and request.method != "GET":
+        _enforce_call_admission_not_paused(policy)
     if policy.account_uid and request.method == "GET":
         if not _user_has_usable_quota_for_model(policy, requested_model):
             raise HTTPException(
@@ -524,6 +527,9 @@ def check_model_allowed(request: Request, requested_model: str) -> ResolvedToken
                 for g in policy.active_grants
             )
         ):
+            from . import call_journal
+
+            call_journal.personal_quota()
             raise HTTPException(
                 status_code=429,
                 detail={
@@ -571,6 +577,9 @@ def filter_model_items(
 # ─── In-Memory Rolling 60s RPM & Active Concurrency + Fault-Free Quota Lease ───
 
 _ENFORCER_LOCK = threading.RLock()
+_CALL_PAUSE_SETTING_KEY = "call_admission_pause"
+DEFAULT_CALL_PAUSE_MESSAGE = "网关临时维护中，暂停接收新的调用请求，请稍后再试～"
+_admission_pause_cache: tuple[Path, dict[str, Any]] | None = None
 _rpm_windows: dict[str, deque[float]] = {}
 _inflight_by_key: dict[str, int] = {}
 _inflight_base_by_key: dict[str, int] = {}
@@ -581,8 +590,10 @@ _inflight_by_group: dict[str, int] = {}
 
 
 def reset_enforcer_state() -> None:
+    global _admission_pause_cache
     reset_ip_throttle_cache()
     with _ENFORCER_LOCK:
+        _admission_pause_cache = None
         _rpm_windows.clear()
         _inflight_by_key.clear()
         _inflight_base_by_key.clear()
@@ -591,6 +602,92 @@ def reset_enforcer_state() -> None:
         _inflight_by_grant_bucket.clear()
         _inflight_by_group.clear()
     set_current_request_caller(None)
+
+
+def get_call_admission_pause() -> dict[str, Any]:
+    """Return current user call admission pause state with zero DB creation for guests."""
+    global _admission_pause_cache
+    db_path = distribution_store.db_path()
+    with _ENFORCER_LOCK:
+        if _admission_pause_cache is not None and _admission_pause_cache[0] == db_path:
+            return dict(_admission_pause_cache[1])
+
+    default_state: dict[str, Any] = {
+        "paused": False,
+        "message": DEFAULT_CALL_PAUSE_MESSAGE,
+        "updated_at": 0.0,
+    }
+    loaded = dict(default_state)
+    with distribution_store.connect(create=False) as conn:
+        if conn is not None:
+            row = conn.execute(
+                "SELECT value FROM admin_settings WHERE name=?",
+                (_CALL_PAUSE_SETTING_KEY,),
+            ).fetchone()
+            if row and row["value"]:
+                try:
+                    parsed = json.loads(str(row["value"]))
+                    if isinstance(parsed, dict):
+                        msg = str(parsed.get("message") or "").strip()[:500]
+                        loaded = {
+                            "paused": bool(parsed.get("paused", False)),
+                            "message": msg or DEFAULT_CALL_PAUSE_MESSAGE,
+                            "updated_at": float(parsed.get("updated_at") or 0.0),
+                        }
+                except (ValueError, TypeError):
+                    pass
+
+    with _ENFORCER_LOCK:
+        _admission_pause_cache = (db_path, dict(loaded))
+    return loaded
+
+
+def set_call_admission_pause(
+    *, paused: bool, message: str | None = None, now_ts: float | None = None
+) -> dict[str, Any]:
+    """Persist and hot-update user call admission pause switch and custom error message."""
+    global _admission_pause_cache
+    now = time.time() if now_ts is None else float(now_ts)
+    current = get_call_admission_pause()
+    if message is None:
+        clean_msg = str(current.get("message") or DEFAULT_CALL_PAUSE_MESSAGE)
+    else:
+        clean_msg = message.strip()[:500] or DEFAULT_CALL_PAUSE_MESSAGE
+    state: dict[str, Any] = {
+        "paused": bool(paused),
+        "message": clean_msg,
+        "updated_at": now,
+    }
+    db_path = distribution_store.db_path()
+    with distribution_store.connect() as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO admin_settings VALUES(?,?)",
+            (_CALL_PAUSE_SETTING_KEY, json.dumps(state, ensure_ascii=False)),
+        )
+    with _ENFORCER_LOCK:
+        _admission_pause_cache = (db_path, dict(state))
+    return dict(state)
+
+
+def _enforce_call_admission_not_paused(policy: ResolvedTokenPolicy) -> None:
+    if policy.is_admin or policy.is_anonymous:
+        return
+    state = get_call_admission_pause()
+    if not state["paused"]:
+        return
+    msg = str(state.get("message") or DEFAULT_CALL_PAUSE_MESSAGE)
+    from . import call_journal
+
+    call_journal.calls_paused(msg)
+    raise HTTPException(
+        status_code=503,
+        detail={
+            "message": msg,
+            "type": "service_unavailable_error",
+            "code": "calls_temporarily_paused",
+        },
+        headers={"Retry-After": "60"},
+    )
 
 
 def active_concurrency_for_key(token_key: str) -> int:
@@ -837,9 +934,9 @@ def acquire_token_lease(
     if state is not None:
         state.token_policy = policy
         state.caller = None if policy.is_anonymous else policy.caller
-    if not simulate:
-        from . import call_journal
+    from . import call_journal
 
+    if not simulate:
         call_journal.bind(request, requested_model, None, False)
         set_current_request_caller(None if policy.is_anonymous else policy.caller)
 
@@ -850,6 +947,9 @@ def acquire_token_lease(
             _released=True,
             _settled=True,
         )
+
+    if not simulate:
+        _enforce_call_admission_not_paused(policy)
 
     date_key = _today_bjt_key(now)
 
@@ -948,6 +1048,10 @@ def acquire_token_lease(
                     policy.base_allowed_models, requested_model
                 ):
                     if saw_matching_exhausted_grant:
+                        if not simulate and not _user_has_usable_quota_for_model(
+                            policy, requested_model
+                        ):
+                            call_journal.personal_quota()
                         raise HTTPException(
                             status_code=429,
                             detail={
@@ -965,17 +1069,28 @@ def acquire_token_lease(
                         },
                     )
 
-                selected_base_bucket = _validate_base_quota_locked(
-                    token_key=key,
-                    requested_model=requested_model,
-                    unlimited_quota=bool(m_row["unlimited_quota"]),
-                    quota_requests=int(m_row["quota_requests"] or 0),
-                    used_requests=int(m_row["used_requests"] or 0),
-                    model_quotas=dict(m_row["model_quotas"] or {}),
-                    used_model_quotas=dict(m_row["used_model_quotas"] or {}),
-                    is_user_token=policy.source == "user",
-                    saw_matching_exhausted_grant=saw_matching_exhausted_grant,
-                )
+                try:
+                    selected_base_bucket = _validate_base_quota_locked(
+                        token_key=key,
+                        requested_model=requested_model,
+                        unlimited_quota=bool(m_row["unlimited_quota"]),
+                        quota_requests=int(m_row["quota_requests"] or 0),
+                        used_requests=int(m_row["used_requests"] or 0),
+                        model_quotas=dict(m_row["model_quotas"] or {}),
+                        used_model_quotas=dict(m_row["used_model_quotas"] or {}),
+                        is_user_token=policy.source == "user",
+                        saw_matching_exhausted_grant=saw_matching_exhausted_grant,
+                    )
+                except HTTPException as exc:
+                    if (
+                        exc.status_code == 429
+                        and not simulate
+                        and not _user_has_usable_quota_for_model(
+                            policy, requested_model
+                        )
+                    ):
+                        call_journal.personal_quota()
+                    raise
                 funded_by_base = True
                 eff_conc = _combine_positive_limit(
                     policy.token_max_concurrency, policy.group_max_concurrency

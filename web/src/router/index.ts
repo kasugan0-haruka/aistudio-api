@@ -29,6 +29,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '额度发放中心' },
   },
   {
+    path: '/players/compare',
+    name: 'player-compare',
+    component: () => import('@/views/PlayerCompareView.vue'),
+    meta: { title: '双号证据并排比对' },
+  },
+  {
     path: '/players',
     name: 'players',
     component: PlayersView,

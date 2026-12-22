@@ -24,6 +24,7 @@ import { useClipboard } from '@/composables/useClipboard.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import Button from '@/components/ui/Button.vue'
 import Badge from '@/components/ui/Badge.vue'
+import PoolEvidenceBadges from '@/components/players/PoolEvidenceBadges.vue'
 import FootprintIp from '@/components/players/FootprintIp.vue'
 import Modal from '@/components/ui/Modal.vue'
 import StatCard from '@/components/ui/StatCard.vue'
@@ -1117,6 +1118,10 @@ async function handleDeletePool(pool: LotteryPool) {
                   <div class="text-[11px] text-gray-400 font-mono">
                     {{ privacyStore.maskDiscordUsername(entry.username) }} · {{ privacyStore.maskDiscordId(entry.discord_id) }}
                   </div>
+                  <PoolEvidenceBadges
+                    :entry="entry"
+                    :entries="activeDetail.entries"
+                  />
                 </td>
                 <td class="py-2.5 px-3.5">
                   <FootprintIp
@@ -1126,7 +1131,7 @@ async function handleDeletePool(pool: LotteryPool) {
                   <Badge
                     v-if="entry.same_ip_in_pool > 0"
                     size="sm"
-                    variant="amber"
+                    variant="gray"
                   >
                     同池同 IP 另有 {{ entry.same_ip_in_pool }} 人
                   </Badge>

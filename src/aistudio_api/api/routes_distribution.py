@@ -19,6 +19,7 @@ from aistudio_api.distribution import (
 from aistudio_api.distribution.store import distribution_store
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
+from .routes_evidence import admin as evidence_admin
 from .routes_panel import router as panel_router
 
 if TYPE_CHECKING:
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 
 router = APIRouter(prefix="/api/distribution", tags=["distribution"])
 router.include_router(panel_router)
+router.include_router(evidence_admin)
 
 
 class GroupCreateRequest(BaseModel):
@@ -305,7 +307,7 @@ async def get_available_models_catalog(
 
 
 @router.get("/pools")
-async def list_lottery_pools() -> dict[str, Any]:
+def list_lottery_pools() -> dict[str, Any]:
     return {"items": lottery.list_pools(include_entries_summary=True)}
 
 
@@ -325,7 +327,7 @@ async def update_lottery_display_settings(
 
 
 @router.get("/pools/{pool_id}")
-async def get_lottery_pool(pool_id: str) -> dict[str, Any]:
+def get_lottery_pool(pool_id: str) -> dict[str, Any]:
     detail = lottery.get_pool_detail(pool_id)
     if detail is None:
         raise HTTPException(status_code=404, detail="未找到该奖池")
@@ -371,7 +373,7 @@ async def set_lottery_pool_visibility(
 
 
 @router.post("/pools/{pool_id}/draw-now")
-async def draw_lottery_pool_now(pool_id: str) -> dict[str, Any]:
+def draw_lottery_pool_now(pool_id: str) -> dict[str, Any]:
     try:
         drawn = lottery.draw_pool_now(pool_id)
     except ValueError as exc:

@@ -142,6 +142,9 @@ export interface LotteryDisplaySettings {
 }
 
 export interface LotteryEntry {
+  pool_evidence_peers?: Array<Pick<EvidencePeerItem, 'player_id' | 'rule_codes' | 'rules' | 'display_name' | 'discord_username' | 'review'> & {
+    level: 'strong' | 'suspected'
+  }>
   pool_id: string
   discord_id: string
   username: string
@@ -599,7 +602,7 @@ export type MethodBudgetsConfig = Record<string, MethodBudgetRule>
 
 // ─── 2.3 玩家管理、模拟排障与去重全量 RP 请求原文 ───
 
-export type PlayerListFilter = 'all' | 'external' | 'discord' | 'has_quota' | 'exhausted' | 'recent_error' | 'disabled' | 'shared_ip'
+export type PlayerListFilter = 'all' | 'external' | 'discord' | 'has_quota' | 'exhausted' | 'recent_error' | 'disabled' | 'shared_ip' | 'strong' | 'suspected' | 'pending_review'
 
 export interface PlayerAvailableSummaryItem {
   model: string
@@ -608,6 +611,7 @@ export interface PlayerAvailableSummaryItem {
 }
 
 export interface PlayerListItem {
+  evidence_summary: EvidenceSummary
   player_id: string
   discord_id: string | null
   display_name: string
@@ -705,6 +709,12 @@ interface RelatedAccount {
 }
 
 export interface PlayerDetailResponse {
+  evidence_summary: EvidenceSummary
+  evidence_peers: Record<EvidenceLevel, EvidencePeerItem[]>
+  network_profiles: NetworkProfile[]
+  environment_snapshots: Array<SnapshotMeta & { fields: Record<string, unknown>; observed: string[] }>
+  rp_slots: RpSlotItem[]
+  pin_overflows: number
   player: PlayerListItem
   ip_records: Array<PlayerObservation & { ip: string; country: string }>
   device_records: Array<PlayerObservation & {
@@ -894,9 +904,175 @@ export interface UnifiedCallsQuery {
   offset?: number
 }
 
+export interface CallAdmissionPauseState {
+  paused: boolean
+  message: string
+  updated_at: number
+}
+
 export interface UnifiedCallsResponse {
   total: number
   inflight: InflightCallItem[]
   items: UnifiedCallItem[]
   player_groups?: CallPlayerGroupRow[]
+  admission_pause?: CallAdmissionPauseState
+}
+
+export type EvidenceLevel = 'strong' | 'suspected' | 'public_overlap'
+export type EvidenceGroup = 'identity' | 'network' | 'browser' | 'display' | 'graphics' | 'media' | 'locale' | 'runtime' | 'rp'
+export type HitKind = 'gateway_echo' | 'dynamic_growth' | 'static_overlap'
+export type Side = 'left' | 'right'
+
+export interface Frequency {
+  k: number
+  n: number
+  N: number
+}
+
+export interface EvidenceRuleHit extends Frequency {
+  rule_code: 'R1' | 'R2' | 'R3' | 'M1' | 'M2' | 'M3' | 'M4'
+  label: string
+  field?: string
+  reason?: HitKind | 'personal_quota'
+  window?: [number, number]
+  delta?: number
+  note?: string
+  markers?: string[]
+  snapshots?: [number, number]
+  blocks?: string[]
+  requests?: Record<string, string>
+  components?: string[]
+  component_details?: Array<Pick<Frequency, 'k' | 'n'>>
+  verified_direct?: boolean
+}
+
+export interface EvidenceSummary {
+  strong_peer_count: number
+  suspected_peer_count: number
+  shared_gateway_peer_count: number
+  top_reasons: string[]
+  pending_review_count: number
+}
+
+export interface EvidenceReview {
+  subject_a: number
+  subject_b: number
+  verdict: string
+  note: string
+  updated_at: number
+}
+
+export interface EvidencePeerItem {
+  display_name: string | null
+  discord_username: string | null
+  player_id: string
+  level: EvidenceLevel
+  rule_codes: string[]
+  rules: EvidenceRuleHit[]
+  shared_gateways: string[]
+  review?: EvidenceReview | null
+  pending_review: boolean
+}
+
+interface Observation {
+  source: string
+  first_at: number
+  last_at: number
+}
+export interface NetworkProfile extends Frequency, Observation {
+  ip: string
+  ptr?: string
+  snapshot_id?: number
+  network_type?: 'fixed' | 'cgnat' | 'cellular' | 'education' | 'cloud' | 'unknown'
+  known_proxy: boolean
+  province?: string | null
+  city?: string | null
+  isp?: string | null
+  country?: string | null
+}
+
+export interface SnapshotMeta extends Observation {
+  snapshot_id: number
+  hits: number
+}
+
+export interface RpSlotItem extends Partial<PlayerRpSampleSummary> {
+  request_id: string
+  sample_id: string
+  content_hash: string
+  captured_at: number
+  updated_at: number
+  hit_count: number
+  flow_id: number | null
+  branch_of: string | null
+  has_body: number | boolean
+  has_output: number | boolean
+  state: string | null
+  out_flags: number
+  pins: Array<{ peer_player_id: string; pin_id: number; rule_code: string; expires_at: number; created_at: number }>
+}
+
+export interface PlayerPair {
+  left_player_id: string
+  right_player_id: string
+}
+export interface CompareRequest extends PlayerPair {
+  left_snapshot_id?: number | null
+  right_snapshot_id?: number | null
+}
+export interface PayloadsRequest extends PlayerPair {
+  left_request_id?: string | null
+  right_request_id?: string | null
+  left_sample_id?: string | null
+  right_sample_id?: string | null
+}
+export type ReviewRequest = PlayerPair & Pick<EvidenceReview, 'verdict' | 'note'>
+
+export interface ComparedField {
+  field: string
+  left: (Observation & Frequency & { value: unknown }) | null
+  right: (Observation & Frequency & { value: unknown }) | null
+  classification: 'rare' | 'common' | 'different' | 'unobserved'
+}
+
+export interface EvidenceComparison {
+  summary: { level: EvidenceLevel; rules: EvidenceRuleHit[] }
+  groups: Array<{ group: EvidenceGroup; fields: ComparedField[] }>
+  left_snapshot_id: number | null
+  right_snapshot_id: number | null
+  snapshots: Record<Side, SnapshotMeta[]>
+  rp_slots: Record<Side, RpSlotItem[]>
+  recommendations: Array<Record<string, string>>
+  review: EvidenceReview | null
+}
+
+export interface RpPayload {
+  player_id: string
+  request_id: string
+  sample_id: string
+  request_payload: Record<string, unknown> | null
+  out_text: string
+  out_flags: number
+}
+export interface RpLocation {
+  message_index: number
+  start: number
+  end: number
+}
+export interface RpInterval extends Frequency {
+  kind: number
+  classification: HitKind
+  left: RpLocation[]
+  right: RpLocation[]
+}
+export interface RpComparison {
+  left: RpPayload
+  right: RpPayload
+  alignment: Array<{
+    left: number | null
+    right: number | null
+    classification: HitKind | 'modified' | 'single_side'
+  }>
+  intervals: RpInterval[]
+  blocks: Array<Frequency & { kind: number; classification: string }>
 }

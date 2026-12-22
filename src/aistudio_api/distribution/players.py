@@ -12,6 +12,7 @@ from fastapi import HTTPException, Request
 from . import call_journal as journal, enforcer, issuance
 from .client_meta import summarize_user_agent
 from .diagnostics import _known_secrets, safe_caller_label
+from .evidence import query as evidence
 from .store import distribution_store as db, is_player_ip, normalize_client_ip
 
 
@@ -105,6 +106,51 @@ def _player(token, group, stats):
     }
 
 
+def _footprint_counts(conn, uid, values):
+    # Keep each exit's owners once. A busy gateway shared by thousands of
+    # players must not produce one row per ordered pair in the legacy stats.
+    sources = (("user_ip_records", "ip"), ("user_device_records", "device_id"))
+    owners: dict[tuple[int, str], set[str]] = defaultdict(set)
+    footprints: dict[str, tuple[list[set[str]], list[set[str]]]] = {}
+    for kind, (table, column) in enumerate(sources):
+        where = (
+            f"WHERE {column} IN (SELECT {column} FROM {table} WHERE discord_id=?)"
+            if uid
+            else ""
+        )
+        for user, value in conn.execute(
+            f"SELECT discord_id,{column} FROM {table} {where}", (uid,) if uid else ()
+        ):
+            if not value or (not kind and not is_player_ip(value)):
+                continue
+            group = owners[kind, value]
+            group.add(user)
+            if not uid or uid == user:
+                footprints.setdefault(user, ([], []))[kind].append(group)
+
+    def count(groups: list[set[str]]) -> int:
+        if not groups:
+            return 0
+        largest = max(groups, key=len)
+        extra = {
+            user
+            for group in groups
+            if group is not largest
+            for user in group
+            if user not in largest
+        }
+        return len(largest) - 1 + len(extra)
+
+    for user, (ips, devices) in footprints.items():
+        values[user].update(
+            distinct_ip_count=len(ips),
+            device_count=len(devices),
+            shared_ip_user_count=count(ips),
+            shared_device_user_count=count(devices),
+            related_user_count=count(ips + devices),
+        )
+
+
 def _stats(uid=None, query=""):
     now = time.time()
     start = journal.window_start("quota_day", now)
@@ -165,34 +211,7 @@ def _stats(uid=None, query=""):
                 last_ua_summary=summarize_user_agent(r[4] or ""),
                 last_ip_source=r[5] or "",
             )
-        conn.create_function("is_player_ip", 1, is_player_ip, deterministic=True)
-        mine = "AND mine.discord_id=?" if uid else ""
-        for r in conn.execute(
-            f"""WITH matches(uid, ip, device_id, peer) AS (
-                SELECT mine.discord_id, mine.ip, NULL, peer.discord_id
-                FROM user_ip_records mine LEFT JOIN user_ip_records peer
-                    ON peer.ip=mine.ip AND peer.discord_id<>mine.discord_id
-                WHERE is_player_ip(mine.ip) {mine}
-                UNION ALL
-                SELECT mine.discord_id, NULL, mine.device_id, peer.discord_id
-                FROM user_device_records mine LEFT JOIN user_device_records peer
-                    ON peer.device_id=mine.device_id AND peer.discord_id<>mine.discord_id
-                WHERE mine.device_id<>'' {mine}
-            )
-            SELECT uid, COUNT(DISTINCT ip), COUNT(DISTINCT device_id),
-                   COUNT(DISTINCT peer) FILTER (WHERE ip IS NOT NULL),
-                   COUNT(DISTINCT peer) FILTER (WHERE device_id IS NOT NULL),
-                   COUNT(DISTINCT peer)
-            FROM matches GROUP BY uid""",
-            params * 2,
-        ):
-            values[r[0]].update(
-                distinct_ip_count=r[1],
-                device_count=r[2],
-                shared_ip_user_count=r[3],
-                shared_device_user_count=r[4],
-                related_user_count=r[5],
-            )
+        _footprint_counts(conn, uid, values)
         if query:
             if normalize_client_ip(query) != "unknown":
                 matches = conn.execute(
@@ -215,10 +234,16 @@ def players(q, filter_by, limit, offset):
     q = q.strip().casefold()
     ip = normalize_client_ip(q)
     stats = _stats(query=ip if ip != "unknown" else q)
+    summaries, matches = evidence.summaries(q)
     rows = []
     for t in db.list_unified_tokens():
         info = stats[t["player_id"]]
         row = _player(t, groups.get(t["group_id"], groups["default"]), info)
+        summary = summaries.get(
+            t["player_id"],
+            evidence.summary({"strong": [], "suspected": [], "public_overlap": []}),
+        )
+        row["evidence_summary"] = summary
         last_ip = row["last_ip"] or ""
         footprint_match = info.get("footprint_match") or (
             ip == last_ip if ip != "unknown" else q in last_ip
@@ -227,6 +252,7 @@ def players(q, filter_by, limit, offset):
             q
             and q not in t["name"].casefold()
             and not footprint_match
+            and t["player_id"] not in matches
             and not any(
                 q in str(row[k] or "").casefold()
                 for k in (
@@ -250,6 +276,9 @@ def players(q, filter_by, limit, offset):
             "exhausted": row["enabled"] and not row["available_summary"],
             "recent_error": row["errors_24h"] > 0,
             "shared_ip": row["related_user_count"] > 0,
+            "strong": summary["strong_peer_count"] > 0,
+            "suspected": summary["suspected_peer_count"] > 0,
+            "pending_review": summary["pending_review_count"] > 0,
         }[filter_by]:
             rows.append(row)
     rows.sort(
@@ -327,7 +356,9 @@ def simulate(token, model):
 
 def detail(token, visible):
     uid = token["player_id"]
+    observations = evidence.subject_detail(uid)
     player = _player(token, db.get_group(token["group_id"]), _stats(uid)[uid])
+    player["evidence_summary"] = observations["evidence_summary"]
     with db.connect() as conn:
         ip_records = [
             {**dict(row), "ua_summary": summarize_user_agent(row["last_ua"])}
@@ -415,6 +446,7 @@ def detail(token, visible):
     ][:5]
     return {
         "player": player,
+        **observations,
         "ip_records": ip_records,
         "device_records": device_records,
         "shared_ip_accounts": shared_ip_accounts,
