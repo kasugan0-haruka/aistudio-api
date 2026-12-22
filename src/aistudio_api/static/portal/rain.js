@@ -537,12 +537,12 @@
       }
     }
 
-    // Wave intervals restored to previous version (0.68s ~ 2.96s); beatDur * 3/2 (~79ms), echoGap * 2/3 (~26ms)
+    // Wave intervals doubled (1.36s ~ 5.92s) while preserving 3-band randomness; beatDur (~79ms), echoGap (~26ms)
     function nextIrisGap() {
       const r = Math.random();
-      if (r < .27) return .68 + Math.random() * .56;
-      if (r < .78) return 1.30 + Math.random() * .88;
-      return 2.22 + Math.random() * .74;
+      if (r < .27) return 1.36 + Math.random() * 1.12;
+      if (r < .78) return 2.60 + Math.random() * 1.76;
+      return 4.44 + Math.random() * 1.48;
     }
 
     function spawnIrisBurst(startAt) {
