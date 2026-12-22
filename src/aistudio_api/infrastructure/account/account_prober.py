@@ -95,6 +95,7 @@ async def probe_account_emails_map(
         resp = await http_client.get(
             f"https://ogs.google.com/u/{u_index}/widget/account",
             headers=headers,
+            follow_redirects=True,
         )
         if resp.status_code == 200:
             emails = parse_emails_from_ogs_html(resp.text, u_index)
@@ -103,6 +104,7 @@ async def probe_account_emails_map(
         resp_ai = await http_client.get(
             f"https://aistudio.google.com/u/{u_index}/prompts/new_chat",
             headers=headers,
+            follow_redirects=True,
         )
         if resp_ai.status_code == 200:
             return parse_emails_from_ogs_html(resp_ai.text, u_index)
@@ -365,7 +367,15 @@ async def probe_google_accounts_infinite(
     Returns:
         有效账号列表，例如 [{"auth_user": "0", "status_code": 200, "name": "Google Account (u/0)"}, ...]
     """
-    cookie_dict = parse_raw_cookies(raw_or_dict)
+    cookie_dict = (
+        dict(raw_or_dict)
+        if isinstance(raw_or_dict, dict)
+        and raw_or_dict
+        and "cookies" not in raw_or_dict
+        and "cookie" not in raw_or_dict
+        and all(isinstance(v, str) for v in raw_or_dict.values())
+        else parse_raw_cookies(raw_or_dict)
+    )
     if not cookie_dict:
         return []
     min_cookies = filter_minimal_cookies(cookie_dict)

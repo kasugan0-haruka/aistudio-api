@@ -269,6 +269,18 @@ def parse_raw_cookies(raw: object) -> dict[str, str]:
                         if k and v is not None:
                             parsed[str(k).strip()] = str(v).strip()
                     return parsed
+                elif obj and all(
+                    isinstance(k, str)
+                    and (v is None or isinstance(v, (str, int, float, bool)))
+                    for k, v in obj.items()
+                ):
+                    for k, v in obj.items():
+                        ks = k.strip()
+                        if ks and v is not None:
+                            vs = str(v).strip()
+                            if vs:
+                                parsed[ks] = vs
+                    return parsed
         except Exception:
             pass
 

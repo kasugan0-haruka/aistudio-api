@@ -49,6 +49,56 @@ def test_parse_raw_cookies_json_array_and_netscape():
     assert parsed_netscape["SAPISID"] == "netscape_sapisid"
     assert parsed_netscape["SID"] == "netscape_sid"
 
+    # 3. 扁平 dict[str, str] 与扁平 JSON 对象（扩展 import-all / probe-import 传入场景）
+    flat_dict = {"SAPISID": "flat_sap==", "SID": "flat_sid=", "HSID": "flat_hsid"}
+    parsed_flat = parse_raw_cookies(flat_dict)
+    assert parsed_flat == flat_dict
+    assert parse_raw_cookies('{"SAPISID": "json_sap==", "SID": "json_sid"}') == {
+        "SAPISID": "json_sap==",
+        "SID": "json_sid",
+    }
+
+
+@pytest.mark.asyncio
+async def test_probe_google_accounts_infinite_accepts_flat_dict_and_follows_email_redirect(monkeypatch):
+    import httpx
+    from aistudio_api.infrastructure.account.account_prober import (
+        probe_google_accounts_infinite,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        u_idx = request.headers.get("x-goog-authuser", "0")
+        if "ogs.google.com/u/0/widget/account" in url:
+            return httpx.Response(302, headers={"Location": "https://ogs.google.com/widget/account"})
+        if url == "https://ogs.google.com/widget/account":
+            return httpx.Response(200, text='{"oPEP7c":"xtan15735@gmail.com"}')
+        if "ListModels" in url:
+            if u_idx == "0":
+                return httpx.Response(200, text="[]")
+            return httpx.Response(401, text="Unauthorized")
+        if "GetAiStudioBenefitTier" in url:
+            return httpx.Response(200, text="[1,null,1]")
+        return httpx.Response(404)
+
+    real_async_client = httpx.AsyncClient
+
+    class PatchedAsyncClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("proxy", None)
+            kwargs.pop("http2", None)
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", PatchedAsyncClient)
+    probed = await probe_google_accounts_infinite(
+        {"SAPISID": "sap_b64==", "SID": "sid_val", "HSID": "hsid_val"},
+        max_fails_in_a_row=1,
+        proxy_url="http://127.0.0.1:7895",
+    )
+    assert len(probed) == 1
+    assert probed[0]["email"] == "xtan15735@gmail.com"
+
 
 @pytest.mark.asyncio
 async def test_model_discovery_parse():
