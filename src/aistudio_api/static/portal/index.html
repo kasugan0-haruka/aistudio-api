@@ -20,6 +20,7 @@
   --ink-3: rgb(244 245 251 / .44);
   --accent: #ff5fa8;
   --ok: #5fe0a8;
+  --in-oklab: ;
 
   /* 细平毛玻璃：深色半透明底 + 发丝线描边 + 无投影 */
   --glass: rgb(255 255 255 / .05);
@@ -41,23 +42,27 @@
   color: var(--ink);
   -webkit-font-smoothing: antialiased;
 }
+@supports (background: linear-gradient(in oklab, #000, #fff)) {
+  :root { --in-oklab: in oklab; }
+}
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { margin: 0; min-height: 100%; overflow: hidden; }
 body { min-height: 100dvh; background: #0c0c18; }
 button { font: inherit; color: inherit; }
-:where(.copy-panel, .draw-card, .dock-track, .tab, .btn, .icon-btn) {
+:where(.copy-panel, .redeem-panel .cp-label, .rp-msg, .rp-btn, .draw-card, .quota-panel, .qp-action, .dock-track, .tab, .btn, .icon-btn) {
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
 }
-/* 包括列表内各自裁切内容的子元素。对话框在两个手势区之外。 */
+/* 包括列表内各自裁切内容的子元素。对话框在两个手势区之外；开奖横向滚轮区单独接管水平拖动手势。 */
 :where(.screens, .screens *, .dock-track, .dock-track *) { touch-action: pan-y pinch-zoom; }
+:where(.pool-list, .pool-list *) { touch-action: pinch-zoom; }
 svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
 /* ================= 主视觉 ================= */
 .hero {
-  --pan: -1.5%; --zoom: .05;
+  --pan: -6.6%; --tilt: -3.6%; --zoom: .28;
   position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; background: #0c0c18;
 }
 .hero-inner {
@@ -67,12 +72,19 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 .hero img { object-fit: cover; object-position: 50% 40%; }
 /* Canvas 已在着色器里完成 cover，不能因帧缓冲取整再裁一次。 */
 .hero canvas { object-fit: fill; }
-.hero-shade { position: absolute; inset: 0 auto 0 0; inline-size: 60%; opacity: 0;
-  background: linear-gradient(90deg, rgb(6 6 14 / .86) 0%, rgb(6 6 14 / .74) 30%, rgb(6 6 14 / .5) 50%, rgb(6 6 14 / .22) 70%, rgb(6 6 14 / .06) 86.6666667%, transparent 100%); }
+/* 第二页 L 形双边暗角遮罩：大范围柔和左侧暗角与底部遮罩共同承托左上额度面板与底部横向滚轮，不漫入右上面部聚光区。 */
+.hero-shade {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  background:
+    linear-gradient(0deg var(--in-oklab), rgb(5 6 15 / .72) 0%, rgb(5 6 15 / .46) 17dvh, rgb(5 6 15 / .16) 30dvh, rgb(5 6 15 / .02) 39dvh, transparent 46dvh),
+    linear-gradient(90deg var(--in-oklab), rgb(5 6 15 / .72) 0%, rgb(5 6 15 / .5) 16vw, rgb(5 6 15 / .23) 31vw, rgb(5 6 15 / .05) 43vw, transparent 52vw);
+}
 .ready .hero-inner { opacity: 1; }
 .ready .hero-shade { opacity: .002; }
 @media (prefers-reduced-motion: no-preference) {
-  .hero-shade, .copy-panel, .draw-card { will-change: opacity; }
+  .hero-shade, .copy-panel, .redeem-panel, .draw-card, .quota-panel { will-change: opacity; }
   .hero-inner, .dock-pill, .view { will-change: transform; }
   .ready .hero-inner { animation: hero-in 1.3s var(--ease-hero) backwards; }
 }
@@ -132,13 +144,13 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 /* ================= 布局 ================= */
 /* 两页各自滚动。停放时保留真实尺寸，让玻璃提前生成贴图，矮屏也不会撑高另一页。 */
 .screens { position: relative; block-size: 100dvh; }
-.stage, .pool-list {
+.stage {
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior-y: contain;
   scrollbar-width: none;
 }
-.stage::-webkit-scrollbar, .pool-list::-webkit-scrollbar { display: none; }
+.stage::-webkit-scrollbar { display: none; }
 .stage {
   position: absolute;
   inset: 0;
@@ -148,32 +160,39 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
   grid-template-columns: minmax(0, 1fr);
   align-content: safe center;
 }
+.draw-stage {
+  --draw-bottom: calc(max(60px, env(safe-area-inset-bottom)) + 37.5px + clamp(16px, 2dvh, 24px));
+  --card-h: 156px;
+  padding: 0;
+  display: block;
+  overflow: clip;
+  pointer-events: none;
+}
 .stage[data-parked] { visibility: hidden; pointer-events: none; }
 /* 仅让指定表面参与绘制。透明度要盖过 paintPanel 写入的行内值。 */
 .stage[data-parked][inert] [data-warming] {
   visibility: visible; opacity: .004 !important; pointer-events: none; animation: none;
 }
+/* 零宽进度条不会参与绘制，随当前预热卡片短暂覆盖一次非零缩放。 */
+.stage[data-parked] [data-warming] .line-bar > i { transform: scaleX(.33) !important; will-change: transform; }
 .view { inline-size: min(clamp(400px, 30vw, 540px), 100%); display: grid; gap: 10px; }
 /* 仅移动容器。透明度留给玻璃表面，避免父级截断 backdrop 取样。 */
 .ready .view .rise { opacity: 1; }
-body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transition: none; }
+body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .dock-track) { scale: 1; transition: none; }
 
 /* 分离上浮与透明度。中途接管时，仅撤下 glass-fade，纵向弹簧自然走完。 */
 .rise { opacity: 0; }
 .home-stage.intro { --base: 380ms; }
-#copy-url { --i: 1; }
+#copy-key { --i: 1; }
+#copy-url { --i: 2; }
 @media (prefers-reduced-motion: no-preference) {
   .ready .is-entering .rise {
     animation: rise .7s var(--ease-spring) backwards, glass-fade .7s var(--ease-spring) backwards;
     animation-delay: calc(var(--base, 0ms) + var(--i, 0) * var(--stagger));
   }
-  .ready .is-entering .pool-list { animation: pool-lift .7s var(--ease-spring) backwards; }
-  .ready .is-entering .draw-card { animation: glass-fade .7s var(--ease-spring) backwards; }
   .ready .is-entering.taken .rise { animation-name: rise; }
-  .ready .is-entering.taken .draw-card { animation: none; }
 }
 @keyframes rise { from { translate: 0 var(--rise-y, 36px); } to { translate: 0 0; } }
-@keyframes pool-lift { from { translate: 0 var(--rise-y, 36px); } to { translate: 0 0; } }
 @keyframes glass-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes fade { from { opacity: 0; } }
 /* ================= 上面板 ================= */
@@ -183,9 +202,9 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
 .icon-btn { min-inline-size: 28px; min-block-size: 28px; border: 0; border-radius: 8px; background: transparent; cursor: pointer; display: grid; place-items: center; color: var(--ink-3); transition: color .2s, background-color .2s; }
 
 /* ================= 统一 Apple iOS 26 物理折射液态玻璃材质 ================= */
-/* 供底部切换条 (.dock-track)、接入胶囊 (.copy-panel)、奖池卡片 (.draw-card) 与详情弹窗 (.draw-detail) 共用：
+/* 供底部切换条 (.dock-track)、接入胶囊 (.copy-panel)、个人额度面板 (.quota-panel)、奖池卡片 (.draw-card) 与详情弹窗 (.draw-detail) 共用：
    中心 0 模糊全透明 + 边缘曲面物理折射与微色散 + 0.85px 追光镜面高光细边 + 紧致无回弹鼠标折射流。 */
-:is(.dock-track, .copy-panel, .draw-card, .draw-detail) {
+:is(.dock-track, .copy-panel, .redeem-panel, .draw-card, .draw-detail, .quota-panel) {
   --mx: 28%; --my: 20%; --ang: 158deg; --glow: 0;
   --rim-hi: .62; --rim-lo: .36; --lg-tint: transparent; --lg-spot: 120px 56px;
   overflow: hidden;
@@ -200,7 +219,7 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
     0 8px 24px -8px rgb(4 4 14 / .46),
     0 1px 2px rgb(4 4 14 / .2);
 }
-:is(.dock-track, .copy-panel, .draw-card, .draw-detail)::before {
+:is(.dock-track, .copy-panel, .redeem-panel, .draw-card, .draw-detail, .quota-panel)::before {
   content: ""; position: absolute; inset: 0; border-radius: inherit; padding: .85px; pointer-events: none; z-index: 2;
   background: linear-gradient(var(--ang), rgb(255 255 255 / var(--rim-hi)) 0%, rgb(255 255 255 / .13) 38%, rgb(255 255 255 / .05) 62%, rgb(206 226 255 / var(--rim-lo)) 100%);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
@@ -232,6 +251,7 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
 .copy-panel {
   --lg-tint: rgb(8 10 24 / .08);
   --lg-spot: 140px 64px;
+  max-inline-size: 100%;
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -266,14 +286,17 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
   text-overflow: ellipsis;
   text-shadow: 0 1px 4px rgb(4 4 14 / .68);
 }
+/* 打码后的 Key 固定为 22 个等宽字符，预留同步文案切换所需的空间。 */
+#api-key { min-inline-size: min(22ch, 100%); }
 @media (orientation: portrait) {
   /* 竖屏裁切会让文字落到高光上，仅为字形补一圈细描边。 */
   #view-home { --copy-ink: #ecedff; --copy-muted: #d1d8f2; }
-  .cp-label, .cp-value, .cp-state {
+  .cp-label, .cp-value, .cp-state, .rp-msg {
     -webkit-text-stroke: 1.15px rgb(6 7 26 / .64);
     paint-order: stroke fill;
   }
   .cp-label { font-weight: 600; }
+  .redeem-panel { --lg-tint: rgb(8 10 24 / .22); }
 }
 .cp-icon, .cp-state { position: absolute; inset-block-start: 5px; inset-inline-end: 16px; }
 .cp-icon { inline-size: 12px; block-size: 12px; color: var(--copy-muted); transition: opacity .15s; }
@@ -282,8 +305,115 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
 .copy-panel:is([data-copied],[data-failed]) .cp-icon { opacity: 0; }
 .copy-panel:is([data-copied],[data-failed]) .cp-state { opacity: 1; }
 .copy-panel[data-failed] .cp-state { color: #ffb2ce; }
+
+/* 首页 · 群口令内联核销胶囊 */
+.redeem-panel {
+  --lg-tint: rgb(8 10 24 / .1);
+  --lg-spot: 150px 68px;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 6px 7px 6px 15px;
+  min-inline-size: min(260px, 100%);
+  border-radius: 20px;
+  color: var(--copy-ink);
+  transition: color .18s;
+}
+.redeem-panel:focus-within { --rim-hi: .88; --rim-lo: .52; }
+.redeem-panel[data-ok] { --rim-hi: .86; }
+.redeem-panel[data-err] { --rim-hi: .84; }
+.rp-head {
+  position: relative;
+  z-index: 1;
+  block-size: 12px;
+  padding-inline-end: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.rp-label { cursor: text; transition: opacity .16s; }
+.rp-msg {
+  position: absolute;
+  inset: 0 8px 0 0;
+  font: 550 10px/12px "MiSans", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  letter-spacing: .03em;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #a6dbd5;
+  text-shadow: 0 1px 3px rgb(4 4 14 / .68);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .16s;
+}
+.redeem-panel:is([data-ok], [data-err]) .rp-label { opacity: 0; }
+.redeem-panel:is([data-ok], [data-err]) .rp-msg { opacity: 1; }
+.redeem-panel[data-err] .rp-msg { color: #ffb2ce; }
+.rp-body {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+.rp-input {
+  flex: 1 1 0;
+  inline-size: 0;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  appearance: none;
+  color: var(--copy-ink);
+  caret-color: var(--accent);
+  font: 400 12.5px/22px "JetBrains Mono", "Cascadia Code", "MiSans", "HarmonyOS Sans SC", "PingFang SC", Consolas, monospace;
+  letter-spacing: .02em;
+  text-shadow: 0 1px 4px rgb(4 4 14 / .68);
+  -webkit-user-select: text;
+  user-select: text;
+  touch-action: manipulation;
+}
+.rp-input::placeholder {
+  color: rgb(224 231 255 / .48);
+  font-family: "MiSans", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  font-size: 11.5px;
+  letter-spacing: .03em;
+}
+.rp-input::selection { background: rgb(255 95 168 / .36); color: #fff; }
+.rp-input:disabled { opacity: .55; cursor: not-allowed; }
+.rp-btn {
+  flex: none;
+  block-size: 23px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: .85px solid rgb(255 144 198 / .44);
+  background: linear-gradient(155deg, rgb(255 95 168 / .34), rgb(255 95 168 / .18));
+  box-shadow: inset 0 .6px .4px rgb(255 255 255 / .34);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 1;
+  letter-spacing: .08em;
+  text-indent: .08em;
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  text-shadow: 0 1px 3px rgb(4 4 14 / .52);
+  touch-action: manipulation;
+  transition: background-color .18s, border-color .18s, opacity .18s, scale .14s cubic-bezier(.22, 1, .36, 1);
+}
+.rp-btn:active { scale: .95; }
+.rp-btn:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 2px; }
+.rp-btn:disabled { cursor: not-allowed; opacity: .52; border-color: rgb(255 255 255 / .16); background: rgb(255 255 255 / .08); }
+.rp-btn[data-busy] { animation: breathe .9s ease-in-out infinite alternate; }
 @media (prefers-reduced-motion: reduce) {
-  .copy-panel, .cp-icon, .cp-state { transition: none; }
+  .copy-panel, .cp-icon, .cp-state, .rp-label, .rp-msg, .rp-btn { transition: none; }
 }
 .sr-only { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; margin: 0; }
 
@@ -315,48 +445,149 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
 
 .empty { display: grid; gap: 14px; padding-block: 6px; font-size: 14px; color: var(--ink-2); }
 
-/* ================= 开奖入口 ================= */
-#view-draw { inline-size: min(100%, clamp(270px, 21vw, 316px)); }
-#view-draw, .pool-list, .draw-card { grid-template-columns: minmax(0, 1fr); min-inline-size: 0; }
-.pool-list > li, .draw-card > *, .count, .count > * { min-inline-size: 0; }
-.draw-name, .draw-desc, .count span, #detail-title, #draw-desc { overflow-wrap: anywhere; }
-/* 奖池列表：原位竖向滚动，高度取视口的一大半，卡片超出时下一张会露出半截提示可滚动。
-   不用 mask 做边缘渐隐：mask 会让卡片的 backdrop-filter 取不到背景。
-   内留 8px 边距给悬停放大和焦点描边，再用负外边距抵消，对齐位置不变。 */
+/* ================= 开奖页左侧 · 极简个人额度液态玻璃面板 ================= */
+.quota-panel {
+  --lg-tint: rgb(9 11 26 / .2);
+  --lg-spot: 210px 140px;
+  position: absolute;
+  inset-inline-start: max(22px, min(2.8vw, 52px), env(safe-area-inset-left));
+  inset-block-start: max(20px, 20dvh);
+  inline-size: min(306px, calc(100vw - 44px));
+  max-block-size: calc(80dvh - var(--draw-bottom) - var(--card-h) - 24px);
+  padding: 15px 19px 20px;
+  border-radius: 16px;
+  display: grid;
+  gap: 12px;
+  color: #f4f6ff;
+  text-shadow: 0 1px 4px rgb(4 4 14 / .58);
+  pointer-events: auto;
+}
+.quota-panel > * { position: relative; z-index: 1; min-inline-size: 0; }
+.draw-stage[inert] .quota-panel { pointer-events: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .ready .draw-stage.is-entering:not(.taken) .quota-panel {
+    animation: quota-in .68s var(--ease-spring) 36ms backwards, glass-fade .6s var(--ease-hero) 36ms backwards;
+  }
+}
+@keyframes quota-in { from { translate: -22px 10px; } to { translate: 0 0; } }
+.qp-user {
+  font-size: 15px; font-weight: 560; line-height: 21px; letter-spacing: .03em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.qp-note {
+  margin: 0; font-size: 12.5px; line-height: 1.56; color: rgb(225 230 250 / .74);
+}
+.qp-grants {
+  list-style: none; margin: 0; padding: 0 0 4px;
+  display: grid; gap: 12px;
+  max-block-size: 214px; overflow-y: auto; scrollbar-width: none;
+}
+.qp-grants::-webkit-scrollbar { display: none; }
+.qp-grant { display: grid; gap: 6px; }
+.qp-grant[data-exhausted] { opacity: .52; }
+.qp-grant-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 10px;
+}
+.qp-grant-title {
+  font-size: 13px; line-height: 18px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  color: rgb(242 245 255 / .92);
+}
+.qp-grant-meta {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 12.5px; line-height: 18px;
+  font-variant-numeric: tabular-nums; color: rgb(230 235 255 / .84);
+}
+.qp-grant-ttl {
+  font-size: 10.5px; line-height: 15px; padding: 1px 6px; border-radius: 999px;
+  background: rgb(255 255 255 / .075); color: rgb(220 228 255 / .76);
+}
+.qp-grant-bar { margin-top: 0; block-size: 2px; }
+.qp-action {
+  appearance: none; cursor: pointer;
+  inline-size: 100%; min-block-size: 35px; padding: 4px 12px; border-radius: 999px;
+  border: .85px solid rgb(255 138 194 / .46);
+  background: rgb(255 95 168 / .22);
+  color: #f5f7ff; font-size: 12.5px; font-weight: 540; line-height: 16px;
+  letter-spacing: .06em; white-space: nowrap;
+  transition: background-color .18s, border-color .18s, scale .14s cubic-bezier(.22, 1, .36, 1);
+}
+.qp-action:active { scale: .97; }
+.qp-action:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 2px; }
+
+/* ================= 开奖入口（底部滑块上方 · 中密边疏非线性横向滚轮） ================= */
+#view-draw {
+  --card-w: clamp(236px, 13.6vw, 262px);
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: var(--draw-bottom);
+  inline-size: 100%;
+  max-inline-size: none;
+  display: block;
+  pointer-events: none;
+}
+.draw-card > *, .count, .count > * { min-inline-size: 0; }
+.draw-desc, .count span, #detail-title, #draw-desc { overflow-wrap: anywhere; }
+/* 横向滚轮轨道：不用 mask 做边缘渐隐，以免父级遮罩截断卡片的 backdrop-filter 背景折射取样；
+   边缘疏密、透视缩放与柔化衰减全部由合成层 transform + 卡片自身 opacity 连续驱动。 */
 .pool-list {
   list-style: none;
-  margin: -8px;
-  padding: 8px;
-  display: grid;
-  gap: 10px;
-  max-block-size: min(66dvh, 620px, max(144px, 100dvh - 160px));
-  scroll-snap-type: y proximity;
-  scroll-padding-block: 8px;
+  margin: 0;
+  padding: 0;
+  position: relative;
+  inline-size: 100%;
+  block-size: var(--card-h);
+  overflow: visible;
+  pointer-events: auto;
+  cursor: grab;
 }
-.pool-list > li { scroll-snap-align: start; }
-.pool-list .draw-card { inline-size: 100%; }
+.pool-list[data-wheel-dragging] { cursor: grabbing; }
+.draw-stage[inert] .pool-list { pointer-events: none; }
+.pool-list > li {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 50%;
+  inline-size: var(--card-w);
+  margin-inline-start: calc(var(--card-w) * -.5);
+  transform-origin: 50% 72%;
+  pointer-events: none;
+}
+.pool-list > li[data-active] { will-change: transform; pointer-events: auto; }
+.pool-list .draw-card {
+  inline-size: 100%;
+  block-size: var(--card-h);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 1fr auto auto;
+}
+.pool-list[data-wheel-dragging] .draw-card { cursor: grabbing; }
 .draw-card[data-offscreen] {
   backdrop-filter: none !important; -webkit-backdrop-filter: none !important; will-change: auto;
+  pointer-events: none; opacity: 0 !important;
+}
+.draw-card[data-focal] {
+  --rim-hi: .78;
+  --rim-lo: .46;
 }
 .draw-desc {
-  margin-block-start: 8px;
-  font-size: 13px;
-  line-height: 1.65;
-  color: rgb(225 229 250 / .7);
+  margin-block-start: 6px;
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: rgb(225 229 250 / .72);
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   line-clamp: 2;
   overflow: hidden;
+  align-self: start;
 }
 .draw-card {
-  --lg-tint: rgb(10 12 28 / .14);
+  --lg-tint: rgb(10 12 28 / .16);
   --lg-spot: 200px 130px;
   appearance: none;
   cursor: pointer;
   position: relative;
   display: grid;
-  padding: 17px 20px 19px;
+  padding: 15px 19px 16px;
   text-align: start;
   color: #f4f6ff;
   border: 0;
@@ -364,10 +595,19 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
   text-shadow: 0 1px 4px rgb(4 4 14 / .55);
 }
 .draw-card > * { position: relative; z-index: 1; }
-.draw-name { padding-inline-end: 24px; font-size: 18px; font-weight: 550; letter-spacing: .035em; line-height: 26px; }
-.draw-arrow { position: absolute; inset-block-start: 20px; inset-inline-end: 20px; inline-size: 20px; block-size: 20px;
+.draw-name {
+  padding-inline-end: 24px;
+  font-size: 17px;
+  font-weight: 560;
+  letter-spacing: .03em;
+  line-height: 24px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.draw-arrow { position: absolute; inset-block-start: 18px; inset-inline-end: 18px; inline-size: 19px; block-size: 19px;
   opacity: 0; color: #ffd5e9; transform: translateX(-6px); }
-.count { display: flex; align-items: baseline; gap: 8px; margin-top: 13px; font-size: 38px; min-block-size: 1em;
+.count { display: flex; align-items: baseline; gap: 8px; margin-top: 8px; font-size: 34px; min-block-size: 1em;
   contain: layout paint; overflow-clip-margin: 6px; }
 .count b { flex: none; block-size: 1em; font-weight: 500; line-height: 1; font-variant-numeric: tabular-nums; }
 .count b[data-count] { contain: size layout paint; overflow-clip-margin: 6px; }
@@ -447,10 +687,17 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
 @media (hover: hover) and (pointer: fine) {
   .icon-btn:hover { color: var(--ink); background: rgb(255 255 255 / .08); }
   .copy-panel:hover { color: #fff; --rim-hi: .78; }
+  .redeem-panel:hover { --rim-hi: .76; }
+  .rp-btn:not(:disabled):hover {
+    background: linear-gradient(155deg, rgb(255 95 168 / .48), rgb(255 95 168 / .28));
+    border-color: rgb(255 166 210 / .66);
+  }
+  .quota-panel:hover { --rim-hi: .76; }
+  .qp-action:hover { background: rgb(255 95 168 / .32); border-color: rgb(255 156 204 / .62); }
   .btn:hover { opacity: .9; }
   .btn.line:hover { background: rgb(255 255 255 / .06); opacity: 1; }
-  .draw-card:hover { --rim-hi: .8; --rim-lo: .46; }
-  .draw-card:hover .draw-arrow { opacity: 1; transform: none; }
+  .pool-list:not([data-moving]) .draw-card:hover { --rim-hi: .8; --rim-lo: .46; }
+  .pool-list:not([data-moving]) .draw-card:hover .draw-arrow { opacity: 1; transform: none; }
   .tab:not([aria-selected="true"]):hover { color: #fff; }
 }
 
@@ -463,35 +710,55 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
     --panel-bottom: calc(var(--dock-bottom) + var(--dock-height) + clamp(14px, 2.2dvh, 22px));
     --stage-top: max(12px, calc(env(safe-area-inset-top) + 8px));
   }
-  .hero { --pan: -1%; --zoom: .03; --intro-blur: 10px; --intro-scale: 1.05; }
+  .hero { --pan: -2.8%; --tilt: -2.0%; --zoom: .16; --intro-blur: 10px; --intro-scale: 1.05; }
   .hero-shade {
     inset: 0; inline-size: 100%;
-    background: linear-gradient(0deg, rgb(6 6 14 / .66), rgb(6 6 14 / .46) 24%,
-                                rgb(6 6 14 / .18) 39%, transparent 55%);
+    background:
+      linear-gradient(0deg var(--in-oklab), rgb(5 6 15 / .70) 0%, rgb(5 6 15 / .46) 23%, rgb(5 6 15 / .16) 37%, transparent 48%),
+      linear-gradient(90deg var(--in-oklab), rgb(5 6 15 / .56) 0%, rgb(5 6 15 / .30) 28%, rgb(5 6 15 / .08) 46%, transparent 62%),
+      radial-gradient(115% 40% at 22% 0%, rgb(5 6 15 / .52) 0%, rgb(5 6 15 / .18) 60%, transparent 100%);
   }
+  .draw-stage {
+    --draw-bottom: var(--panel-bottom);
+    --card-h: 148px;
+  }
+  .quota-panel {
+    --lg-tint: rgb(9 11 26 / .28);
+    inset-inline-start: max(16px, env(safe-area-inset-left));
+    inset-block-start: var(--stage-top);
+    inset-block-end: auto;
+    inline-size: min(296px, calc(100vw - max(32px, env(safe-area-inset-left) + env(safe-area-inset-right))));
+    max-block-size: calc(100dvh - var(--panel-bottom) - var(--card-h) - var(--stage-top) - 20px);
+    padding: 13px 16px 14px;
+    gap: 10px;
+  }
+  .qp-grants { max-block-size: 140px; gap: 10px; }
   .wordmark {
     --wm-top: max(5svh, calc(env(safe-area-inset-top) + 12px));
     inset-block-start: var(--wm-top);
     inset-inline-start: max(18px, 4.5vw, env(safe-area-inset-left));
     font-size: max(12px, min(12.5vw, 48px, calc((var(--wm-avail, 70dvh) - var(--wm-top) - 36px) / 9.1)));
   }
-  .stage {
+  .stage:not(.draw-stage) {
     padding-block: var(--stage-top) var(--panel-bottom);
     padding-inline: max(16px, env(safe-area-inset-left), env(safe-area-inset-right));
     align-content: safe end;
   }
-  #view-home, #view-draw {
+  #view-home {
     position: static; inset: auto; justify-self: center;
     inline-size: min(84vw, 344px, 100%); max-inline-size: 100%;
     min-inline-size: 0; grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
   }
-  #view-home { gap: 12px; }
-  #view-draw { --rise-y: 16px; }
+  #view-draw {
+    --card-w: min(70vw, 258px);
+    inset-block-end: var(--draw-bottom);
+  }
   .copy-panel { min-block-size: 46px; }
-  .pool-list {
-    max-block-size: min(calc(100dvh - var(--stage-top) - var(--panel-bottom) + 16px),
-                        max(190px, calc(38dvh - var(--panel-bottom) + 16px)));
-  }
+  .redeem-panel { min-block-size: 50px; padding: 6px 8px 6px 15px; }
+  .rp-input { font-size: 16px; line-height: 24px; }
+  .rp-input::placeholder { font-size: 12.5px; }
+  .rp-btn { block-size: 27px; padding: 0 12px; font-size: 12px; }
   .dock { inset-block-end: var(--dock-bottom); }
   .dock-track { gap: 10px; padding: 0 11px; --lg-spot: 120px 56px; }
   .tab { inline-size: 62.08px; block-size: var(--dock-height); padding: 6px 14px 7px; font-size: 12px; }
@@ -503,10 +770,12 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
 }
 @media (max-height: 680px) and (max-width: 720px),
        (pointer: coarse) and (max-width: 1024px) and (max-height: 540px) {
-  .draw-card { padding: 12px 16px; }
+  .draw-stage { --card-h: 128px; }
+  .quota-panel { padding: 11px 14px 12px; gap: 8px; }
+  .qp-grants { max-block-size: 92px; gap: 8px; }
+  .draw-card { padding: 11px 15px 12px; }
   .draw-desc { -webkit-line-clamp: 1; line-clamp: 1; }
-  .count { margin-top: 8px; font-size: 32px; }
-  .pool-list { max-block-size: min(calc(100dvh - var(--stage-top) - var(--panel-bottom) + 16px), max(154px, calc(38dvh - var(--panel-bottom) + 16px))); }
+  .count { margin-top: 4px; font-size: 28px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .hero-inner { transform: none !important; }
@@ -547,15 +816,32 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
         <svg class="cp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="3"/><path d="M5 16a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3h7a3 3 0 0 1 3 2"/></svg>
         <span class="cp-state" aria-hidden="true">已复制</span>
       </button>
+      <form class="redeem-panel rise" id="redeem-panel" autocomplete="off" novalidate>
+        <div class="rp-head">
+          <label class="cp-label rp-label" for="redeem-input">Redeem Code</label>
+          <span class="rp-msg" id="redeem-msg" role="status" aria-live="polite"></span>
+        </div>
+        <div class="rp-body">
+          <input class="rp-input" id="redeem-input" type="text" size="1" maxlength="64" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="characters" enterkeyhint="send" placeholder="输入或粘贴群口令…">
+          <button class="rp-btn" id="redeem-btn" type="submit">兑换</button>
+        </div>
+      </form>
       <p class="sr-only" id="copy-status" role="status"></p>
     </section>
   </div>
 
   <!-- ========== 开奖页 ========== -->
   <div class="stage draw-stage" data-parked inert>
-    <section class="view" id="view-draw" role="tabpanel" aria-labelledby="tab-draw">
-      <!-- 多奖池竖向滚动列表，卡片由脚本按 /claim/status 返回的奖池渲染 -->
-      <ul class="pool-list" id="pool-list" aria-label="奖池列表"></ul>
+    <aside class="quota-panel" id="quota-panel" aria-label="个人额度">
+      <strong class="qp-user" id="qp-user">正在同步…</strong>
+      <p class="qp-note" id="qp-note" hidden></p>
+      <ul class="qp-grants" id="qp-grants" aria-label="生效额度明细" hidden></ul>
+      <button class="qp-action" type="button" id="qp-action" hidden></button>
+    </aside>
+    <section class="view" id="view-draw" role="tabpanel" aria-labelledby="tab-draw" aria-roledescription="carousel">
+      <!-- 底部滑块上方多奖池非线性横向滚轮，卡片由脚本按 /claim/status 返回的奖池渲染 -->
+      <ul class="pool-list" id="pool-list" aria-label="奖池横向滚轮"></ul>
+      <p class="sr-only" id="wheel-status" role="status" aria-live="polite"></p>
     </section>
   </div>
 </main>
@@ -591,7 +877,7 @@ body[data-dragging] :is(.copy-panel, .draw-card, .dock-track) { scale: 1; transi
 </nav>
 
 
-<script src="/claim/rain.js?v=3"></script>
+<script src="/claim/rain.js?v=28"></script>
 <script defer src="/claim/probe.js?v=1"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
@@ -603,6 +889,7 @@ let appStatus = {
   authenticated: false,
   verified: false,
   needs_reverify: false,
+  user: null,
   base_url: `${location.origin}/v1`,
   primary_key: null,
   key_disabled: false,
@@ -670,6 +957,39 @@ function formatRewardSummary(pool) {
 
 // ================= 首页 =================
 const keyEl = $('#api-key');
+const redeemForm = $('#redeem-panel');
+const redeemInput = $('#redeem-input');
+const redeemBtn = $('#redeem-btn');
+const redeemMsg = $('#redeem-msg');
+const PENDING_REDEEM_KEY = 'kasu_pending_redeem';
+let redeeming = false;
+let redeemMsgTimer = 0;
+let pendingRestoredHint = false;
+
+const normalizeRedeemCode = raw => String(raw || '')
+  .trim()
+  .replace(/^[`"'「【\s]+|[`"'」】\s]+$/g, '')
+  .trim();
+
+(() => {
+  try {
+    const url = new URL(location.href);
+    const qCode = normalizeRedeemCode(url.searchParams.get('code'));
+    if (qCode) {
+      redeemInput.value = qCode;
+      url.searchParams.delete('code');
+      history.replaceState(null, '', url.pathname + url.search + url.hash);
+      return;
+    }
+  } catch {}
+  try {
+    const saved = normalizeRedeemCode(sessionStorage.getItem(PENDING_REDEEM_KEY));
+    if (saved) {
+      redeemInput.value = saved;
+      pendingRestoredHint = true;
+    }
+  } catch {}
+})();
 const maskKey = k => {
   const clean = String(k || '').trim();
   if (!clean) return '';
@@ -716,6 +1036,38 @@ function renderHome() {
   setText(keyEl, text);
   setData(keyEl, 'value', value);
   setData(keyEl, 'action', action);
+
+  if (statusLoaded) {
+    if (!appStatus.authenticated || !appStatus.verified) {
+      redeemInput.disabled = !appStatus.oauth_configured;
+      if (!redeeming) {
+        redeemBtn.disabled = !appStatus.oauth_configured;
+        setText(redeemBtn, appStatus.oauth_configured ? '兑换' : '未开放');
+      }
+      if (!redeemForm.hasAttribute('data-ok')) {
+        redeemInput.placeholder = appStatus.oauth_configured ? '输入群口令（验证后核销）' : 'Discord 认证暂未开放';
+      }
+    } else if (appStatus.key_disabled) {
+      redeemInput.disabled = true;
+      redeemBtn.disabled = true;
+      setText(redeemBtn, '已停用');
+      redeemInput.placeholder = '当前专属密钥已被停用';
+    } else {
+      redeemInput.disabled = false;
+      if (!redeeming) {
+        redeemBtn.disabled = false;
+        setText(redeemBtn, '兑换');
+      }
+      if (!redeemForm.hasAttribute('data-ok')) {
+        redeemInput.placeholder = '输入或粘贴群口令…';
+      }
+      if (pendingRestoredHint && normalizeRedeemCode(redeemInput.value)) {
+        pendingRestoredHint = false;
+        try { sessionStorage.removeItem(PENDING_REDEEM_KEY); } catch {}
+        reportRedeem(true, '✦ 已验证身份 · 点兑换即可核销', 4200);
+      }
+    }
+  }
 }
 
 // ================= 整块复制 =================
@@ -758,6 +1110,331 @@ document.querySelectorAll('.copy-panel').forEach(panel => panel.addEventListener
   try { await navigator.clipboard.writeText(text); report(panel, true); }
   catch { report(panel, false); }
 }));
+
+// ================= 首页内联群口令兑换 =================
+function clearRedeemFeedback(restorePlaceholder = false) {
+  clearTimeout(redeemMsgTimer);
+  redeemMsgTimer = 0;
+  redeemForm.removeAttribute('data-ok');
+  redeemForm.removeAttribute('data-err');
+  redeemMsg.textContent = '';
+  if (restorePlaceholder && statusLoaded && !appStatus.key_disabled) {
+    redeemInput.placeholder = (!appStatus.authenticated || !appStatus.verified)
+      ? (appStatus.oauth_configured ? '输入群口令（验证后核销）' : 'Discord 认证暂未开放')
+      : '输入或粘贴群口令…';
+  }
+}
+
+function reportRedeem(ok, message, durationMs = 3800) {
+  clearTimeout(redeemMsgTimer);
+  redeemForm.removeAttribute('data-ok');
+  redeemForm.removeAttribute('data-err');
+  void redeemForm.offsetWidth;
+  redeemForm.setAttribute(ok ? 'data-ok' : 'data-err', '');
+  redeemMsg.textContent = message;
+  redeemMsgTimer = setTimeout(() => clearRedeemFeedback(true), durationMs);
+}
+
+function summarizeRedeemedGrant(grantId) {
+  if (!grantId || !Array.isArray(appStatus.active_keys)) return '';
+  for (const tok of appStatus.active_keys) {
+    const list = tok && Array.isArray(tok.active_grants) ? tok.active_grants : [];
+    const g = list.find(item => item && item.id === grantId);
+    if (!g) continue;
+    const total = Number(g.quota_requests) || 0;
+    if (total > 0) return `+${total} 次`;
+    const mq = g.model_quotas && typeof g.model_quotas === 'object'
+      ? Object.values(g.model_quotas).reduce((acc, v) => acc + (Number(v) || 0), 0)
+      : 0;
+    if (mq > 0) return `+${mq} 次`;
+    return g.title ? String(g.title) : '';
+  }
+  return '';
+}
+
+redeemInput.addEventListener('input', () => {
+  if (redeemForm.hasAttribute('data-err')) clearRedeemFeedback(false);
+});
+
+redeemForm.addEventListener('submit', async e => {
+  e.preventDefault();
+  if (redeeming || redeemBtn.disabled) return;
+
+  const code = normalizeRedeemCode(redeemInput.value);
+  if (statusLoaded && (!appStatus.authenticated || !appStatus.verified)) {
+    if (!appStatus.oauth_configured) {
+      reportRedeem(false, 'Discord 认证暂未开放');
+      return;
+    }
+    if (code) {
+      try { sessionStorage.setItem(PENDING_REDEEM_KEY, code); } catch {}
+    }
+    reportRedeem(true, '正在跳转 Discord 验证…', 2500);
+    location.href = '/claim/login';
+    return;
+  }
+
+  if (!code) {
+    reportRedeem(false, '请先输入或粘贴群口令', 2400);
+    redeemInput.focus();
+    return;
+  }
+
+  redeeming = true;
+  redeemBtn.disabled = true;
+  redeemBtn.dataset.busy = '';
+  setText(redeemBtn, '核销…');
+
+  try {
+    const resp = await fetch('/claim/redeem', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
+      body: JSON.stringify({ code }),
+    });
+    let payload = null;
+    try { payload = await resp.json(); } catch { payload = null; }
+
+    redeeming = false;
+    delete redeemBtn.dataset.busy;
+    redeemBtn.disabled = Boolean(appStatus.key_disabled);
+    setText(redeemBtn, appStatus.key_disabled ? '已停用' : '兑换');
+
+    if (!resp.ok) {
+      const errMsg = (payload && (payload.detail || (payload.error && payload.error.message)))
+        || `兑换失败 (${resp.status})`;
+      if (resp.status === 401) {
+        try { sessionStorage.setItem(PENDING_REDEEM_KEY, code); } catch {}
+        await refreshStatus();
+      }
+      reportRedeem(false, errMsg, 4000);
+      if (resp.status !== 401 && !redeemInput.disabled) redeemInput.select();
+      return;
+    }
+
+    redeemInput.value = '';
+    try { sessionStorage.removeItem(PENDING_REDEEM_KEY); } catch {}
+    await refreshStatus();
+
+    const grantTag = summarizeRedeemedGrant(payload && payload.grant_id);
+    const okText = grantTag ? `✦ 兑换成功 · ${grantTag}已充入密钥` : '✦ 兑换成功 · 额度已充入密钥';
+    redeemInput.placeholder = '已充入专属密钥，免换 Key ✦';
+    reportRedeem(true, okText, 4800);
+  } catch {
+    redeeming = false;
+    delete redeemBtn.dataset.busy;
+    redeemBtn.disabled = Boolean(appStatus.key_disabled);
+    setText(redeemBtn, appStatus.key_disabled ? '已停用' : '兑换');
+    reportRedeem(false, '网络通信异常，请稍后重试', 3800);
+  }
+});
+
+// ================= 开奖页左侧：极简个人额度分项列表 =================
+const quotaPanel = $('#quota-panel');
+const qpUser = $('#qp-user'), qpNote = $('#qp-note'), qpGrants = $('#qp-grants'), qpAction = $('#qp-action');
+let quotaBarFills = [];
+
+function formatRemainTtl(expiresAtSec, nowSec) {
+  if (expiresAtSec === null || expiresAtSec === undefined || expiresAtSec === '') return '永久';
+  const exp = Number(expiresAtSec);
+  if (!Number.isFinite(exp) || exp <= 0) return '永久';
+  const diffSec = Math.max(0, Math.floor(exp - nowSec));
+  if (diffSec <= 0) return '已到期';
+  if (diffSec < 3600) return `剩 ${Math.max(1, Math.ceil(diffSec / 60))}m`;
+  if (diffSec < 86400 * 3) {
+    const h = diffSec / 3600;
+    return `剩 ${h >= 10 ? Math.round(h) : h.toFixed(1)}h`;
+  }
+  return `剩 ${Math.ceil(diffSec / 86400)}d`;
+}
+
+function collectQuotaBuckets() {
+  const nowSec = serverNowMs() / 1000;
+  const u = appStatus.user || {};
+  const displayName = String(u.display_name || u.username || '已验证成员').trim();
+  const activeKeys = Array.isArray(appStatus.active_keys) ? appStatus.active_keys : [];
+  const buckets = [];
+  const seenGrants = new Set();
+
+  for (const tok of activeKeys) {
+    if (!tok || typeof tok !== 'object') continue;
+    const baseUnlimited = Boolean(tok.unlimited_quota);
+    const baseQuota = Math.max(0, Number(tok.quota_requests) || 0);
+    const baseUsed = Math.max(0, Number(tok.used_requests) || 0);
+    const baseMq = tok.model_quotas && typeof tok.model_quotas === 'object' ? Object.entries(tok.model_quotas) : [];
+
+    if (baseUnlimited) {
+      buckets.push({
+        title: tok.source === 'user' ? '专属密钥常驻畅享' : (tok.pool_title || tok.name || '独立畅享密钥'),
+        remText: '不限次数',
+        ttlText: formatRemainTtl(tok.expires_at, nowSec),
+        pct: 100,
+        exhausted: false,
+      });
+    } else if (baseQuota > 0) {
+      const rem = Math.max(0, baseQuota - baseUsed);
+      buckets.push({
+        title: tok.source === 'user' ? '专属密钥基础额度' : (tok.pool_title || tok.name || '奖池密钥额度'),
+        remText: rem > 0 ? `${rem} / ${baseQuota}` : '已用完',
+        ttlText: formatRemainTtl(tok.expires_at, nowSec),
+        pct: Math.max(0, Math.min(100, (rem / baseQuota) * 100)),
+        exhausted: rem <= 0,
+      });
+    } else if (baseMq.length) {
+      let mTot = 0, mRem = 0;
+      for (const [pat, lim] of baseMq) {
+        const cap = Math.max(0, Number(lim) || 0);
+        const used = Math.max(0, Number(tok.used_model_quotas?.[pat]) || 0);
+        mTot += cap;
+        mRem += Math.max(0, cap - used);
+      }
+      buckets.push({
+        title: `分模型 (${baseMq.map(([k]) => k).slice(0, 2).join(', ')})`,
+        remText: mRem > 0 ? `${mRem} / ${mTot}` : '已用完',
+        ttlText: formatRemainTtl(tok.expires_at, nowSec),
+        pct: mTot > 0 ? Math.max(0, Math.min(100, (mRem / mTot) * 100)) : 0,
+        exhausted: mRem <= 0,
+      });
+    }
+
+    for (const g of (Array.isArray(tok.active_grants) ? tok.active_grants : [])) {
+      if (!g || (g.id && seenGrants.has(g.id))) continue;
+      if (g.id) seenGrants.add(g.id);
+      const gQuota = Math.max(0, Number(g.quota_requests) || 0);
+      const gUsed = Math.max(0, Number(g.used_requests) || 0);
+      const gMq = g.model_quotas && typeof g.model_quotas === 'object' ? Object.entries(g.model_quotas) : [];
+      const exhausted = Boolean(g.is_exhausted);
+
+      if (gQuota <= 0 && !gMq.length) {
+        buckets.push({
+          title: String(g.title || '限时畅享奖励'),
+          remText: exhausted ? '已失效' : '不限次数',
+          ttlText: formatRemainTtl(g.expires_at, nowSec),
+          pct: exhausted ? 0 : 100,
+          exhausted,
+        });
+      } else if (gQuota > 0) {
+        const rem = exhausted ? 0 : Math.max(0, gQuota - gUsed);
+        buckets.push({
+          title: String(g.title || (g.source_type === 'pool' ? '奖池中签额度' : '社区额度补给')),
+          remText: rem > 0 ? `${rem} / ${gQuota}` : '已用完',
+          ttlText: formatRemainTtl(g.expires_at, nowSec),
+          pct: Math.max(0, Math.min(100, (rem / gQuota) * 100)),
+          exhausted: rem <= 0,
+        });
+      } else {
+        let mTot = 0, mRem = 0;
+        for (const [pat, lim] of gMq) {
+          const cap = Math.max(0, Number(lim) || 0);
+          const used = Math.max(0, Number(g.used_model_quotas?.[pat]) || 0);
+          mTot += cap;
+          mRem += exhausted ? 0 : Math.max(0, cap - used);
+        }
+        const label = gMq.map(([k]) => k).slice(0, 2).join(', ');
+        buckets.push({
+          title: g.title ? `${g.title} · ${label}` : label,
+          remText: mRem > 0 ? `${mRem} / ${mTot}` : '已用完',
+          ttlText: formatRemainTtl(g.expires_at, nowSec),
+          pct: mTot > 0 ? Math.max(0, Math.min(100, (mRem / mTot) * 100)) : 0,
+          exhausted: mRem <= 0,
+        });
+      }
+    }
+  }
+
+  buckets.sort((a, b) => Number(a.exhausted) - Number(b.exhausted));
+  return { displayName, buckets };
+}
+
+function renderQuotaPanel() {
+  const parked = stages.draw.hasAttribute('data-parked');
+  quotaBarFills = [];
+
+  if (!statusLoaded) {
+    setText(qpUser, '正在同步…');
+    qpNote.hidden = true;
+    qpGrants.hidden = true;
+    qpGrants.replaceChildren();
+    qpAction.hidden = true;
+    return;
+  }
+
+  if (!appStatus.authenticated || !appStatus.verified) {
+    setText(qpUser, appStatus.needs_reverify ? '身份组待重新验证' : '尚未连接 Discord');
+    qpNote.hidden = false;
+    setText(qpNote, '验证身份后即可在此查看各份中签额度与剩余时间。');
+    qpGrants.hidden = true;
+    qpGrants.replaceChildren();
+    qpAction.hidden = false;
+    qpAction.disabled = !appStatus.oauth_configured;
+    setText(qpAction, appStatus.oauth_configured ? '通过 Discord 验证身份' : '暂未开放 Discord 认证');
+    return;
+  }
+
+  qpAction.hidden = true;
+  if (appStatus.key_disabled) {
+    const u = appStatus.user || {};
+    setText(qpUser, String(u.display_name || u.username || '社区成员').trim());
+    qpNote.hidden = false;
+    setText(qpNote, '当前专属密钥已停用，如有疑问请联系管理员。');
+    qpGrants.hidden = true;
+    qpGrants.replaceChildren();
+    return;
+  }
+
+  const { displayName, buckets } = collectQuotaBuckets();
+  setText(qpUser, displayName);
+
+  if (buckets.length) {
+    qpNote.hidden = true;
+    qpGrants.hidden = false;
+    qpGrants.replaceChildren();
+    for (const b of buckets) {
+      const li = document.createElement('li');
+      li.className = 'qp-grant';
+      if (b.exhausted) li.dataset.exhausted = '1';
+
+      const row = document.createElement('div');
+      row.className = 'qp-grant-row';
+      const title = document.createElement('span');
+      title.className = 'qp-grant-title';
+      title.textContent = b.title;
+      const meta = document.createElement('span');
+      meta.className = 'qp-grant-meta';
+      const rem = document.createElement('span');
+      rem.textContent = b.remText;
+      const ttl = document.createElement('span');
+      ttl.className = 'qp-grant-ttl';
+      ttl.textContent = b.ttlText;
+      meta.append(rem, ttl);
+      row.append(title, meta);
+
+      const bar = document.createElement('span');
+      bar.className = 'line-bar qp-grant-bar';
+      bar.setAttribute('aria-hidden', 'true');
+      const fill = document.createElement('i');
+      fill.dataset.pct = String(b.pct);
+      fill.style.transform = (!parked && !barRaf) ? `scaleX(${b.pct / 100})` : 'scaleX(0)';
+      bar.appendChild(fill);
+      quotaBarFills.push(fill);
+
+      li.append(row, bar);
+      qpGrants.appendChild(li);
+    }
+  } else {
+    qpGrants.hidden = true;
+    qpGrants.replaceChildren();
+    qpNote.hidden = false;
+    setText(qpNote, '暂无生效额度 · 参与下方活动抽中即自动充入');
+  }
+}
+
+qpAction.addEventListener('click', () => {
+  if (!qpAction.disabled && appStatus.oauth_configured) location.href = '/claim/login';
+});
 
 // ================= 开奖页 =================
 const drawBtn = $('#draw-btn'), result = $('#result'), drawState = $('#draw-state');
@@ -815,6 +1492,7 @@ function computePoolMetrics(pool) {
 // 奖池 ID 对应稳定的按钮和玻璃表面，null 单独留给空态。
 const cards = new Map();
 const activeCards = new Set();
+let orderedCards = [];
 let barRaf = 0;
 
 function createCard(id) {
@@ -822,6 +1500,7 @@ function createCard(id) {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'draw-card';
+  btn.setAttribute('data-offscreen', '');
   if (id === null) btn.dataset.empty = '1';
   else btn.dataset.poolId = id;
   btn.setAttribute('aria-haspopup', 'dialog');
@@ -861,7 +1540,7 @@ function renderPoolList() {
   for (const [id, card] of cards) {
     if (ids.has(id)) continue;
     cancelAnimationFrame(card.countRaf);
-    cardWarmup.unobserve(card.btn);
+    cardWarmup.unobserve(card);
     card.li.remove();
     cards.delete(id);
     changed = true;
@@ -873,13 +1552,6 @@ function renderPoolList() {
     let card = cards.get(id);
     if (!card) {
       card = createCard(id);
-      // 轮询新增的卡片沿用在屏卡片的退场透明度或正在播放的入场时刻。
-      if (!parked) {
-        card.btn.style.opacity = pose.alpha;
-        if (stages.draw.classList.contains('is-entering')) {
-          card.btn.style.animationDelay = -Math.max(0, performance.now() - drawStart) + 'ms';
-        }
-      }
       cards.set(id, card);
       cardWarmup.observe(card.btn);
       changed = true;
@@ -913,12 +1585,22 @@ function renderPoolList() {
       if (!parked && !barRaf) card.fill.style.transform = 'scaleX(' + (pct / 100) + ')';
     }
   }
+  orderedCards = pools.map(pool => cards.get(pool ? String(pool.id) : null)).filter(Boolean);
+  for (let i = 0; i < orderedCards.length; i++) {
+    const c = orderedCards[i];
+    c.index = i;
+    c.li.setAttribute('role', 'group');
+    c.li.setAttribute('aria-roledescription', 'slide');
+    c.li.setAttribute('aria-label', `${i + 1} / ${orderedCards.length}`);
+  }
   if (changed) liquidGlass.sync();
+  poolWheel.sync();
 }
 
 function resetSlots() {
   cancelAnimationFrame(barRaf);
   barRaf = 0;
+  for (const fill of quotaBarFills) fill.style.transform = 'scaleX(0)';
   for (const [id, card] of cards) {
     if (id === null) continue;
     cancelAnimationFrame(card.countRaf);
@@ -928,13 +1610,17 @@ function resetSlots() {
 }
 
 function fillSlots() {
-  for (const [id, card] of cards) {
-    if (id !== null) countUp(card, Number(card.num.dataset.count));
+  for (let i = 0; i < orderedCards.length; i++) {
+    const card = orderedCards[i];
+    if (!card.btn.dataset.empty) countUp(card, Number(card.num.dataset.count), 820, 140 + Math.min(i, 6) * 64);
   }
   // 先让零宽起点生效，两帧后统一读取最新目标，避免轮询期间写回旧值。
   barRaf = requestAnimationFrame(() => {
     barRaf = requestAnimationFrame(() => {
       barRaf = 0;
+      for (const fill of quotaBarFills) {
+        fill.style.transform = 'scaleX(' + ((Number(fill.dataset.pct) || 0) / 100) + ')';
+      }
       for (const [id, card] of cards) {
         if (id !== null) card.fill.style.transform = 'scaleX(' + (Number(card.fill.dataset.pct) / 100) + ')';
       }
@@ -942,10 +1628,10 @@ function fillSlots() {
   });
 }
 
-function countUp(card, to, dur = 800) {
+function countUp(card, to, dur = 800, delay = 150) {
   cancelAnimationFrame(card.countRaf);
-  if (reduceMotion.matches || !to || !activeCards.has(card.btn)) { setText(card.num, String(to)); return; }
-  const t0 = performance.now() + 150;
+  if (reduceMotion.matches || !to || !poolWheel.inOpeningView(card.index)) { setText(card.num, String(to)); return; }
+  const t0 = performance.now() + delay;
   const ease = t => 1 - Math.pow(1 - t, 4);
   let last = 0;
   const step = now => {
@@ -955,7 +1641,7 @@ function countUp(card, to, dur = 800) {
       last = value;
       setText(card.num, String(value));
     }
-    if (p < 1) card.countRaf = requestAnimationFrame(step);
+    if (p < 1 && value !== to) card.countRaf = requestAnimationFrame(step);
   };
   card.countRaf = requestAnimationFrame(step);
 }
@@ -1200,6 +1886,14 @@ function renderPoolDetail(pool, { forceFreshWin = false, instantJustLost = false
 poolList.addEventListener('click', e => {
   const card = e.target.closest('.draw-card');
   if (!card || stages.draw.inert || detail.open) return;
+  const entry = cards.get(card.dataset.empty ? null : String(card.dataset.poolId));
+  const idx = entry ? entry.index : 0;
+  // 若点在边缘仅露出一角的卡片上，先将其丝滑旋入中心焦点，再点才展开弹窗；已清晰可见的卡片一键居中并弹窗。
+  if (typeof poolWheel !== 'undefined' && orderedCards.length > 1) {
+    const edgePeekOnly = poolWheel.isEdgePeek(idx);
+    poolWheel.focus(idx);
+    if (edgePeekOnly) return;
+  }
   if (card.dataset.empty) {
     renderEmptyDetail();
     detail.showModal();
@@ -1301,7 +1995,9 @@ function applyStatusPayload(data) {
   }
 
   renderHome();
-  renderPoolList();
+  renderQuotaPanel();
+  poolsPending = true;
+  if (!opening || current === 'draw' || !stages.draw.hasAttribute('data-parked')) flushPools();
 
   if (detail.open && activePoolId) {
     const updated = appStatus.pools.find(p => p.id === activePoolId);
@@ -1369,7 +2065,7 @@ const centers = new Map();
 const clamp01 = n => Math.max(0, Math.min(1, n));
 
 const heroShade = $('.hero-shade'), heroInner = $('.hero-inner');
-const copyURL = $('#copy-url'), copyKey = $('#copy-key');
+const copyURL = $('#copy-url'), copyKey = $('#copy-key'), redeemPanel = $('#redeem-panel');
 const mix = (a, b, t) => a + (b - a) * t;
 
 // 只在启动时用 WAAPI 采样 CSS 曲线。插值只限制输入，保留弹簧的过冲。
@@ -1393,41 +2089,30 @@ function easing(property) {
 const spring = easing('--ease-spring'), easeHero = easing('--ease-hero');
 
 // current 是目标，visible 是唯一未停放的页面。交接后背景和指示条可以继续走完各自的曲线。
-let current = 'home', visible = 'home', drawStart = 0;
+let current = 'home', visible = 'home';
 let navFrame = 0, gesture = null, dragClick = null;
-let pan = -1.5, zoom = .05;
-const pose = { out: 0, shift: 0, alpha: 1, keyAlpha: 1, hero: 0, shade: 0, mark: 0, pill: 0 };
+let opening = true, poolsPending = true;
 
-// 缓冲区负责恢复滤镜，实际可见区负责预热。两者都由浏览器异步算交集，起拖时不读布局。
+// defer 加载的 probe.js 与预热共用此门控。雨滴的持续播放不占用交互锁。
+function animatingView() {
+  return opening || !!gesture || !!navFrame || poolWheel.isMoving() ||
+    stages.home.classList.contains('is-entering') || stages.draw.classList.contains('is-entering');
+}
+
+const portalBusy = () => animatingView() || cardWarmup.active() || liquidGlass.animating();
+
+function flushPools() {
+  if (!poolsPending) return;
+  poolsPending = false;
+  renderPoolList();
+}
+let pan = -6.6, tilt = -3.6, zoom = .28;
+const pose = { out: 0, shift: 0, alpha: 1, keyAlpha: 1, redeemAlpha: 1, hero: 0, shade: 0, mark: 0, pill: 0 };
+
+// 首页驻留时只预热开场会露面的卡片，每次一张，切页或手势接管立即暂停。
 const cardWarmup = (() => {
-  const inView = new Set(), warmed = new WeakSet();
-  let ready = false, pulse = null, frame = 0, remaining = 0;
-  const buffer = new IntersectionObserver(entries => {
-    for (const { target: el, isIntersecting } of entries) {
-      if (!el.isConnected) continue;
-      el.toggleAttribute('data-offscreen', !isIntersecting);
-      if (isIntersecting) {
-        activeCards.add(el);
-        el.style.opacity = visible === 'draw' ? pose.alpha : 1;
-      } else {
-        activeCards.delete(el);
-        liquidGlass.suspend(el);
-      }
-    }
-    schedule();
-  }, { root: poolList, rootMargin: '96px 0px' });
-  const viewport = new IntersectionObserver(entries => {
-    for (const { target: el, isIntersecting } of entries) {
-      if (!el.isConnected) continue;
-      if (isIntersecting) inView.add(el);
-      else {
-        inView.delete(el);
-        setData(el, 'warming', undefined);
-        if (el === pulse) pulse = null;
-      }
-    }
-    schedule();
-  });
+  const warmed = new WeakSet();
+  let pulse = null, frame = 0, remaining = 0;
 
   function pause() {
     cancelAnimationFrame(frame);
@@ -1438,14 +2123,19 @@ const cardWarmup = (() => {
     }
   }
   function schedule() {
-    if (!ready || frame || gesture || navFrame || document.hidden || !stages.draw.inert ||
+    if (opening || frame || gesture || navFrame || document.hidden || !stages.draw.inert ||
         !stages.draw.hasAttribute('data-parked')) return;
     frame = requestAnimationFrame(batch);
   }
   function batch() {
     frame = 0;
-    if (gesture || navFrame || document.hidden || !stages.draw.hasAttribute('data-parked')) {
+    if (animatingView() || document.hidden || !stages.draw.hasAttribute('data-parked')) {
       pause();
+      return;
+    }
+    if (poolsPending) {
+      flushPools();
+      schedule();
       return;
     }
     if (pulse) {
@@ -1455,34 +2145,32 @@ const cardWarmup = (() => {
         pulse = null;
       }
     } else {
-      for (const el of inView) {
-        if (warmed.has(el) || !activeCards.has(el)) continue;
-        pulse = el;
+      if (quotaPanel.isConnected && !warmed.has(quotaPanel)) {
+        pulse = quotaPanel;
         remaining = 2;
-        setData(el, 'warming', '');
-        break;
+        setData(quotaPanel, 'warming', '');
+      } else {
+        for (const { btn: el } of activeCards) {
+          if (!el.isConnected || warmed.has(el)) continue;
+          pulse = el;
+          remaining = 2;
+          setData(el, 'warming', '');
+          break;
+        }
       }
       if (!pulse) return;
     }
     schedule();
   }
 
-  function start() {
-    ready = true;
-    schedule();
-  }
-  heroInner.addEventListener('animationend', e => { if (e.animationName === 'hero-in') start(); });
-  heroInner.addEventListener('animationcancel', e => { if (e.animationName === 'hero-in') start(); });
   document.addEventListener('visibilitychange', schedule);
   return {
-    start, pause, schedule,
-    observe(el) { buffer.observe(el); viewport.observe(el); },
-    unobserve(el) {
-      buffer.unobserve(el);
-      viewport.unobserve(el);
-      activeCards.delete(el);
-      inView.delete(el);
-      if (pulse === el) pulse = null;
+    pause, schedule,
+    active: () => !!frame || !!pulse,
+    observe() { schedule(); },
+    unobserve(card) {
+      activeCards.delete(card);
+      if (pulse === card.btn) pulse = null;
     },
     invalidate(el) {
       warmed.delete(el);
@@ -1492,9 +2180,587 @@ const cardWarmup = (() => {
   };
 })();
 
+// ================= 开奖横向滚轮：右侧依次轻盈滑入 + 中密边疏非线性速度场 =================
+// 连续通量守恒映射 X(u) = W * u * (1.095 + 0.058 * (sqrt(u^2 + 0.16) - 0.4) + 0.0095 * u^2)：
+// 1. 空间密度：中心 (u = 0) 导数 dX/du 最小，首张卡片停在底部滑块正上方中央，中心邻近保持约 41px 舒展呼吸间距，向两侧渐次拉开至稀疏；
+// 2. 速度梯度：滚动时屏幕速度 |dX/dt| = (dX/du) * |ds/dt|，越靠近两侧边缘的卡片滑动速度自然越快，滑入中心时柔和减速驻留；
+// 3. 入场编舞：切入开奖页时所有卡片从画面右侧视口外按 68ms 梯次依次滑入，采用快起柔收的现代混合弹簧曲线轻盈落位，中途随时可滚轮或拖拽无缝接管。
+const poolWheel = (() => {
+  const statusEl = $('#wheel-status');
+  let pos = 0, target = 0, vel = 0, wheelRaw = 0;
+  let enterAt = 0, entering = false;
+  let exiting = false, exitClear = 0, exitDirSign = 1;
+  let hideBefore = -1, hideAfter = Infinity, onExitDone = null;
+  let scrubBase = null;
+  let raf = 0, lastNow = 0, snapTimer = 0;
+  let drag = null, announcedIdx = -1;
+  let moving = false;
+  let cardW = 261, vw = window.innerWidth || 1440;
+
+  // 包括两次 wheel 之间的等待和拖住不动的时间，避免指针边界事件重启追光。
+  function setMoving(next) {
+    if (moving === next) return;
+    moving = next;
+    poolList.toggleAttribute('data-moving', next);
+    if (next) liquidGlass.freeze();
+    else if (!gesture && !navFrame) liquidGlass.reset();
+  }
+
+  const maxIndex = () => Math.max(0, orderedCards.length - 1);
+  // 灵动丝滑入场曲线：融合主视觉指数长尾与微阻尼弹簧（约 0.6% 轻柔呼吸落点，非线性）
+  const glideEase = t => {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    return .64 * easeHero(t) + .36 * spring(t);
+  };
+
+  function measure() {
+    vw = window.innerWidth || document.documentElement.clientWidth || 1440;
+    const first = orderedCards[0];
+    const w = first ? first.li.offsetWidth : 0;
+    if (w > 40) cardW = w;
+    else {
+      const cssW = parseFloat(getComputedStyle(drawView).getPropertyValue('--card-w'));
+      if (cssW > 40) cardW = cssW;
+    }
+  }
+
+  // 非线性位置映射 X(u) 与导数 dX/du（单调奇函数，在 u=0 处 C^∞ 光滑）
+  function wheelX(u, w = cardW) {
+    const u2 = u * u;
+    const su = Math.sqrt(u2 + .16) - .4;
+    return w * u * (1.095 + .058 * su + .0095 * u2);
+  }
+  function wheelDx(u, w = cardW) {
+    const u2 = u * u;
+    const root = Math.sqrt(u2 + .16);
+    const su = root - .4;
+    const dsu = u / root;
+    return w * (1.095 + .058 * (su + u * dsu) + .0285 * u2);
+  }
+  // 反解指针屏幕水平偏移对应的逻辑槽位 u，保证拖拽任意位置卡片均 1:1 跟手
+  function invWheelX(px, w = cardW) {
+    let u = px / Math.max(1, w);
+    for (let k = 0; k < 4; k++) {
+      u -= (wheelX(u, w) - px) / Math.max(1, wheelDx(u, w));
+    }
+    return u;
+  }
+
+  // 首尾越界弹性阻尼：右边界 (raw > hi) 指数项必须取负号衰减至 hi + span，松手后仅原地弹簧回弹至末卡，绝不反向回滚
+  function rubberClamp(raw) {
+    const hi = maxIndex();
+    const span = .48;
+    if (raw < 0) return -span * (1 - Math.exp(raw / span));
+    if (raw > hi) return hi + span * (1 - Math.exp(-(raw - hi) / span));
+    return raw;
+  }
+
+  function announceSettled() {
+    if (!statusEl || visible !== 'draw' || !orderedCards.length) return;
+    const idx = Math.max(0, Math.min(maxIndex(), Math.round(pos)));
+    if (idx === announcedIdx) return;
+    announcedIdx = idx;
+    const title = orderedCards[idx]?.name?.textContent || '奖池';
+    statusEl.textContent = `${title}（${idx + 1} / ${orderedCards.length}）`;
+  }
+
+  function computeExitPlan(fromPos, dir) {
+    const clearU = invWheelX(vw * .5 + cardW * .74 + 28, cardW);
+    const visU = invWheelX(limit());
+    if (dir > 0) {
+      const firstVis = Math.max(0, Math.ceil(fromPos - visU));
+      const clearPos = firstVis - clearU;
+      return {
+        clearPos,
+        // 目标点设在视口外 0.45 槽位处，由同一套解析阻尼弹簧平滑加速并带余速滑出右缘
+        targetPos: clearPos - .45,
+        hideBefore: firstVis,
+        hideAfter: Infinity,
+      };
+    }
+    const lastVis = Math.min(maxIndex(), Math.floor(fromPos + visU));
+    const clearPos = lastVis + clearU;
+    return {
+      clearPos,
+      targetPos: clearPos + .45,
+      hideBefore: -1,
+      hideAfter: lastVis,
+    };
+  }
+
+  function absorbEntranceToPos(now = performance.now()) {
+    if (!entering) return;
+    const halfVw = vw * .5;
+    const elapsed = Math.max(0, now - enterAt);
+    const rawT = clamp01(elapsed / 780);
+    const travel = halfVw + cardW * .68;
+    const x0 = wheelX(-pos, cardW) + (1 - glideEase(rawT)) * travel;
+    pos = target = wheelRaw = -invWheelX(x0, cardW);
+    entering = false;
+  }
+
+  // 单调轨道可反解可见槽位。只给阴影留 24px，整张卡片离开后撤掉合成提示。
+  const limit = () => vw * .5 + cardW * .5 + 24;
+  const inOpeningView = i => wheelX(i) <= limit();
+
+  function retire(card) {
+    if (!activeCards.delete(card)) return;
+    card.btn.setAttribute('data-offscreen', '');
+    card.li.removeAttribute('data-active');
+    card.li.style.removeProperty('transform');
+    card.transform = '';
+    if (card.focal) {
+      card.focal = false;
+      card.btn.removeAttribute('data-focal');
+    }
+  }
+
+  function paint(now = performance.now()) {
+    if (!orderedCards.length) return;
+    const halfVw = vw * .5;
+    const radius = invWheelX(limit());
+    const first = Math.max(0, hideBefore, Math.ceil(pos - radius));
+    // 入场只有向右的额外位移，最多多查一张容纳弹簧极小的过冲。
+    const last = Math.min(maxIndex(), hideAfter, Math.floor(pos + radius) + (entering ? 1 : 0));
+    for (const card of activeCards) {
+      if (card.index < first || card.index > last) retire(card);
+    }
+
+    const elapsed = entering ? Math.max(0, (drag?.holdAt ?? now) - enterAt) : 0;
+    const parked = stages.draw.hasAttribute('data-parked');
+    let stillEntering = false;
+    for (let i = first; i <= last; i++) {
+      const card = orderedCards[i];
+      const u = i - pos;
+      let x = wheelX(u);
+      let y = Math.min(16, 2.1 * u * u);
+      let scale = 1 - .108 * Math.tanh(.3 * u * u);
+      let enterAlpha = 1;
+      if (entering && !reduceMotion.matches && inOpeningView(i)) {
+        const rank = Math.min(i, 7);
+        const t = clamp01((elapsed - rank * 68) / (780 + rank * 26));
+        if (t < 1) stillEntering = true;
+        x += (1 - glideEase(t)) * (halfVw + cardW * .68 + rank * 54);
+        const lift = easeHero(t);
+        y += (1 - lift) * 8;
+        scale *= .94 + .06 * lift;
+        enterAlpha = easeHero(clamp01(t / .44));
+      }
+
+      if (Math.abs(x) > halfVw + cardW * .5 * scale + 24) {
+        retire(card);
+        continue;
+      }
+      if (!activeCards.has(card)) {
+        liquidGlass.ensure(card.btn);
+        activeCards.add(card);
+        card.li.setAttribute('data-active', '');
+        card.btn.removeAttribute('data-offscreen');
+      }
+      const focal = !exiting && scrubBase === null && Math.abs(u) < .48;
+      if (card.focal !== focal) {
+        card.focal = focal;
+        card.btn.toggleAttribute('data-focal', focal);
+      }
+      const edgeFade = reduceMotion.matches ? 1
+        : 1 - .58 * clamp01((Math.abs(x) - halfVw * .72) / Math.max(120, halfVw * .32));
+      const alpha = parked ? 1 : Math.round(clamp01(enterAlpha * edgeFade) * 1000) / 1000;
+      if (card.alpha !== alpha) {
+        card.alpha = alpha;
+        card.btn.style.opacity = alpha;
+      }
+      // 相邻中心距始终大于卡宽，层叠顺序无需随位置变化。
+      const transform = `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0) scale(${scale.toFixed(4)})`;
+      if (card.transform !== transform) {
+        card.transform = transform;
+        card.li.style.transform = transform;
+      }
+    }
+
+    if (entering && !stillEntering) {
+      entering = false;
+      clearEntrance(stages.draw);
+    }
+  }
+
+  function step(now) {
+    raf = 0;
+    const dt = lastNow ? Math.min(.04, Math.max(.001, (now - lastNow) / 1000)) : 1 / 120;
+    lastNow = now;
+
+    if ((!drag || drag.axis !== 'x') && scrubBase === null) {
+      if (reduceMotion.matches) {
+        pos = target;
+        vel = 0;
+      } else {
+        // 正常滚动与切页滑出共用同一套解析临界阻尼弹簧积分（无缝继承当前瞬时速度 vel，C^1 连续零顿挫）
+        const omega = exiting ? 8.2 : 15.5;
+        const e = Math.exp(-omega * dt);
+        const d0 = pos - target;
+        const v0 = vel;
+        pos = target + (d0 + (v0 + omega * d0) * dt) * e;
+        vel = (v0 - (v0 + omega * d0) * omega * dt) * e;
+        if (Math.abs(pos - target) < .0006 && Math.abs(vel) < .003) {
+          pos = target;
+          vel = 0;
+        }
+      }
+    }
+
+    paint(now);
+
+    if (exiting) {
+      const cleared = (exitDirSign > 0 ? pos <= exitClear : pos >= exitClear) ||
+                      Math.abs(pos - target) < .01 || reduceMotion.matches || document.hidden;
+      if (!cleared) {
+        raf = requestAnimationFrame(step);
+      } else {
+        exiting = false;
+        hideBefore = -1;
+        hideAfter = Infinity;
+        const done = onExitDone;
+        onExitDone = null;
+        lastNow = 0;
+        done?.();
+      }
+      return;
+    }
+
+    const animating = (entering && !drag?.holdAt) || Math.abs(pos - target) >= .0006 || Math.abs(vel) >= .003;
+    if (animating && !stages.draw.hasAttribute('data-parked') && !document.hidden) {
+      raf = requestAnimationFrame(step);
+    } else {
+      lastNow = 0;
+      if (drag?.axis !== 'x' && !snapTimer && scrubBase === null) {
+        setMoving(false);
+        announceSettled();
+      }
+    }
+  }
+
+  function kick() {
+    if (!raf && !stages.draw.hasAttribute('data-parked') && !document.hidden) {
+      setMoving(true);
+      lastNow = 0;
+      raf = requestAnimationFrame(step);
+    }
+  }
+
+  function stop() {
+    cancelAnimationFrame(raf);
+    raf = 0;
+    lastNow = 0;
+    clearTimeout(snapTimer);
+    snapTimer = 0;
+    entering = false;
+    exiting = false;
+    onExitDone = null;
+    scrubBase = null;
+    hideBefore = -1;
+    hideAfter = Infinity;
+    if (drag) cancelDrag(false);
+    setMoving(false);
+  }
+
+  function enter(resumeIfRolling = false) {
+    if (resumeIfRolling && (exiting || scrubBase !== null) && !stages.draw.hasAttribute('data-parked')) {
+      exiting = false;
+      onExitDone = null;
+      scrubBase = null;
+      hideBefore = -1;
+      hideAfter = Infinity;
+      entering = false;
+      target = wheelRaw = 0;
+      vel = 0;
+      announcedIdx = 0;
+      kick();
+      return;
+    }
+    stop();
+    pos = 0;
+    target = 0;
+    wheelRaw = 0;
+    vel = 0;
+    announcedIdx = 0;
+    entering = !reduceMotion.matches && !document.hidden;
+    enterAt = performance.now();
+    paint(enterAt);
+    if (entering) kick();
+  }
+
+  // 复用滚轮自身轨道与同一套解析阻尼弹簧，将所有可见卡片顺滑滚出反方向边缘
+  function exit(dir, done) {
+    clearTimeout(snapTimer);
+    snapTimer = 0;
+    if (drag) cancelDrag(false);
+    absorbEntranceToPos();
+    scrubBase = null;
+    if (reduceMotion.matches || document.hidden) {
+      stop();
+      done?.();
+      return;
+    }
+    const plan = computeExitPlan(pos, dir);
+    setMoving(true);
+    exiting = true;
+    exitDirSign = dir;
+    // 反向惯性不能把最左侧的尾卡先甩出左缘。
+    if (vel * dir > 0) vel = 0;
+    target = wheelRaw = plan.targetPos;
+    exitClear = plan.clearPos;
+    hideBefore = plan.hideBefore;
+    hideAfter = plan.hideAfter;
+    onExitDone = done;
+    lastNow = 0;
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(step);
+  }
+
+  // 手势切页拖拽期间，让滚轮槽位 pos 直接跟随手指进度沿原曲线滑移
+  function scrubExit(progress, dir) {
+    if (scrubBase === null) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+      clearTimeout(snapTimer);
+      snapTimer = 0;
+      setMoving(true);
+      absorbEntranceToPos();
+      exiting = false;
+      onExitDone = null;
+      const anchor = Math.max(0, Math.min(maxIndex(), pos));
+      const plan = computeExitPlan(anchor, dir);
+      scrubBase = { anchor, clearPos: plan.clearPos, hideBefore: plan.hideBefore, hideAfter: plan.hideAfter };
+    }
+    hideBefore = scrubBase.hideBefore;
+    hideAfter = scrubBase.hideAfter;
+    pos = mix(scrubBase.anchor, scrubBase.clearPos, progress);
+    paint();
+  }
+
+  function cancelScrub() {
+    if (scrubBase === null) return;
+    const restore = Math.round(scrubBase.anchor);
+    scrubBase = null;
+    hideBefore = -1;
+    hideAfter = Infinity;
+    target = wheelRaw = restore;
+    vel = 0;
+    kick();
+  }
+
+  function sync() {
+    if (exiting || scrubBase !== null) { paint(); return; }
+    const hi = maxIndex();
+    if (target > hi) target = hi;
+    if (wheelRaw > hi) wheelRaw = hi;
+    if (!drag && pos > hi + .5) pos = hi;
+    paint();
+    if (stages.draw.hasAttribute('data-parked')) cardWarmup.schedule();
+    else if (!raf && pos !== target) kick();
+  }
+
+  function focus(idx, immediate = false) {
+    const clamped = Math.max(0, Math.min(maxIndex(), idx));
+    clearTimeout(snapTimer);
+    snapTimer = 0;
+    target = wheelRaw = clamped;
+    if (immediate || reduceMotion.matches) {
+      pos = clamped;
+      vel = 0;
+      paint();
+      announceSettled();
+    } else {
+      kick();
+    }
+  }
+
+  function isEdgePeek(idx) {
+    const u = idx - pos;
+    const x = wheelX(u, cardW);
+    return Math.abs(x) > vw * .41 && Math.abs(u) > .65;
+  }
+
+  // 滚轮与触控板双指滑动：在开奖页任意位置滚动均可顺滑驱动横向滚轮
+  addEventListener('wheel', e => {
+    if (visible !== 'draw' || stages.draw.inert || detail.open || gesture?.axis === 'x' || e.ctrlKey) return;
+    let d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    if (!d) return;
+    if (e.deltaMode === 1) d *= 36;
+    else if (e.deltaMode === 2) d *= 280;
+    e.preventDefault();
+    if (drag) return;
+
+    const hi = maxIndex();
+    const stepUnits = d / Math.max(95, cardW * .44);
+    if (!snapTimer) wheelRaw = target;
+    // 在首尾弹簧拉伸区反向回滚时立即响应，不留空行程
+    if ((wheelRaw > hi && stepUnits < 0) || (wheelRaw < 0 && stepUnits > 0)) {
+      wheelRaw = target + stepUnits;
+    } else {
+      wheelRaw = Math.max(-2.4, Math.min(hi + 2.4, wheelRaw + stepUnits));
+    }
+    target = rubberClamp(wheelRaw);
+    clearTimeout(snapTimer);
+    snapTimer = setTimeout(() => {
+      snapTimer = 0;
+      const maxIdx = maxIndex();
+      target = wheelRaw = target >= maxIdx ? maxIdx : target <= 0 ? 0 : Math.round(target);
+      kick();
+    }, 140);
+    kick();
+  }, { passive: false });
+
+  // 鼠标与触屏直接拖拽横向滚轮
+  function onPointerDown(e) {
+    if (visible !== 'draw' || stages.draw.inert || detail.open || !e.isPrimary ||
+        (e.pointerType === 'mouse' && e.button !== 0)) return;
+    if (drag && drag.id !== e.pointerId) cancelDrag(true);
+    const button = e.target.closest('.draw-card');
+    const grabbed = button && cards.get(button.dataset.poolId ?? null);
+    drag = {
+      id: e.pointerId,
+      mouse: e.pointerType === 'mouse',
+      startX: e.clientX,
+      startY: e.clientY,
+      grabbed,
+      axis: null,
+      samples: [{ x: e.clientX, time: e.timeStamp }],
+    };
+  }
+
+  function onPointerMove(e) {
+    if (!drag || drag.id !== e.pointerId || drag.axis === 'y') return;
+    if (detail.open || (drag.mouse && e.buttons !== 1)) { cancelDrag(true); return; }
+    drag.samples.push({ x: e.clientX, time: e.timeStamp });
+    while (drag.samples.length > 2 && e.timeStamp - drag.samples[1].time >= 100) drag.samples.shift();
+
+    if (!drag.axis) {
+      const dx = e.clientX - drag.startX, dy = e.clientY - drag.startY;
+      if (Math.hypot(dx, dy) < (drag.mouse ? 5 : 8)) return;
+      if (Math.abs(dx) < .75 * Math.abs(dy)) { drag.axis = 'y'; return; }
+      drag.axis = 'x';
+      clearTimeout(snapTimer);
+      snapTimer = 0;
+      // 锁住上一帧的入场偏移，反解被抓卡片的中心，避免两套运动叠加。
+      if (entering) drag.holdAt = lastNow || enterAt;
+      drag.startPos = pos;
+      drag.startU = drag.grabbed ? drag.grabbed.index - pos : invWheelX(drag.startX - vw * .5);
+      drag.anchorX = wheelX(drag.startU);
+      vel = 0;
+      poolList.setAttribute('data-wheel-dragging', '');
+      document.body.setAttribute('data-dragging', '');
+      try { poolList.setPointerCapture(drag.id); } catch {}
+    }
+
+    const curU = invWheelX(drag.anchorX + (e.clientX - drag.startX));
+    const rawPos = drag.startPos - (curU - drag.startU);
+    pos = target = wheelRaw = rubberClamp(rawPos);
+    kick();
+  }
+
+  function cancelDrag(snapBack = true) {
+    const d = drag;
+    drag = null;
+    if (!d) return;
+    if (d.holdAt) enterAt += performance.now() - d.holdAt;
+    if (d.axis === 'x') {
+      poolList.removeAttribute('data-wheel-dragging');
+      document.body.removeAttribute('data-dragging');
+      try { if (poolList.hasPointerCapture(d.id)) poolList.releasePointerCapture(d.id); } catch {}
+    }
+    if (snapBack) {
+      target = wheelRaw = Math.max(0, Math.min(maxIndex(), Math.round(pos)));
+      kick();
+    }
+  }
+
+  function onPointerUp(e) {
+    const d = drag;
+    if (!d || d.id !== e.pointerId) return;
+    drag = null;
+    if (d.holdAt) enterAt += performance.now() - d.holdAt;
+    if (d.axis !== 'x') {
+      deferReset(e.pointerType === 'touch' ? null : e.target);
+      return;
+    }
+    poolList.removeAttribute('data-wheel-dragging');
+    document.body.removeAttribute('data-dragging');
+    try { if (poolList.hasPointerCapture(d.id)) poolList.releasePointerCapture(d.id); } catch {}
+    // 复用全局 dragClick 拦截拖拽松手瞬间派生出的误点击
+    dragClick = { id: d.id, time: e.timeStamp, x: e.clientX, y: e.clientY };
+
+    const hi = maxIndex();
+    const totalDx = e.clientX - d.startX;
+    // 在首尾越界拉伸状态松手时，直接原地弹簧回弹至首卡/末卡，不因抬手微抖回退槽位
+    if (pos >= hi && totalDx <= 8) {
+      vel = 0;
+      target = wheelRaw = hi;
+      kick();
+      return;
+    }
+    if (pos <= 0 && totalDx >= -8) {
+      vel = 0;
+      target = wheelRaw = 0;
+      kick();
+      return;
+    }
+
+    const pxPerMs = releaseSpeed(d.samples, e.timeStamp);
+    const localU = invWheelX(d.anchorX + totalDx);
+    const localDx = Math.max(90, wheelDx(localU, cardW));
+    const velS = (-pxPerMs * 1000) / localDx;
+    vel = velS;
+
+    let nextIdx = Math.round(pos + velS * .22);
+    const baseIdx = Math.round(Math.max(0, Math.min(hi, d.startPos)));
+    if (pxPerMs * totalDx > 0 && Math.abs(totalDx) >= 16 &&
+        Math.abs(pxPerMs) >= (d.mouse ? .38 : .28) && nextIdx === baseIdx) {
+      nextIdx = baseIdx + (velS > 0 ? 1 : -1);
+    }
+    target = wheelRaw = Math.max(0, Math.min(hi, nextIdx));
+    kick();
+  }
+
+  poolList.addEventListener('pointerdown', onPointerDown);
+  addEventListener('pointermove', onPointerMove, true);
+  addEventListener('pointerup', onPointerUp, true);
+  addEventListener('pointercancel', e => { if (drag?.id === e.pointerId) cancelDrag(true); }, true);
+  poolList.addEventListener('lostpointercapture', e => { if (drag?.id === e.pointerId) cancelDrag(true); });
+  // 仅在纯键盘 Tab 聚焦（:focus-visible）某张卡片时自动将其旋至正中央，避免鼠标按压边缘卡触发误回滚
+  poolList.addEventListener('focusin', e => {
+    const cardEl = e.target.closest?.('.draw-card');
+    if (!cardEl || visible !== 'draw' || drag || !cardEl.matches(':focus-visible')) return;
+    const entry = cards.get(cardEl.dataset.empty ? null : String(cardEl.dataset.poolId));
+    if (entry && Number.isFinite(entry.index)) focus(entry.index);
+  });
+  addEventListener('resize', () => { measure(); paint(); });
+  new ResizeObserver(() => { measure(); paint(); }).observe(poolList);
+
+  return {
+    paint, enter, exit, scrubExit, cancelScrub, stop, sync, focus, isEdgePeek,
+    inOpeningView, isMoving: () => moving, isExiting: () => exiting,
+    resetParked() {
+      stop();
+      pos = target = wheelRaw = 0;
+      vel = 0;
+      paint();
+    },
+    stepBy(delta) {
+      const next = Math.max(0, Math.min(maxIndex(), Math.round(target) + delta));
+      if (next === Math.round(target)) return false;
+      focus(next);
+      const card = orderedCards[next];
+      if (card && poolList.contains(document.activeElement)) card.btn.focus({ preventScroll: true });
+      return true;
+    },
+  };
+})();
+
 function paintScene() {
   heroShade.style.opacity = document.documentElement.classList.contains('ready') ? Math.max(.002, pose.shade) : pose.shade;
-  heroInner.style.transform = 'translate3d(' + (pan * pose.hero) + '%,0,0) scale(' + (1 + zoom * pose.hero) + ')';
+  heroInner.style.transform = 'translate3d(' + (pan * pose.hero) + '%,' + (tilt * pose.hero) + '%,0) scale(' + (1 + zoom * pose.hero) + ')';
+  rain?.setFocus?.(clamp01(pose.hero));
   mark.style.opacity = clamp01(1 - pose.mark);
   mark.style.transform = 'translate3d(' + (-14 * pose.mark) + 'px,0,0)';
   const x = mix(centers.get('home'), centers.get('draw'), pose.pill);
@@ -1504,13 +2770,25 @@ function paintScene() {
 // 父级只平移。每帧只写在屏玻璃自身的 opacity，滚动容器始终保留原来的背景采样。
 function paintPanel() {
   const home = visible === 'home';
-  const view = home ? homeView : drawView;
-  view.style.transform = 'translate3d(' + (home ? -pose.shift : pose.shift) + 'px,0,0)';
   if (home) {
+    homeView.style.transform = 'translate3d(' + (-pose.shift) + 'px,0,0)';
     copyURL.style.opacity = pose.alpha;
     copyKey.style.opacity = pose.keyAlpha;
+    redeemPanel.style.opacity = pose.redeemAlpha;
   } else {
-    for (const btn of activeCards) btn.style.opacity = pose.alpha;
+    drawView.style.transform = pose.out > 0 ? 'none' : 'translate3d(' + pose.shift + 'px,0,0)';
+    const qAlpha = clamp01(pose.alpha * (1 - pose.out * .35));
+    quotaPanel.style.opacity = qAlpha;
+    quotaPanel.style.transform = (pose.out > 0 || pose.shift)
+      ? 'translate3d(' + (pose.out > 0 ? (-24 * pose.out).toFixed(2) : (pose.shift * .5).toFixed(2)) + 'px,0,0)'
+      : '';
+    if (pose.out > 0 && !poolWheel.isExiting()) {
+      const destIdx = current !== 'draw' ? order.indexOf(current) : 0;
+      const dir = Math.sign(order.indexOf('draw') - (destIdx >= 0 ? destIdx : 0)) || 1;
+      poolWheel.scrubExit(pose.out, dir);
+    } else {
+      poolWheel.paint();
+    }
   }
 }
 
@@ -1519,8 +2797,9 @@ function measureTabs() {
     centers.set(tab.dataset.target, tab.offsetLeft + (tab.offsetWidth - pill.offsetWidth) / 2);
   }
   const style = getComputedStyle(hero);
-  pan = parseFloat(style.getPropertyValue('--pan'));
-  zoom = parseFloat(style.getPropertyValue('--zoom'));
+  pan = parseFloat(style.getPropertyValue('--pan')) || 0;
+  tilt = parseFloat(style.getPropertyValue('--tilt')) || 0;
+  zoom = parseFloat(style.getPropertyValue('--zoom')) || 0;
   paintScene();
 }
 const tabObserver = new ResizeObserver(measureTabs);
@@ -1541,13 +2820,12 @@ function selectTab(name) {
 
 function clearEntrance(stage) {
   stage.classList.remove('intro', 'is-entering', 'taken');
-  if (stage === stages.draw) {
-    for (const card of cards.values()) card.btn.style.removeProperty('animation-delay');
-  }
 }
 screens.addEventListener('animationend', e => {
-  if (e.target === copyURL && e.animationName === 'rise') clearEntrance(stages.home);
-  if (e.target === poolList && e.animationName === 'pool-lift') clearEntrance(stages.draw);
+  if (e.target === copyURL && e.animationName === 'rise') {
+    clearEntrance(stages.home);
+    cardWarmup.schedule();
+  }
 });
 
 function takeOver() {
@@ -1559,43 +2837,80 @@ function takeOver() {
   if (visible === 'home') {
     pose.alpha = Number(getComputedStyle(copyURL).opacity);
     pose.keyAlpha = Number(getComputedStyle(copyKey).opacity);
+    pose.redeemAlpha = Number(getComputedStyle(redeemPanel).opacity);
   } else {
-    const first = activeCards.values().next().value;
-    pose.alpha = first ? Number(getComputedStyle(first).opacity) : 1;
+    pose.alpha = Number(getComputedStyle(quotaPanel).opacity);
   }
   stage.classList.add('taken');
   paintPanel();
 }
 
+function parkDrawStage() {
+  if (visible === 'draw') return;
+  stages.draw.setAttribute('data-parked', '');
+  stages.draw.inert = true;
+  clearEntrance(stages.draw);
+  quotaPanel.style.removeProperty('opacity');
+  quotaPanel.style.removeProperty('transform');
+  resetSlots();
+  poolWheel.resetParked();
+  if (!gesture && !navFrame) {
+    liquidGlass.reset();
+    cardWarmup.schedule();
+  }
+}
+
 function handOff() {
+  const leavingDraw = visible === 'draw' && current !== 'draw';
   const old = stages[visible];
-  old.setAttribute('data-parked', '');
   old.inert = true;
   clearEntrance(old);
-  if (visible === 'draw') resetSlots();
-  // 重置只发生在隐藏后。下一次入场从静止的 X 坐标开始。
+  if (leavingDraw) {
+    quotaPanel.style.opacity = '0';
+    quotaPanel.style.transform = 'translate3d(-24px,0,0)';
+  } else {
+    old.setAttribute('data-parked', '');
+    if (visible === 'draw') {
+      poolWheel.stop();
+      resetSlots();
+    }
+  }
+  // 重置只发生在交接后。开奖滚轮若正在沿轨道滑出右侧，则在后台继续滑完再停放。
   pose.out = pose.shift = 0;
-  pose.alpha = pose.keyAlpha = 1;
-  paintPanel();
+  pose.alpha = pose.keyAlpha = pose.redeemAlpha = 1;
   visible = current;
   const stage = stages[visible];
+  const wasRollingDraw = visible === 'draw' && !stage.hasAttribute('data-parked');
   stage.removeAttribute('data-parked');
   stage.inert = false;
   cardWarmup.pause();
-  if (!reduceMotion.matches && !document.hidden) stage.classList.add('is-entering');
+  if (visible === 'home') paintPanel();
+  else {
+    drawView.style.removeProperty('transform');
+    quotaPanel.style.removeProperty('opacity');
+    quotaPanel.style.removeProperty('transform');
+  }
+  if (!reduceMotion.matches && !document.hidden && !wasRollingDraw) stage.classList.add('is-entering');
   if (visible === 'draw') {
-    drawStart = performance.now();
-    fillSlots();
+    poolWheel.enter(wasRollingDraw);
+    if (!wasRollingDraw) fillSlots();
   }
 }
 
 function finishSwitch() {
   cancelAnimationFrame(navFrame);
   navFrame = 0;
-  if (visible !== current) handOff();
-  else {
+  if (visible !== current) {
+    if (visible === 'draw') {
+      poolWheel.stop();
+      stages.draw.setAttribute('data-parked', '');
+      resetSlots();
+    }
+    handOff();
+  } else {
     pose.out = pose.shift = 0;
-    pose.alpha = pose.keyAlpha = 1;
+    pose.alpha = pose.keyAlpha = pose.redeemAlpha = 1;
+    if (visible === 'draw') poolWheel.cancelScrub();
     paintPanel();
     stages[visible].inert = false;
   }
@@ -1605,26 +2920,38 @@ function finishSwitch() {
   cardWarmup.schedule();
 }
 
-// 退出与回弹都从上一次实际画出的值开始。交接不必等待遮罩、推镜或弹簧结束。
+// 退出与回弹都从上一次实际画出的值开始。开奖页切离时滚轮立即沿原轨道向反方向全部滑走，首页无需干等尾卡离屏即可顺滑浮起。
 function settle(name, dragged = false) {
+  if (opening && name !== 'home') finishOpening();
   takeOver();
   liquidGlass.freeze();
   cardWarmup.pause();
   selectTab(name);
+  if (name === 'draw') flushPools();
   if (reduceMotion.matches || document.hidden || !document.documentElement.classList.contains('ready')) {
     finishSwitch();
     return;
   }
   const from = { ...pose };
   const to = order.indexOf(name), leaving = name !== visible;
-  const exitMs = Math.round((dragged ? 180 : 200) * (1 - from.out));
+  const leavingDraw = leaving && visible === 'draw';
+  if (leavingDraw) {
+    const exitDir = Math.sign(order.indexOf('draw') - to) || 1;
+    stages.draw.inert = true;
+    poolWheel.exit(exitDir, parkDrawStage);
+  } else if (!leaving && visible === 'draw') {
+    if (poolWheel.isExiting()) poolWheel.enter(true);
+    else poolWheel.cancelScrub();
+  }
+  const baseExitMs = leavingDraw ? (dragged ? 70 : 120) : (dragged ? 180 : 200);
+  const exitMs = Math.round(baseExitMs * (1 - from.out));
   const shadeMs = 450 * Math.abs(to - from.shade);
   const heroMs = 850 * Math.abs(to - from.hero);
   const springMs = leaving ? 540 : 480;
-  const endMs = Math.max(springMs, shadeMs, heroMs);
+  const endMs = Math.max(springMs, shadeMs, heroMs, leaving ? exitMs + 32 : 0);
   const start = performance.now();
   stages[visible].inert = leaving;
-  if (leaving && exitMs < 16) handOff();
+  if (leaving && !leavingDraw && exitMs < 16) handOff();
 
   function step(now) {
     const elapsed = Math.max(0, now - start);
@@ -1637,13 +2964,23 @@ function settle(name, dragged = false) {
     paintScene();
 
     if (visible !== current) {
-      if (elapsed >= exitMs) handOff();
+      // 背景、品牌和滑块立即响应。左侧额度面板同步向左轻滑退场，等滚轮只剩两张再升起首页玻璃。
+      if (leavingDraw) {
+        const qt = exitMs > 0 ? clamp01(elapsed / Math.max(exitMs, 150)) : 1;
+        quotaPanel.style.opacity = (from.alpha * (1 - qt)).toFixed(3);
+        quotaPanel.style.transform = 'translate3d(' + (-mix(from.out * 24, 24, qt)).toFixed(2) + 'px,0,0)';
+        if (!poolWheel.isExiting() || (elapsed >= exitMs && activeCards.size <= 2)) {
+          handOff();
+          if (!poolWheel.isExiting()) parkDrawStage();
+        }
+      } else if (elapsed >= exitMs) handOff();
       else {
         const t = elapsed / exitMs;
         pose.out = mix(from.out, 1, t);
         pose.shift = mix(from.shift, 24, t);
         pose.alpha = from.alpha * (1 - t);
         pose.keyAlpha = from.keyAlpha * (1 - t);
+        pose.redeemAlpha = from.redeemAlpha * (1 - t);
         paintPanel();
       }
     } else if (!leaving) {
@@ -1651,10 +2988,11 @@ function settle(name, dragged = false) {
       pose.shift = from.shift * (1 - bounce);
       pose.alpha = clamp01(mix(from.alpha, 1, bounce));
       pose.keyAlpha = clamp01(mix(from.keyAlpha, 1, bounce));
+      pose.redeemAlpha = clamp01(mix(from.redeemAlpha, 1, bounce));
       paintPanel();
     }
-    navFrame = elapsed < endMs ? requestAnimationFrame(step) : 0;
-    if (!navFrame) {
+    navFrame = elapsed < endMs || visible !== current ? requestAnimationFrame(step) : 0;
+    if (!navFrame && !poolWheel.isMoving()) {
       liquidGlass.reset();
       cardWarmup.schedule();
     }
@@ -1673,6 +3011,10 @@ tabs.forEach(tab => tab.addEventListener('click', () => switchView(tab.dataset.t
 document.addEventListener('keydown', e => {
   if (e.defaultPrevented || e.isComposing || detail.open || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
       e.target.closest?.('input, textarea, select, [contenteditable]')) return;
+  if (current === 'draw' && orderedCards.length > 1 && poolList.contains(document.activeElement)) {
+    if (e.key === 'ArrowRight' && poolWheel.stepBy(1)) { e.preventDefault(); return; }
+    if (e.key === 'ArrowLeft' && poolWheel.stepBy(-1)) { e.preventDefault(); return; }
+  }
   const name = e.key === 'ArrowLeft' ? 'home' : e.key === 'ArrowRight' ? 'draw' : null;
   if (!name || name === current) return;
   e.preventDefault();
@@ -1680,14 +3022,15 @@ document.addEventListener('keydown', e => {
 });
 document.addEventListener('click', e => { const g = e.target.closest('[data-goto]'); if (g) switchView(g.dataset.goto); });
 
-// 指针起点可以在按钮上。先判方向，再捕获到不会随面板停放的容器。
+// 指针起点可以在按钮上。先判方向，再捕获到不会随面板停放的容器；开奖横向滚轮区由 poolWheel 独立接管拖拽。
 function beginGesture(e) {
   dragClick = null;
   if (gesture && e.pointerId !== gesture.id) { cancelGesture(); return; }
+  if (visible === 'draw' && e.target.closest('.pool-list')) return;
   const surface = e.target.closest('.screens, .dock-track');
   if (!surface || detail.open || !e.isPrimary || e.button !== 0 || e.buttons !== 1 ||
       e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
-      e.target.closest('input, textarea, select, a, [contenteditable]') ||
+      e.target.closest('input, textarea, select, a, [contenteditable], .redeem-panel') ||
       !document.documentElement.classList.contains('ready')) return;
   const mouse = e.pointerType === 'mouse';
   if (mouse && window.getSelection()?.isCollapsed === false) return;
@@ -1719,6 +3062,7 @@ function dragPosition(g, x) {
   pose.shift = mix(from.shift, forward ? 24 : 0, t) + rubber;
   pose.alpha = mix(from.alpha, forward ? 0 : 1, t);
   pose.keyAlpha = mix(from.keyAlpha, forward ? 0 : 1, t);
+  pose.redeemAlpha = mix(from.redeemAlpha, forward ? 0 : 1, t);
   pose.mark = mix(from.mark, end, t);
   pose.shade = mix(from.shade, end, t);
   pose.hero = mix(from.hero, end, t);
@@ -1778,7 +3122,8 @@ function releaseSpeed(samples, upTime) {
 
 // click 紧随 pointerup，给导航机会接管复位，避免同帧上传 idle 大图。
 function deferReset(keep) {
-  requestAnimationFrame(() => { if (!gesture && !navFrame) liquidGlass.reset(keep); });
+  cardWarmup.schedule();
+  requestAnimationFrame(() => { if (!gesture && !navFrame && !poolWheel.isMoving()) liquidGlass.reset(keep); });
 }
 
 function cancelGesture() {
@@ -1831,9 +3176,12 @@ addEventListener('blur', cancelGesture);
 addEventListener('resize', () => { cancelGesture(); measureTabs(); });
 function stopNavigation() {
   cancelGesture();
+  poolWheel.stop();
   if (navFrame) finishSwitch();
+  if (visible !== 'draw' && !stages.draw.hasAttribute('data-parked')) parkDrawStage();
   cardWarmup.pause();
   clearEntrance(stages[visible]);
+  if (visible === 'draw') poolWheel.paint();
   liquidGlass.reset();
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopNavigation(); });
@@ -1846,23 +3194,25 @@ reduceMotion.addEventListener('change', stopNavigation);
 // 3. 过阻尼紧致光学跟随（外框稳固不果冻化，鼠标划过时产生清澈光线折射流与边缘追光）；
 // 4. ResizeObserver 自动适配显隐/尺寸变化，奖池列表重绘时自动回收旧 SVG filter 杜绝泄漏。
 const liquidGlass = (() => {
-  const SELECTOR = '.dock-track, .copy-panel, .draw-card, .draw-detail';
+  const SELECTOR = '.dock-track, .copy-panel, .redeem-panel, .draw-detail, .quota-panel';
   const defs = $('#lg-svg-defs');
   const canRefract = Boolean(defs) && ('chrome' in window) && !/Firefox/i.test(navigator.userAgent);
-  if (!canRefract) return { sync() {}, reset() {}, freeze() {}, suspend() {} };
+  if (!canRefract) return { sync() {}, ensure() {}, reset() {}, freeze() {}, async prepare() {}, animating: () => false };
+  const frozen = () => gesture || navFrame || poolWheel.isMoving();
 
   const NS = 'http://www.w3.org/2000/svg';
   const surfaces = new Map(), lenses = new Map(), tracking = new Set();
   let uid = 0, useBmp;
 
-  const ro = new ResizeObserver(entries => {
+  function resizeSurfaces(entries) {
     // 先读完布局再写滤镜，沿用 offset 尺寸，避免按下缩放或入场位移影响取样。
     const sizes = entries.map(({ target: el }) => ({
       surf: surfaces.get(el), w: el.offsetWidth, h: el.offsetHeight,
       r: parseFloat(getComputedStyle(el).borderTopLeftRadius) || 16,
     }));
     for (const { surf, w, h, r } of sizes) surf?.resize(w, h, r);
-  });
+  }
+  const ro = new ResizeObserver(resizeSurfaces);
 
   function mkSvg(tag, attrs) {
     const n = document.createElementNS(NS, tag);
@@ -1918,10 +3268,23 @@ const liquidGlass = (() => {
       return probe.naturalWidth === 1 && probe.naturalHeight === 2;
     } catch { return false; }
   }
-  supportsBmp().then(ok => {
+  const formatReady = Promise.race([
+    supportsBmp(), new Promise(resolve => setTimeout(() => resolve(false), 500)),
+  ]).then(ok => {
     useBmp = ok;
     for (const el of surfaces.keys()) ro.observe(el, { box: 'border-box' });
   });
+
+  async function prepare() {
+    await formatReady;
+    // 首帧可能早于 ResizeObserver 的首次通知。先统一读尺寸，同尺寸的回调直接复用镜片。
+    const panels = [copyURL, copyKey, track];
+    resizeSurfaces(panels.map(target => ({ target })));
+    await Promise.race([
+      Promise.all(panels.map(el => surfaces.get(el).decoded())),
+      new Promise(resolve => setTimeout(resolve, 120)),
+    ]);
+  }
 
   // 静态和追光网格使用同一套 CSS 像素几何，分别按各自的采样密度生成基底。
   function createGrid(cssW, cssH, cssR, dpi) {
@@ -1958,7 +3321,7 @@ const liquidGlass = (() => {
 
     // 只有最终 R/G 字节变化才重编码，色散比例仍按当前帧的峰值计算。
     let href;
-    function encode(maxD) {
+    function encode(maxD, idle = false) {
       const scale = maxD * 2;
       let changed = !href;
       for (let y = 0, i = 0; y < h; y++) {
@@ -1971,6 +3334,22 @@ const liquidGlass = (() => {
             changed = true;
           }
         }
+      }
+      // 圆角之间每列的静态 SDF 完全相同。只存一次中列，左右圆角沿用原网格，
+      // 在等值区各重叠两列，避免合成时亚像素取整留下透明缝。追光仍用整张动态图。
+      const cap = Math.ceil(r * dpi) + 3;
+      if (idle && useBmp && 2 * cap + 1 < w * .75) {
+        function strip(x, width, columns = width) {
+          const tile = bmpPixels(columns, h);
+          for (let y = 0; y < h; y++) {
+            const src = start + y * stride + x * step;
+            tile.data.set(data.subarray(src, src + columns * step), tile.start + y * tile.stride);
+          }
+          return { x: x * cssW / w, width: width * cssW / w, height: cssH, href: tile.url() };
+        }
+        return { scale, strips: [
+          strip(cap - 2, w - 2 * cap + 4, 1), strip(0, cap), strip(w - cap, cap),
+        ] };
       }
       if (changed) href = pixels.url();
       return { href, scale };
@@ -1985,11 +3364,13 @@ const liquidGlass = (() => {
     const still = createGrid(cssW, cssH, cssR, dpi);
     if (!still) return null;
     still.buf.set(still.base);
-    const idle = still.encode(still.peak);
+    const idle = still.encode(still.peak, true);
     // 静态图提前请求解码。动态帧同步提交，避免按压和松开时排队。
-    const preview = new Image();
-    preview.src = idle.href;
-    preview.decode?.().catch(() => {});
+    const decoded = Promise.all((idle.strips || [idle]).map(part => {
+      const preview = new Image();
+      preview.src = part.href;
+      return preview.decode?.().catch(() => {});
+    }));
     // 大卡复用现有网格，小表面只在首次追光时分配低分辨率工作区。
     const liveDpi = Math.min(dpi, 1.25);
     let live = liveDpi === dpi ? still : null;
@@ -2036,7 +3417,7 @@ const liquidGlass = (() => {
       }
       return encode(maxD);
     }
-    return { idle, map };
+    return { idle, map, decoded };
   }
 
   function createSurface(el) {
@@ -2056,6 +3437,18 @@ const liquidGlass = (() => {
     defs.appendChild(filterEl);
 
     let cssW = 0, cssH = 0, cssR = 16, raf = 0, lens, lastMap;
+    // 静态图只在尺寸改变时装配。追光启停只切换模糊节点的输入，不重复上传原图。
+    function installIdleMap(parts) {
+      while (filterEl.firstChild !== feImg) filterEl.firstChild.remove();
+      if (!parts) return;
+      const merge = mkSvg('feMerge', { result: 'idle_map' });
+      parts.forEach((part, i) => {
+        const result = 'strip' + i;
+        feImg.before(mkSvg('feImage', { ...part, y: 0, preserveAspectRatio: 'none', result }));
+        merge.appendChild(mkSvg('feMergeNode', { in: result }));
+      });
+      feImg.before(merge);
+    }
     const st = { mx: .5, my: .5, vx: 0, vy: 0, tx: .5, ty: .5, amp: 0, tAmp: 0, glow: 0, hover: false };
     let lastUpdate = -Infinity;
 
@@ -2071,12 +3464,13 @@ const liquidGlass = (() => {
       lenses.set(key, lens);
       if (lenses.size > 8) lenses.delete(lenses.keys().next().value);
       cssW = nw; cssH = nh; cssR = nr;
+      installIdleMap(lens.idle.strips);
       for (const n of [filterEl, feImg]) { n.setAttribute('width', cssW); n.setAttribute('height', cssH); }
       const bf = `url(#${fid}) saturate(1.14) brightness(1.03)`;
       el.style.backdropFilter = bf;
       el.style.webkitBackdropFilter = bf;
       renderMap(lens.idle);
-      if (el.classList.contains('draw-card')) cardWarmup.invalidate(el);
+      if (el.classList.contains('draw-card') || el === quotaPanel) cardWarmup.invalidate(el);
     }
 
     function setScale(node, scale) {
@@ -2085,7 +3479,10 @@ const liquidGlass = (() => {
     }
 
     function renderMap(map) {
-      if (map.href !== lastMap?.href) feImg.setAttribute('href', map.href);
+      if (map.href && map.href !== lastMap?.href) feImg.setAttribute('href', map.href);
+      if (Boolean(map.strips) !== Boolean(lastMap?.strips)) {
+        feBlur.setAttribute('in', map.strips ? 'idle_map' : 'raw_map');
+      }
       if (map.scale !== lastMap?.scale) {
         setScale(dispR, map.scale * 1.045);
         setScale(dispG, map.scale);
@@ -2111,7 +3508,7 @@ const liquidGlass = (() => {
     function step(now) {
       raf = 0;
       // 按住时连上一帧排队的追光也冻结，锁定方向时不重编、不复位。
-      if (gesture || navFrame) return;
+      if (frozen()) return;
       const prevX = st.mx, prevY = st.my;
       st.mx += (st.tx - st.mx) * .4;
       st.my += (st.ty - st.my) * .4;
@@ -2141,7 +3538,7 @@ const liquidGlass = (() => {
     const kick = () => { if (!raf && !reduceMotion.matches) raf = requestAnimationFrame(step); };
 
     function point(e) {
-      if (!lens || el.hasAttribute('data-offscreen') || e.buttons !== 0 || gesture || navFrame || e.pointerType === 'touch' ||
+      if (!lens || frozen() || el.hasAttribute('data-offscreen') || e.buttons !== 0 || e.pointerType === 'touch' ||
           !fineHover.matches || reduceMotion.matches || document.hidden) return;
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) return;
@@ -2156,13 +3553,13 @@ const liquidGlass = (() => {
     el.addEventListener('pointerenter', point);
     el.addEventListener('pointermove', point);
     el.addEventListener('pointerup', e => {
-      if (navFrame) return;
+      if (frozen()) return;
       if (e.pointerType === 'touch' || !fineHover.matches) deferReset();
       else if (!dragClick) point(e);
     });
-    el.addEventListener('pointercancel', () => { if (!navFrame) reset(); });
+    el.addEventListener('pointercancel', () => { if (!frozen()) reset(); });
     el.addEventListener('pointerleave', e => {
-      if (gesture || navFrame || e.buttons !== 0) return;
+      if (frozen() || e.buttons !== 0) return;
       if (e.pointerType === 'touch') reset();
       else if (tracking.has(el)) { st.hover = false; st.tAmp = 0; kick(); }
     });
@@ -2170,6 +3567,8 @@ const liquidGlass = (() => {
     if (useBmp !== undefined) ro.observe(el, { box: 'border-box' });
     return {
       resize, reset, freeze,
+      decoded: () => lens?.decoded,
+      animating: () => !!raf,
       destroy() {
         tracking.delete(el);
         freeze();
@@ -2179,6 +3578,10 @@ const liquidGlass = (() => {
     };
   }
 
+  // 滚轮仅为首次进入可见带的按钮绑定滤镜，后续滚回直接复用。
+  function ensure(el) {
+    if (!surfaces.has(el)) surfaces.set(el, createSurface(el));
+  }
   function sync() {
     for (const [el, surf] of surfaces) {
       if (!el.isConnected) {
@@ -2186,9 +3589,11 @@ const liquidGlass = (() => {
         surfaces.delete(el);
       }
     }
-    document.querySelectorAll(SELECTOR).forEach(el => {
-      if (!surfaces.has(el)) surfaces.set(el, createSurface(el));
-    });
+    document.querySelectorAll(SELECTOR).forEach(ensure);
+  }
+  function animating() {
+    for (const el of tracking) if (surfaces.get(el).animating()) return true;
+    return false;
   }
 
   function freeze() {
@@ -2199,12 +3604,13 @@ const liquidGlass = (() => {
   }
   fineHover.addEventListener('change', () => reset());
   addEventListener('blur', () => reset());
-  return { sync, reset, freeze, suspend: el => surfaces.get(el)?.reset() };
+  return { sync, ensure, reset, freeze, prepare, animating };
 })();
 
 // ================= 启动：图片解码完成后再开始“虚→实” =================
 renderHome();
-renderPoolList();
+renderQuotaPanel();
+liquidGlass.sync();
 void refreshStatus();
 setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden && !joiningPoolId) void refreshStatus(); }, 20000);
@@ -2212,13 +3618,38 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) void
 
 const img = $('.hero img');
 const fx = $('#fx');
-function revealPage() {
-  if (document.documentElement.classList.contains('ready')) return;
+let revealing = false, openingTimer, resolveOpening;
+const openingDone = new Promise(resolve => { resolveOpening = resolve; });
+function finishOpening() {
+  if (!opening) return;
+  opening = false;
+  resolveOpening();
+  clearTimeout(openingTimer);
+  for (const panel of [copyURL, copyKey, redeemPanel]) panel.style.removeProperty('inline-size');
+  if (stages.home.classList.contains('intro')) clearEntrance(stages.home);
+  // 先让恢复自然宽度的胶囊完成一轮布局，奖池构建留给下一帧。
+  requestAnimationFrame(cardWarmup.schedule);
+}
+
+async function revealPage() {
+  if (revealing) return;
+  revealing = true;
   clearTimeout(revealTimer);
+  // status 仍可立即刷新文本、复制值与操作。只锁开场期间的盒宽，避免中途重算 SDF。
+  const widths = [copyURL.offsetWidth, copyKey.offsetWidth, redeemPanel.offsetWidth];
+  copyURL.style.inlineSize = widths[0] + 'px';
+  copyKey.style.inlineSize = widths[1] + 'px';
+  redeemPanel.style.inlineSize = widths[2] + 'px';
+  await liquidGlass.prepare();
+  await new Promise(requestAnimationFrame);
   fitWordmark();
   document.documentElement.classList.add('ready');
-  if (reduceMotion.matches) cardWarmup.start();
   measureTabs();
+  // 一次取到含 delay 和 ::after 的整组 CSS 动画，取消、弱动效及提前切页也可收尾。
+  openingTimer = setTimeout(finishOpening, 4200);
+  const intro = document.getAnimations().filter(a =>
+    ['hero-in', 'mark-in', 'mark-line', 'rise', 'glass-fade', 'fade'].includes(a.animationName));
+  Promise.allSettled(intro.map(a => a.finished)).then(finishOpening);
 }
 // 品牌字的底边跟随复制胶囊的实际位置（各断点下胶囊高度不同），用 offsetTop 不受入场位移影响
 function fitWordmark() {
@@ -2269,6 +3700,17 @@ function showStill() {
   fx.hidden = true;
 }
 
+// 大图直接传 HTMLImageElement 时，texImage2D 仍可能在主线程同步解码。
+// 复用 picture 已下载的响应，缓存未命中时回退原图，绝不额外下载 4K 资源。
+async function cachedHeroBitmap(src) {
+  if (img.naturalWidth < 2048 || !window.createImageBitmap) return null;
+  try {
+    const response = await fetch(src, { mode: 'same-origin', cache: 'only-if-cached' });
+    if (response.ok) return await createImageBitmap(await response.blob());
+  } catch {}
+  return null;
+}
+
 async function syncHero() {
   const src = img.currentSrc;
   if ((rainSrc && rainSrc !== src) || (decoding && decoding !== src)) showStill();
@@ -2289,8 +3731,9 @@ async function syncHero() {
   if (decoding === src || !img.complete) return;
   decoding = src;
   const token = ++generation;
+  const bitmap = await cachedHeroBitmap(src);
   try {
-    await img.decode();
+    if (!bitmap) await img.decode();
   } catch {
     if (token === generation) {
       showStill();
@@ -2298,21 +3741,29 @@ async function syncHero() {
     }
     return;
   }
-  if (token !== generation) return;
+  if (token !== generation) { bitmap?.close(); return; }
   decoding = '';
-  if (src !== img.currentSrc || !img.complete || !img.naturalWidth) return;
+  if (src !== img.currentSrc || !img.complete || !img.naturalWidth) { bitmap?.close(); return; }
   const mobile = portrait || matchMedia('(max-width: 1024px)').matches;
   rainSrc = src;
   fx.hidden = false;
   rain = window.startRain(fx, img, {
-    assetRect: rect, anchor: eyeX, crop: getCrop(rect),
+    bitmap, assetRect: rect, anchor: eyeX, crop: getCrop(rect),
+    focus: clamp01(pose.hero),
+    // 贴图错过揭幕预算时，先展示已绘好的背景，动画收尾再渐入折射。
+    uploadBarrier: () => revealing && opening ? openingDone : null,
     maxDpr: mobile ? 2 : Infinity,
     pixelBudget: mobile ? 1_600_000 : Infinity,
     maxFps: mobile ? 60 : Infinity
   });
+  bitmap?.close();
   // startRain 同步绘制背景首帧后才让静态图退场。
   img.hidden = Boolean(rain);
   fx.hidden = !rain;
+  if (rain?.ready && !revealing) {
+    await Promise.race([rain.ready, new Promise(resolve => setTimeout(resolve, 180))]);
+    if (token !== generation && rain) return;
+  }
   revealPage();
 }
 img.addEventListener('load', syncHero);

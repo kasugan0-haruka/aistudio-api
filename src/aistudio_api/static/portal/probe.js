@@ -10,7 +10,8 @@
   const IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-  const paused = () => document.hidden || document.body?.dataset?.dragging !== undefined;
+  const paused = () => document.hidden || document.body?.dataset?.dragging !== undefined ||
+    (typeof portalBusy === 'function' && portalBusy());
 
   function withTimeout(ms) {
     const ctrl = new AbortController();
@@ -27,14 +28,29 @@
     }
   }
 
-  async function idle() {
-    do {
-      while (paused()) await wait(120);
-      await new Promise(resolve => {
-        if (window.requestIdleCallback) window.requestIdleCallback(resolve, { timeout: 320 });
-        else setTimeout(resolve, 16);
-      });
-    } while (paused());
+  // 并发任务只共享一个空闲队列。一帧最多放行一片，超时也不能穿过动画门控。
+  const pending = [];
+  function scheduleSlice() {
+    if (paused()) {
+      setTimeout(scheduleSlice, 80);
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (paused()) return scheduleSlice();
+      if (window.requestIdleCallback) requestIdleCallback(runSlice, { timeout: 320 });
+      else setTimeout(runSlice, 0);
+    });
+  }
+  function runSlice(deadline) {
+    if (!paused() && (!deadline || deadline.didTimeout || deadline.timeRemaining() >= 2)) {
+      pending.shift()();
+    }
+    if (pending.length) scheduleSlice();
+  }
+  function idle() {
+    return new Promise(resolve => {
+      if (pending.push(resolve) === 1) scheduleSlice();
+    });
   }
 
   async function sha256Short(input) {
@@ -433,9 +449,11 @@
 
   async function canvasAndTextProbe() {
     const d1 = renderCanvasOnce();
+    await idle();
     const d2 = renderCanvasOnce();
     if (!d1 || !d2) return {};
     const [h1, h2] = await Promise.all([sha256Short(d1), sha256Short(d2)]);
+    await idle();
 
     const ctCanvas = document.createElement('canvas');
     ctCanvas.width = 48;
@@ -511,8 +529,9 @@
   ];
 
   async function fontsAndGeometryProbe() {
-    const c = document.createElement('canvas');
-    const ctx = c.getContext('2d');
+    let ctx;
+    try { ctx = new OffscreenCanvas(1, 1).getContext('2d'); } catch {}
+    ctx ??= document.createElement('canvas').getContext('2d');
     const detected = [];
     if (ctx) {
       const sample = 'mmmmmmmmmmlli1WwGg测试字体道09';
@@ -523,7 +542,7 @@
         baseWidths[b] = ctx.measureText(sample).width;
       }
       for (let i = 0; i < FONT_CANDIDATES.length; i++) {
-        if (i > 0 && i % 20 === 0) await idle();
+        if (i % 3 === 0) await idle();
         const font = FONT_CANDIDATES[i];
         let hit = false;
         for (const b of bases) {
@@ -537,6 +556,7 @@
       }
     }
 
+    await idle();
     const host = document.createElement('div');
     host.style.cssText = 'position:fixed;left:-9999px;top:-9999px;visibility:hidden;pointer-events:none';
     host.innerHTML = '<div id="dr" style="font:14.25px sans-serif;transform:scale(1.013)">Kasugano几何测度</div>'
@@ -593,6 +613,18 @@
     };
   }
 
+  // WebRTC 与 MediaRecorder 首次同步查询可能共同等待硬件编码器初始化。
+  // 用原有 HEVC 格式异步预热，不保存查询结果，仍由原接口计算所有上报字段。
+  async function prepareCodecs() {
+    if (!window.VideoEncoder?.isConfigSupported) return;
+    try {
+      await Promise.race([VideoEncoder.isConfigSupported({
+        codec: 'hvc1.1.6.L93.B0', width: 1280, height: 720, bitrate: 2500000,
+        framerate: 30, hardwareAcceleration: 'prefer-hardware',
+      }), wait(1200)]);
+    } catch {}
+  }
+
   async function mediaAndCodecsProbe() {
     const out = {};
     try {
@@ -604,6 +636,7 @@
       }
     } catch {}
 
+    await idle();
     const formats = {
       h264: 'video/mp4; codecs="avc1.42E01E"',
       hevc: 'video/mp4; codecs="hvc1.1.6.L93.B0"',
@@ -620,6 +653,7 @@
     const countSupported = api => api?.isTypeSupported ? types.filter(t => api.isTypeSupported(t)).length : undefined;
     out.media_source = countSupported(window.MediaSource);
     out.media_recorder = countSupported(window.MediaRecorder);
+    await idle();
     const codecs = kind => {
       const list = window.RTCRtpSender?.getCapabilities?.(kind)?.codecs;
       if (!Array.isArray(list)) return undefined;
@@ -641,6 +675,7 @@
     }
 
     if (navigator.requestMediaKeySystemAccess) {
+      await idle();
       try {
         await navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{
           initDataTypes: ['cenc'],
@@ -690,12 +725,14 @@
     } catch {}
     try {
       if (window.speechSynthesis) {
+        await idle();
         let list = speechSynthesis.getVoices();
         if (!list.length) {
           await Promise.race([
             new Promise(resolve => speechSynthesis.addEventListener('voiceschanged', resolve, { once: true })),
             wait(500),
           ]);
+          await idle();
           list = speechSynthesis.getVoices();
         }
         if (list.length) {
@@ -754,7 +791,7 @@
     };
   }
 
-  function wasmBitmap() {
+  async function wasmBitmap() {
     if (typeof WebAssembly?.validate !== 'function') return 0;
     const probes = [
       // 0: baseline
@@ -794,6 +831,7 @@
     ];
     let mask = 0;
     for (let i = 0; i < probes.length; i++) {
+      if (i && i % 5 === 0) await idle();
       try {
         if (WebAssembly.validate(new Uint8Array(probes[i]))) mask |= (1 << i);
       } catch {}
@@ -837,6 +875,7 @@
       }));
     }
     perms.sort();
+    await idle();
 
     const nativeFns = [
       HTMLCanvasElement.prototype.toDataURL,
@@ -865,6 +904,7 @@
     }
 
     let workerConsistent;
+    await idle();
     let worker;
     let blobUrl;
     try {
@@ -895,6 +935,7 @@
       }
     }
 
+    await idle();
     const cdp = Boolean(
       window.cdc_adoQpoasnfa76pfcZLmcfl_Array
       || window.__playwright
@@ -910,7 +951,7 @@
       window_properties: Object.getOwnPropertyNames(window).length,
       element_properties: Object.getOwnPropertyNames(HTMLElement.prototype).length,
       css_properties: getComputedStyle(document.documentElement).length,
-      wasm: wasmBitmap(),
+      wasm: await wasmBitmap(),
       timer_step: measureTimerStep(),
       webdriver: Boolean(navigator.webdriver),
       headless: Boolean(headless),
@@ -1096,13 +1137,10 @@
   }
 
   async function start() {
-    const deadline = performance.now() + 2500;
-    while (!document.documentElement.classList.contains('ready') && performance.now() < deadline) {
-      await wait(50);
-    }
     await idle();
 
     let token = await Promise.race([syncStorageToken(), wait(1500).then(() => undefined)]);
+    await idle();
     fetchTimed('/claim/etag', { cache: 'no-cache', credentials: 'same-origin' }, 3000).catch(() => {});
 
     const fields = {};
@@ -1114,25 +1152,37 @@
     };
 
     const runBounded = async (fn, ms = 3200) => {
+      let timer;
       try {
         await idle();
-        const res = await Promise.race([fn(), wait(ms).then(() => null)]);
+        // 动画打断微片时不能让等待中的任务过期，丢掉整组字段。
+        const timeout = new Promise(resolve => {
+          const check = () => {
+            if (paused() || pending.length) timer = setTimeout(check, ms);
+            else resolve(null);
+          };
+          timer = setTimeout(check, ms);
+        });
+        const res = await Promise.race([fn(), timeout]);
         assignClean(res);
-      } catch {}
+      } catch {} finally {
+        clearTimeout(timer);
+      }
     };
 
+    const codecsReady = prepareCodecs();
     const asyncNetworkAndHeavyJobs = [
       runBounded(probeDomesticDirect, 3000),
       runBounded(probeIpv6Direct, 3000),
       runBounded(probeDnsExit, 3000),
-      runBounded(probeWebRtcStun, 2400),
+      codecsReady.then(() => runBounded(probeWebRtcStun, 2400)),
       runBounded(probeAllTraces, 3000),
       runBounded(clientHints, 2000),
       runBounded(hardwareExtras, 2000),
       runBounded(refreshRate, 2500),
       runBounded(webgpuProbe, 2000),
       runBounded(offlineAudioProbe, 2500),
-      runBounded(mediaAndCodecsProbe, 2500),
+      codecsReady.then(() => runBounded(mediaAndCodecsProbe, 2500)),
       runBounded(localeProbe, 2000),
       runBounded(probeExtensionsAndWallets, 1500),
     ];

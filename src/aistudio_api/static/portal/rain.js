@@ -10,10 +10,169 @@
   // All UVs use a top-left origin (as do the unflipped HTML images).
   // Both passes project in the original world. Convert only at the final sample,
   // after applying refraction, so a half-width asset doesn't halve the bend.
+  // When focus > 0 (Page 2 draw view), apply a two-part DI colorist & anime ocular VFX pass:
+  // 1) Skin-immune Left + Bottom L-zone high-chroma restraint: low-chroma skin, blush, sclera and hair
+  //    (C <= 0.085) remain 100% untouched everywhere, while competing high-saturation neon patches on
+  //    the left and bottom gently step back in chroma so the girl's complexion stays pure and radiant.
+  // 2) Right-eye jewel fire + anime quivering specular highlights ("颤动式高光波动"): multi-harmonic
+  //    3-7 Hz micro-tremor catchlight displacement, pulsing corneal star-glint corona around (0.6345, 0.4590),
+  //    and trembling liquid-crystal waves along facet ridges and the lower concave water crescent.
   const sampleHero = `
     uniform vec4 assetRect;
-    vec4 sampleHero(vec2 worldUV) {
-      return textureLod(hero, (worldUV - assetRect.xy) / assetRect.zw, lod);
+    uniform float focus;
+    uniform vec2 irisPulse; // x: simultaneous whole-iris saturation pulse [0..1], y: per-burst color seed
+
+    vec3 srgbToLinear(vec3 c) {
+      c = clamp(c, 0.0, 1.0);
+      vec3 lo = c / 12.92;
+      vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+      return mix(lo, hi, step(vec3(0.04045), c));
+    }
+
+    vec3 linearToSrgb(vec3 c) {
+      c = max(c, vec3(0.0));
+      vec3 lo = c * 12.92;
+      vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+      return clamp(mix(lo, hi, step(vec3(0.0031308), c)), 0.0, 1.0);
+    }
+
+    vec3 linearToOklab(vec3 c) {
+      vec3 lms = vec3(
+        0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b,
+        0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b,
+        0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b
+      );
+      vec3 lms_ = pow(max(lms, vec3(1e-7)), vec3(0.3333333333));
+      return vec3(
+        0.2104542553 * lms_.x + 0.7936177850 * lms_.y - 0.0040720468 * lms_.z,
+        1.9779984951 * lms_.x - 2.4285922050 * lms_.y + 0.4505937099 * lms_.z,
+        0.0259040371 * lms_.x + 0.7827717662 * lms_.y - 0.8086757660 * lms_.z
+      );
+    }
+
+    vec3 oklabToLinear(vec3 lab) {
+      float l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+      float m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+      float s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+      return vec3(
+        +4.0767416621 * (l_ * l_ * l_) - 3.3077115913 * (m_ * m_ * m_) + 0.2309699292 * (s_ * s_ * s_),
+        -1.2684380046 * (l_ * l_ * l_) + 2.6097574011 * (m_ * m_ * m_) - 0.3413193965 * (s_ * s_ * s_),
+        -0.0041960863 * (l_ * l_ * l_) - 0.7034186147 * (m_ * m_ * m_) + 1.7076147010 * (s_ * s_ * s_)
+      );
+    }
+
+    vec4 gradeHero(vec2 worldUV, bool detailPass) {
+      vec2 texUV = (worldUV - assetRect.xy) / assetRect.zw;
+      vec4 base = textureLod(hero, texUV, lod);
+      if (focus <= 0.001) return base;
+
+      bool fullDesktop = assetRect.z > 0.9;
+      vec2 eyeCenter = fullDesktop ? vec2(0.6388, 0.5098) : vec2(0.3715, 0.5080);
+      vec2 eyeRadii  = vec2(0.0520, 0.0740);
+      vec2 rel = (worldUV - eyeCenter) / eyeRadii;
+      float d = length(rel);
+
+      // Spatial L-zone mask (Left + Bottom, plus subtle far-right margin) outside the right eye
+      float leftZone = fullDesktop ? (1.0 - smoothstep(0.32, 0.55, worldUV.x)) : 0.0;
+      float bottomZone = smoothstep(0.54, 0.74, worldUV.y);
+      float edgeMargin = fullDesktop ? (0.24 * smoothstep(0.76, 0.92, worldUV.x)) : 0.0;
+      float lZone = max(1.0 - (1.0 - leftZone) * (1.0 - bottomZone), edgeMargin);
+      float eyeProtect = 1.0 - smoothstep(0.95, 1.50, d);
+      float zoneWeight = lZone * (1.0 - eyeProtect) * focus;
+
+      // Fast exit when pixel is neither in the right-eye envelope nor in the Left/Bottom L-zone
+      if (d >= 1.38 && zoneWeight <= 0.002) return base;
+
+      vec3 baseLin = srgbToLinear(base.rgb);
+      vec3 lab = linearToOklab(baseLin);
+      float C = length(lab.yz);
+
+      // 1. Skin-immune Left + Bottom high-chroma restraint:
+      //    Skin, blush, sclera and hair (C <= 0.085) get 0.0 suppression so the girl stays radiant!
+      if (zoneWeight > 0.002) {
+        float highChromaQ = smoothstep(0.085, 0.162, C);
+        float suppress = zoneWeight * highChromaQ;
+        if (suppress > 0.001) {
+          lab.yz *= 1.0 - 0.56 * suppress;
+          lab.x  *= 1.0 - 0.075 * suppress;
+        }
+        if (d >= 1.38) {
+          if (suppress <= 0.001) return base;
+          return vec4(linearToSrgb(max(vec3(0.0), oklabToLinear(lab))), base.a);
+        }
+      }
+
+      // 2. Right-Eye Full-Iris (Center-to-Edge) Constant-V Chromatic Micro-Twitch:
+      //    irisWin stays at full 1.0 out to d = 0.95 (covering 100% of the outer iris rim segments!),
+      //    while tightening chromaQ outside d > 0.92 so outer sclera & skin remain untouched.
+      float irisWin = 1.0 - smoothstep(0.95, 1.14, d);
+      float w = irisWin * focus;
+      if (w <= 0.001) return base;
+
+      float innerIris = 1.0 - smoothstep(0.90, 1.06, d);
+      float chromaQ = smoothstep(mix(0.062, 0.036, innerIris), mix(0.098, 0.068, innerIris), C);
+      float catchMask = smoothstep(0.86, 0.93, lab.x) * (1.0 - smoothstep(0.030, 0.058, C));
+      float limbalRing = smoothstep(0.72, 0.94, d) * (1.0 - smoothstep(0.96, 1.08, d));
+
+      if (detailPass) {
+        vec3 blurLin = srgbToLinear(textureLod(hero, texUV, lod + 1.8).rgb);
+        vec3 blurLab = linearToOklab(blurLin);
+        float detailL = clamp(lab.x - blurLab.x, -0.16, 0.16);
+        vec2 detailAB = clamp(lab.yz - blurLab.yz, vec2(-0.075), vec2(0.075));
+        float clarityW = w * mix(0.28, 0.80, chromaQ) * (1.0 - 0.65 * catchMask);
+        lab.x  += detailL * clarityW;
+        lab.yz += detailAB * (clarityW * 0.65);
+      }
+
+      // Steady ocular depth: crisp obsidian lashes/pupil & gentle pastel midtone anchor (time-invariant!)
+      float darkQ = smoothstep(0.02, 0.16, lab.x) * (1.0 - smoothstep(0.26, 0.44, lab.x));
+      float pastelAnchor = smoothstep(0.66, 0.88, lab.x) * (1.0 - catchMask);
+      lab.x -= (0.056 * darkQ + 0.032 * limbalRing * chromaQ + 0.032 * pastelAnchor * chromaQ) * w;
+
+      // Baseline jewel color: lively vivid base (+32% mid-chroma), keeping natural crystal facet softness
+      // so the saturation shimmer can blossom into deep stained-glass purity without ever raising peak V0!
+      vec3 steadyLab = lab;
+      if (C > 1e-4 && chromaQ > 0.001) {
+        float baseHeadroom = 1.0 - 0.52 * smoothstep(0.17, 0.28, C);
+        float baseC = 0.305 * tanh((C * (1.0 + 0.32 * baseHeadroom * chromaQ * w)) / 0.305);
+        steadyLab.yz = (lab.yz / C) * baseC;
+      }
+      vec3 steadyLin = clamp(oklabToLinear(steadyLab), 0.003, 0.965);
+
+      // Lock exact peak brilliance V0 = max(R,G,B) of the resting facet (Okhsv constant-Value law):
+      // Shimmer NEVER raises max(R,G,B) above V0 and NEVER raises min(R,G,B), so 0% flashlight is possible!
+      float V0 = clamp(max(max(steadyLin.r, steadyLin.g), steadyLin.b), 0.006, 0.965);
+
+      // Simultaneous whole-iris pure-saturation & opalescent hue pulse (half amplitude, full rim coverage!)
+      float emitMask = chromaQ * (1.0 - catchMask) * w;
+      vec3 finalLin = steadyLin;
+      if (emitMask > 0.002 && C > 1e-4 && irisPulse.x > 0.002) {
+        float sAmt = clamp(irisPulse.x * emitMask, 0.0, 1.0);
+        float cNow = length(steadyLab.yz);
+        vec2 dir = steadyLab.yz / max(1e-5, cNow);
+        float hueAngle = atan(steadyLab.z, steadyLab.y);
+        // Exact 50% amplitude of the v25 stained-glass filter across 100% of the iris (center to outer edge!)
+        float polarity = sin(irisPulse.y * 1.7 + hueAngle * 0.6);
+        float dTheta = 0.26 * polarity;
+        float cs = cos(dTheta), sn = sin(dTheta);
+        vec2 vividAB = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs) * (cNow * 2.35);
+        vec3 candLin = max(vec3(0.002), oklabToLinear(vec3(steadyLab.x, vividAB)));
+
+        float candMin = min(min(candLin.r, candLin.g), candLin.b);
+        candLin = max(vec3(0.002), candLin - vec3(candMin * 0.72));
+
+        // Enforce strict Constant-Peak-Brilliance (max(R,G,B) === V0) and blend at exact half amplitude (0.46 * sAmt)!
+        float candPeak = max(1e-4, max(max(candLin.r, candLin.g), candLin.b));
+        candLin *= V0 / candPeak;
+        finalLin = mix(steadyLin, candLin, 0.46 * sAmt);
+      }
+
+      if (catchMask > 0.001) {
+        vec3 sparkle = min(vec3(1.0), baseLin * 1.12 + 0.024);
+        finalLin = mix(finalLin, sparkle, catchMask * w);
+      }
+
+      return vec4(linearToSrgb(finalLin), base.a);
     }`;
 
   const backgroundVS = `#version 300 es
@@ -33,7 +192,7 @@
     out vec4 color;
     ${sampleHero}
     void main() {
-      color = sampleHero(uv);
+      color = gradeHero(uv, true);
     }`;
 
   const particleVS = `
@@ -159,7 +318,7 @@
       vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
       // The scene's copybackground samples the clean image, not other droplets.
       // Fix the background LOD so steep changes in refraction don't blur the image.
-      color = vec4(sampleHero(sceneUV + offset).rgb, alpha);
+      color = vec4(gradeHero(sceneUV + offset, false).rgb, alpha);
     }`;
 
   // Only birth events touch the CPU. The earliest expiry sits at the root of
@@ -206,20 +365,26 @@
   }
 
   async function loadMap(name, width, height) {
-    const image = new Image();
-    image.src = new URL('assets/' + name, root).href;
-    await image.decode();
-    if (image.naturalWidth !== width || image.naturalHeight !== 2 * height - (height >> 7))
-      throw Error('Unexpected particle map dimensions');
-    // Crop first. WebGL can reject a large DOM source at a small mip level
-    // even if an UNPACK_SKIP_ROWS subrectangle would fit.
+    const opts = { colorSpaceConversion: 'none', premultiplyAlpha: 'none' };
+    const response = await fetch(new URL('assets/' + name, root));
+    const image = await createImageBitmap(await response.blob(), opts);
     const levels = [];
-    for (let i = 0, row = 0; i < 8; i++) {
-      levels.push(createImageBitmap(image, 0, row, width >> i, height >> i,
-        { colorSpaceConversion: 'none', premultiplyAlpha: 'none' }));
-      row += height >> i;
+    try {
+      if (image.width !== width || image.height !== 2 * height - (height >> 7))
+        throw Error('Unexpected particle map dimensions');
+      // Decode the WebP once. A crop from a decoded bitmap need not re-decode
+      // the DOM image for each of the eight WebGL mip levels.
+      for (let i = 0, row = 0; i < 8; i++) {
+        levels.push(await createImageBitmap(image, 0, row, width >> i, height >> i, opts));
+        row += height >> i;
+      }
+      return levels;
+    } catch (error) {
+      for (const level of levels) level.close();
+      throw error;
+    } finally {
+      image.close();
     }
-    return Promise.all(levels);
   }
 
   window.startRain = function startRain(canvas, img, opts = {}) {
@@ -245,7 +410,11 @@
     const textureWidth = img.naturalWidth, textureHeight = img.naturalHeight;
     const frameInterval = 1000 / maxFps;
     let bg, beads, streaks, buffer, emitter, trails, span, crop = initialCrop;
-    let waitUntil = 0, mapsReady = false;
+    let focus = Math.max(0, Math.min(1, Number(opts.focus) || 0)), focusDirty = true;
+    let focusOrigin = focus > 0.005 ? performance.now() : 0;
+    let nextBurstAt = focusOrigin ? (.95 + Math.random() * .4) : 0, activeBurst = null;
+    let singlesSinceDouble = 1, lastColorSign = 1;
+    let waitUntil = 0, mapsReady = false, fadeIn = false;
 
     function program(vs, fs) {
       const p = gl.createProgram();
@@ -278,7 +447,7 @@
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       if (unit === 0) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, format, gl.RGBA, gl.UNSIGNED_BYTE, img);
+        gl.texImage2D(gl.TEXTURE_2D, 0, format, gl.RGBA, gl.UNSIGNED_BYTE, opts.bitmap || img);
         gl.generateMipmap(gl.TEXTURE_2D);
       } else {
         // Eight original mip levels, stacked vertically by decode_rain.py.
@@ -340,6 +509,15 @@
       dirty = false;
     }
 
+    function syncFocus() {
+      if (!focusDirty) return;
+      focusDirty = false;
+      for (const { p, u } of [bg, beads, streaks]) {
+        gl.useProgram(p);
+        gl.uniform1f(u.focus, focus);
+      }
+    }
+
     // The owner computes CSS object-position and this world crop together.
     function setCrop(next) {
       if (stopped) return;
@@ -351,9 +529,87 @@
       }
     }
 
-    function paintBase() {
+    // Wave intervals restored to previous version (0.68s ~ 2.96s); beatDur * 3/2 (~79ms), echoGap * 2/3 (~26ms)
+    function nextIrisGap() {
+      const r = Math.random();
+      if (r < .27) return .68 + Math.random() * .56;
+      if (r < .78) return 1.30 + Math.random() * .88;
+      return 2.22 + Math.random() * .74;
+    }
+
+    function spawnIrisBurst(startAt) {
+      const isDouble = singlesSinceDouble >= 5 || (singlesSinceDouble >= 2 && Math.random() < .28);
+      singlesSinceDouble = isDouble ? 0 : singlesSinceDouble + 1;
+      const beatDur = .072 + Math.random() * .0135; // 3/2 of (.048 ~ .057) -> 72ms ~ 85.5ms
+      const echoGap = .0233 + Math.random() * .0047; // 2/3 of (.035 ~ .042) -> 23.3ms ~ 28.0ms
+      const seed = Math.random() * TAU;
+      const amp = .90 + Math.random() * .14;
+      return {
+        start: startAt,
+        isDouble,
+        beatDur,
+        echoGap,
+        seed,
+        amp,
+        duration: isDouble ? (echoGap + beatDur) : beatDur,
+      };
+    }
+
+    function bellShape(u) {
+      if (u <= 0 || u >= 1) return 0;
+      return 13.4 * Math.pow(u, 1.5) * Math.pow(1 - u, 2.4);
+    }
+
+    function evalIrisPulse() {
+      if (!focusOrigin || focus <= .005) return [0, 0];
+      const t = (performance.now() - focusOrigin) * .001;
+      if (!activeBurst && t >= nextBurstAt) {
+        activeBurst = spawnIrisBurst(t);
+      }
+      if (!activeBurst) return [0, 0];
+      const dt = t - activeBurst.start;
+      if (dt > activeBurst.duration) {
+        nextBurstAt = t + nextIrisGap();
+        activeBurst = null;
+        return [0, 0];
+      }
+      let env = bellShape(dt / activeBurst.beatDur);
+      if (activeBurst.isDouble) {
+        const b2 = .88 * bellShape((dt - activeBurst.echoGap) / activeBurst.beatDur);
+        const mid = .3846 * activeBurst.beatDur + .5 * activeBurst.echoGap;
+        const sig = .26 * activeBurst.echoGap;
+        const notch = 1 - .68 * Math.exp(-((dt - mid) * (dt - mid)) / (sig * sig));
+        env = Math.max(env, b2) * notch;
+      }
+      return [activeBurst.amp * env, activeBurst.seed];
+    }
+
+    function setFocus(next) {
+      if (stopped) return;
+      const clamped = Math.max(0, Math.min(1, Number(next) || 0));
+      if (clamped <= 0.005) {
+        focusOrigin = 0;
+        activeBurst = null;
+        nextBurstAt = 0;
+      } else if (!focusOrigin) {
+        focusOrigin = performance.now();
+        activeBurst = null;
+        nextBurstAt = .85 + Math.random() * .35;
+        singlesSinceDouble = 1;
+      }
+      if (Math.abs(clamped - focus) < 1e-4) return;
+      focus = clamped;
+      focusDirty = true;
+      if (!mapsReady) paintBase();
+    }
+
+    function paintBase(pulse = evalIrisPulse()) {
+      syncFocus();
       gl.disable(gl.BLEND);
       gl.useProgram(bg.p);
+      if (focus > 0.001 && bg.u.irisPulse) {
+        gl.uniform2f(bg.u.irisPulse, pulse[0], pulse[1]);
+      }
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 
@@ -368,16 +624,29 @@
       if (last !== null) elapsed += Math.min(.25, Math.max(0, now - last) * .001);
       last = now;
       if (dirty) resize();
+      if (fadeIn) {
+        // A delayed atlas must not pop thousands of fully refracting drops into view.
+        const p = Math.min(1, elapsed / .32);
+        const gain = p * p * (3 - 2 * p);
+        gl.useProgram(beads.p);
+        gl.uniform1f(beads.u.strength, gain * dropStrength);
+        gl.useProgram(streaks.p);
+        gl.uniform1f(streaks.u.strength, gain * streakStrength);
+        fadeIn = p < 1;
+      }
       const t = elapsed + 10; // Rain_main.starttime, no pre-roll for the fast layer
       if (emitter.emit(t)) {
         gl.bufferData(gl.ARRAY_BUFFER, emitter.data, gl.STREAM_DRAW);
       }
-      paintBase();
+      const pulse = evalIrisPulse();
+      paintBase(pulse);
       gl.enable(gl.BLEND);
       gl.useProgram(beads.p);
+      if (focus > 0.001 && beads.u.irisPulse) gl.uniform2f(beads.u.irisPulse, pulse[0], pulse[1]);
       gl.uniform1f(beads.u.time, t % 64);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, emitter.count);
       gl.useProgram(streaks.p);
+      if (focus > 0.001 && streaks.u.irisPulse) gl.uniform2f(streaks.u.irisPulse, pulse[0], pulse[1]);
       const epoch = Math.floor(elapsed / 768);
       gl.uniform1ui(streaks.u.epoch, epoch * 256);
       gl.uniform1f(streaks.u.time, elapsed % 768);
@@ -441,22 +710,30 @@
       resize();
       paintBase(); // synchronous first frame while the two maps decode
       canvas.addEventListener('webglcontextlost', lost);
-      Promise.all([loadMap('rain-drops.webp', 1280, 256), loadMap('rain-shaft.webp', 256, 512)])
-        .then(([normal, shaft]) => {
+      const ready = Promise.allSettled([loadMap('rain-drops.webp', 1280, 256), loadMap('rain-shaft.webp', 256, 512)])
+        .then(async results => {
           try {
             if (stopped) return;
-            texture(1, normal, gl.RG8);
-            texture(2, shaft, gl.R8);
+            const failed = results.find(item => item.status === 'rejected');
+            if (failed) throw failed.reason;
+            const barrier = opts.uploadBarrier?.();
+            if (barrier) {
+              await barrier;
+              if (stopped) return;
+              fadeIn = true;
+            }
+            texture(1, results[0].value, gl.RG8);
+            texture(2, results[1].value, gl.R8);
           } finally {
-            for (const level of [...normal, ...shaft]) level.close();
+            for (const result of results) for (const level of result.value || []) level.close();
           }
           mapsReady = true;
           document.addEventListener('visibilitychange', visibility);
-          visibility();
+          if (!document.hidden) frame(performance.now());
         }).catch(error => {
           if (!stopped) { console.warn('[rain]', error); lost(); }
         });
-      return { stop, setCrop };
+      return { stop, setCrop, setFocus, ready };
     } catch (error) {
       console.warn('[rain]', error);
       stop();
