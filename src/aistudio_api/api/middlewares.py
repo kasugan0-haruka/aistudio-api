@@ -95,6 +95,7 @@ async def logging_and_dump_middleware(request: Request, call_next):
     sensitive = path.startswith(
         (
             "/api/distribution/players",
+            "/api/distribution/external-upstreams",
             "/api/distribution/issuance/direct",
             "/api/distribution/redeem-codes",
             "/claim/redeem",

@@ -22,6 +22,7 @@ from aistudio_api.infrastructure.config import get_configured_api_keys
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 from .enforcer import current_request_caller
+from .store import distribution_store
 
 logger = get_logger("distribution.diagnostics")
 
@@ -101,6 +102,7 @@ _STANDARD_PAYLOAD_FIELDS = {
 
 def _known_secrets() -> frozenset[str]:
     base = set(get_configured_api_keys()) | set(settings.api_keys)
+    base.update(distribution_store.external_keys)
     if settings.web_password:
         base.add(settings.web_password)
     return frozenset(s for s in base if s)
@@ -178,14 +180,26 @@ def append_usage_record(
 ) -> None:
     now = time.time() if ts is None else ts
     blocked = _known_secrets()
-    clean_channel = "ge" if channel == "ge" or account_id == "GE-VPS" else "pg"
+    clean_channel = (
+        "ge"
+        if account_id == "GE-VPS"
+        else channel
+        if channel in ("ge", "ext")
+        else "pg"
+    )
     clean_model = (
         redact_secrets(str(model or "unknown"), blocked)
         .removeprefix("models/")
         .removeprefix("ge/")
     )
     base_m = _MODEL_SUFFIX_RE.sub("", clean_model).strip() or "unknown"
-    base_model = f"ge/{base_m}" if clean_channel == "ge" else base_m
+    base_model = (
+        f"ge/{base_m}"
+        if clean_channel == "ge"
+        else clean_model
+        if clean_channel == "ext"
+        else base_m
+    )
     norm_status = (
         "ok"
         if status in ("ok", "success")
@@ -219,7 +233,11 @@ def append_usage_record(
     }
     from . import call_journal
 
-    call_journal.usage(row, account_name, error_message, ttft_ms)
+    if clean_channel == "ext":
+        row["account_name"] = safe_caller_label(account_name, "", blocked)
+    call_journal.usage(
+        row, row.get("account_name", account_name), error_message, ttft_ms
+    )
     _append_secure_jsonl(get_effective_data_dir() / "usage.jsonl", row, _USAGE_LOCK)
 
 
@@ -294,6 +312,8 @@ def begin_live_activity(
     model: str,
     caller: str | None = None,
     account_id: str = "",
+    account_name: str = "",
+    channel: str = "pg",
     protocol: str = "openai",
     stream: bool = False,
 ) -> str:
@@ -312,6 +332,8 @@ def begin_live_activity(
         "protocol": protocol,
         "model": redact_secrets(model, blocked),
         "account_id": account_id or None,
+        "account_name": safe_caller_label(account_name, "", blocked),
+        "channel": "ge" if account_id == "GE-VPS" else channel,
         "stream": bool(stream),
         "status": "active",
         "http_status": None,
@@ -324,6 +346,13 @@ def begin_live_activity(
     with _ACTIVITY_LOCK:
         _ACTIVE_CALLS[act_id] = entry
     return act_id
+
+
+def switch_live_account(act_id: str, account_id: str, name: str) -> None:
+    label = redact_secrets(name)
+    with _ACTIVITY_LOCK:
+        if entry := _ACTIVE_CALLS.get(act_id):
+            entry.update(account_id=account_id, account_name=label)
 
 
 def finish_live_activity(
@@ -360,7 +389,8 @@ def finish_live_activity(
         _FINISHED_CALLS.append(entry)
 
     append_usage_record(
-        channel="ge" if entry.get("account_id") == "GE-VPS" else "pg",
+        channel=entry["channel"],
+        account_name=entry["account_name"],
         model=str(entry.get("model") or "unknown"),
         caller=str(entry.get("caller") or "default"),
         account_id=str(entry.get("account_id") or ""),
@@ -384,6 +414,7 @@ def get_pool_activity_snapshot(limit: int = 100) -> dict[str, Any]:
     from aistudio_api.application.call_history import call_history_store
     from aistudio_api.application.cookie_keepalive import pg_inflight_count
 
+    from .external_channel import ext_inflight_count
     from .ge_channel import ge_inflight_count
 
     safe_limit = max(1, min(500, int(limit or 100)))
@@ -437,7 +468,10 @@ def get_pool_activity_snapshot(limit: int = 100) -> dict[str, Any]:
         if isinstance(x.get("duration_ms"), (int, float))
         and float(x["duration_ms"]) > 0
     ]
-    live_active = max(len(active_items), pg_inflight_count() + ge_inflight_count())
+    live_active = max(
+        len(active_items),
+        pg_inflight_count() + ge_inflight_count() + ext_inflight_count(),
+    )
 
     return {
         "active": live_active,
@@ -1009,13 +1043,14 @@ def get_usage_analytics(days: int = 7) -> dict[str, Any]:
     by_channel: dict[str, dict[str, int]] = {
         "pg": {"requests": 0, "ok": 0, "error": 0, "total_tokens": 0},
         "ge": {"requests": 0, "ok": 0, "error": 0, "total_tokens": 0},
+        "ext": {"requests": 0, "ok": 0, "error": 0, "total_tokens": 0},
     }
     by_caller_map: dict[str, dict[str, Any]] = {}
     by_model_map: dict[tuple[str, str], dict[str, Any]] = {}
     daily_map: dict[str, dict[str, Any]] = {}
 
     for r in rows:
-        ch = "ge" if r.get("channel") == "ge" else "pg"
+        ch = r["channel"] if r.get("channel") in by_channel else "pg"
         st_ok = r.get("status") == "ok"
         pt = int(r.get("prompt_tokens") or 0)
         ct = int(r.get("completion_tokens") or 0)
@@ -1073,10 +1108,11 @@ def get_usage_analytics(days: int = 7) -> dict[str, Any]:
                 "date": day_str,
                 "pg_requests": 0,
                 "ge_requests": 0,
+                "ext_requests": 0,
                 "total_tokens": 0,
             },
         )
-        d_agg["ge_requests" if ch == "ge" else "pg_requests"] += 1
+        d_agg[f"{ch}_requests"] += 1
         d_agg["total_tokens"] += tt
 
     return {

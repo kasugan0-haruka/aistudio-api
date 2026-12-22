@@ -12,6 +12,7 @@ from aistudio_api.application.model_catalog import ModelCatalog
 from aistudio_api.distribution import (
     diagnostics,
     enforcer,
+    external_channel,
     ge_channel,
     lottery,
     players,
@@ -263,6 +264,31 @@ async def trigger_ge_key_sync() -> GeSyncResponse:
     )
 
 
+@router.get("/external-upstreams")
+def list_external_upstreams():
+    return {"items": external_channel.slots()}
+
+
+@router.post("/external-upstreams")
+def create_external_upstream(req: external_channel.CreateSlot):
+    return external_channel.create(req)
+
+
+@router.put("/external-upstreams/{slot_id}")
+def update_external_upstream(slot_id: str, payload: dict[str, Any]):
+    return external_channel.update(slot_id, payload)
+
+
+@router.delete("/external-upstreams/{slot_id}")
+def delete_external_upstream(slot_id: str):
+    return external_channel.delete(slot_id)
+
+
+@router.post("/external-upstreams/{slot_id}/probe")
+async def probe_external_upstream(slot_id: str):
+    return await external_channel.probe(slot_id)
+
+
 @router.get("/available-models")
 async def get_available_models_catalog(
     state: RuntimeState = Depends(get_runtime_state),
@@ -297,11 +323,16 @@ async def get_available_models_catalog(
         for mid in ge_ids
     ]
 
+    external_models = [
+        {"id": item["id"], "channel": "ext", "display_name": item["id"]}
+        for item in external_channel.list_models()
+    ]
     return {
         "patterns": ["*", "gemini-*", "ge/*", "*carbon*", "*neon*", "*flash*"],
         "pg_models": pg_models,
         "ge_models": ge_models,
-        "items": [*pg_models, *ge_models],
+        "external_models": external_models,
+        "items": [*pg_models, *ge_models, *external_models],
     }
 
 

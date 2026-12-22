@@ -20,7 +20,9 @@ from .store import distribution_store as db
 
 def _model(raw: str) -> str:
     name = enforcer.base_model_id(raw)
-    if not re.fullmatch(r"(?:ge/)?[a-z0-9][a-z0-9._-]{0,126}", name):
+    if not re.fullmatch(
+        r"(?:[a-z0-9][a-z0-9._-]{0,31}/)?[a-z0-9][a-z0-9._-]{0,126}", name
+    ):
         raise ValueError("请选择单个基础模型")
     return name
 
@@ -87,13 +89,17 @@ def configure(req: Settings):
 
 def add(req: Credit):
     with enforcer._ENFORCER_LOCK, db.connect() as conn, conn:
-        now = time.time()
-        if req.expires_at is not None and req.expires_at <= now:
-            raise HTTPException(400, "到期时间必须晚于当前时间")
-        conn.execute(
-            "INSERT INTO public_batches(model,amount,created_at,expires_at) VALUES(?,?,?,?)",
-            (req.model, req.amount, now, req.expires_at),
-        )
+        add_in_tx(conn, req)
+
+
+def add_in_tx(conn, req: Credit):
+    now = time.time()
+    if req.expires_at is not None and req.expires_at <= now:
+        raise HTTPException(400, "到期时间必须晚于当前时间")
+    conn.execute(
+        "INSERT INTO public_batches(model,amount,created_at,expires_at) VALUES(?,?,?,?)",
+        (req.model, req.amount, now, req.expires_at),
+    )
 
 
 def clear(model: str):
@@ -265,6 +271,7 @@ def _candidates(rows, models):
         | set(models)
         | model_discovery.cached_model_ids()
         | ge_channel.cached_model_ids()
+        | set(db.external_upstreams)
     )
     for row in rows:
         names.update([*row["allowed_models"], *row["model_quotas"]])
@@ -354,15 +361,19 @@ def list_notes(q="", status: NoteStatus = "all"):
         return [dict(row) for row in rows]
 
 
+def insert_note_in_tx(conn, req: NoteEdit):
+    return conn.execute(
+        """INSERT INTO public_notes(author,model,amount,content,created_at,expires_at,updated_at)
+           VALUES(:author,:model,:amount,:content,:now,:expires_at,:now)""",
+        {**req.model_dump(), "now": time.time()},
+    ).lastrowid
+
+
 def save_note(req: NoteEdit, note_id: int | None = None):
     with db.connect() as conn, conn:
         now = time.time()
         if note_id is None:
-            note_id = conn.execute(
-                """INSERT INTO public_notes(author,model,amount,content,created_at,expires_at,updated_at)
-                   VALUES(:author,:model,:amount,:content,:now,:expires_at,:now)""",
-                {**req.model_dump(), "now": now},
-            ).lastrowid
+            note_id = insert_note_in_tx(conn, req)
         else:
             fields = req.model_dump(exclude_unset=True)
             if not fields:

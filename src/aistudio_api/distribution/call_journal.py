@@ -69,6 +69,14 @@ def base_model(model):
     return base_model_id(model)
 
 
+def model_channel(model):
+    from .external_channel import is_external_model
+
+    if is_external_model(model):
+        return "ext"
+    return "ge" if model.lower().removeprefix("models/").startswith("ge/") else "pg"
+
+
 def bind(request, model, payload, stream):
     event = _current.get()
     if event is None:
@@ -82,7 +90,8 @@ def bind(request, model, payload, stream):
     if "channel" in event:
         return
     model = diagnostics.redact_secrets(model)
-    ge = model.removeprefix("models/").lower().startswith("ge/")
+    channel = model_channel(model)
+    ge = channel == "ge"
     event.update(
         caller=diagnostics.safe_caller_label(policy.caller),
         discord_id=uid,
@@ -90,7 +99,7 @@ def bind(request, model, payload, stream):
         requested_model=model,
         base_model=base_model(model),
         stream=stream,
-        channel="ge" if ge else "pg",
+        channel=channel,
         account_id="GE-VPS" if ge else "",
         account_name="GE-VPS" if ge else "",
         stage="waiting",
@@ -108,6 +117,7 @@ def inflight():
                 "discord_id": e["discord_id"],
                 "channel": e["channel"],
                 "account_id": e["account_id"],
+                "account_name": e["account_name"],
                 "model": e["requested_model"],
                 "elapsed_ms": int((time.time() - e["started_at"]) * 1000),
                 "stage": e["stage"],
@@ -131,7 +141,7 @@ def first_token():
         )
 
 
-def failed_attempt(account_id, name, status, error, duration):
+def failed_attempt(account_id, name, status, error, duration, *, retrying=False):
     if e := _current.get():
         upstream(account_id, name)
         e["stage"] = "retrying"
@@ -145,7 +155,7 @@ def failed_attempt(account_id, name, status, error, duration):
                 "duration_ms": duration,
             }
         )
-        e["_pending"] = True
+        e["_pending"] = not retrying
 
 
 def usage(row, name, error, ttft):
@@ -504,7 +514,7 @@ def _history(start, end):
                     key_suffix="",
                     channel=row.get("channel", "pg"),
                     account_id=account,
-                    account_name=account,
+                    account_name=row.get("account_name") or account,
                     requested_model=row.get("model", model),
                     base_model=model,
                     protocol=row.get("protocol", "gemini"),

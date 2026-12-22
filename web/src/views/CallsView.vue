@@ -117,7 +117,7 @@ const drawerPlayerId = ref<string | null>(null)
 
 interface CallsFilterState {
   window: CallsWindow
-  channel: '' | 'pg' | 'ge'
+  channel: '' | 'pg' | 'ge' | 'ext'
   model: string
   caller: string
   accountId: string
@@ -128,7 +128,7 @@ interface CallsFilterState {
 
 const filters = reactive<CallsFilterState>({
   window: (route.query.window as CallsWindow) || 'quota_day',
-  channel: (route.query.channel as '' | 'pg' | 'ge') || '',
+  channel: (route.query.channel as '' | 'pg' | 'ge' | 'ext') || '',
   model: String(route.query.model || ''),
   caller: String(route.query.caller || ''),
   accountId: String(route.query.account_id || ''),
@@ -333,6 +333,7 @@ function buildDesensitizedDiagCard(item: UnifiedCallItem): string {
   const hitAlias =
     item.channel === 'ge'
       ? 'GE-共享池 (:8800)'
+      : item.channel === 'ext' ? '外部捐赠'
       : privacyStore.resolveSafeAccountAlias(item.account_name, undefined, item.account_id)
 
   const attemptsChain =
@@ -342,6 +343,7 @@ function buildDesensitizedDiagCard(item: UnifiedCallItem): string {
             const alias =
               item.channel === 'ge'
                 ? 'GE'
+                : item.channel === 'ext' ? '外部捐赠'
                 : privacyStore.resolveSafeAccountAlias(a.account_name, undefined, a.account_id)
             return `${alias}[${a.http_status} · ${formatDurationMs(a.duration_ms)}]`
           })
@@ -657,13 +659,16 @@ async function loadLinkedFailureSlot(slotId: string) {
           class="px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:border-brand-500"
         >
           <option value="">
-            渠道: 全部 (PG+GE)
+            全部渠道
           </option>
           <option value="pg">
             仅 PG 号池
           </option>
           <option value="ge">
             仅 GE (:8800)
+          </option>
+          <option value="ext">
+            仅外部捐赠
           </option>
         </select>
 
@@ -948,10 +953,11 @@ async function loadLinkedFailureSlot(slotId: string) {
                       :class="
                         item.channel === 'ge'
                           ? 'bg-blue-50 text-blue-700 border border-blue-200/70'
-                          : 'bg-emerald-50 text-emerald-700 border border-emerald-200/70'
+                          : item.channel === 'ext' ? 'bg-violet-50 text-violet-700 border border-violet-200/70'
+                            : 'bg-emerald-50 text-emerald-700 border border-emerald-200/70'
                       "
                     >
-                      {{ item.channel }}
+                      {{ item.channel === 'ext' ? '外部捐赠' : item.channel }}
                     </span>
                     <span class="text-gray-800">
                       {{

@@ -825,6 +825,7 @@ class TokenLease:
         success: bool = False,
         *,
         succeeded: bool | None = None,
+        external_usage: tuple[str, int] | None = None,
     ) -> None:
         """Idempotently release active concurrency slot and deduct 1 quota ONLY if `success` is True."""
         effective_success = bool(success if succeeded is None else succeeded)
@@ -833,15 +834,17 @@ class TokenLease:
                 return
             self.release()
             self._settled = True
-            if effective_success and self.policy.track_usage and self.policy.key:
+            track = self.policy.track_usage and bool(self.policy.key)
+            if effective_success and (track or external_usage):
                 distribution_store.record_token_consumption(
-                    token_key=self.policy.key,
-                    is_managed=self.policy.is_managed,
+                    token_key=self.policy.key if track else "",
+                    is_managed=track and self.policy.is_managed,
                     bucket_pattern=self.bucket_pattern,
-                    group_id=self.policy.group_id,
+                    group_id=self.policy.group_id if track else "",
                     date_key=self.date_key or _today_bjt_key(time.time()),
-                    grant_id=self.grant_id,
+                    grant_id=self.grant_id if track else None,
                     grant_bucket_pattern=self.grant_bucket_pattern,
+                    external_usage=external_usage,
                 )
             from . import call_journal
 
@@ -996,11 +999,15 @@ def acquire_token_lease(
         set_current_request_caller(None if policy.is_anonymous else policy.caller)
 
     if policy.is_admin or policy.is_anonymous:
+        # Even unmetered callers consume the donor's budget on successful generation.
+        from .external_channel import is_external_model
+
+        skip_settlement = simulate or not is_external_model(requested_model)
         return TokenLease(
             policy=policy,
             requested_model=requested_model,
-            _released=True,
-            _settled=True,
+            _released=skip_settlement,
+            _settled=skip_settlement,
         )
 
     if not simulate:

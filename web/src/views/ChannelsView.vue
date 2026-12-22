@@ -19,6 +19,7 @@ import Button from '@/components/ui/Button.vue'
 import Badge from '@/components/ui/Badge.vue'
 import DualQuotaBar from '@/components/channels/DualQuotaBar.vue'
 import CalibrateQuotaModal from '@/components/channels/CalibrateQuotaModal.vue'
+import ExternalUpstreamsPanel from '@/components/channels/ExternalUpstreamsPanel.vue'
 import AccountTable from '@/components/accounts/AccountTable.vue'
 import AccountPresetsRibbon from '@/components/accounts/AccountPresetsRibbon.vue'
 import AccountGroupTabs from '@/components/accounts/AccountGroupTabs.vue'
@@ -332,6 +333,8 @@ function openCalibrateModal(acc: CapacityAccountBreakdown) {
         />
       </div>
     </section>
+
+    <ExternalUpstreamsPanel @changed="capacityStore.fetchCapacity()" />
 
     <!-- 2. PG 号池：焦点模型切换条 + 单号「请求次数 + Token 双维配额进度条」面板 -->
     <section

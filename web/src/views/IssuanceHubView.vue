@@ -242,48 +242,32 @@ function copyLastPoolParams() {
   }
   const latest = pools.value[0]
   editingPoolId.value = null
-  lotteryForm.title = `${latest.title} (新一期)`
+  applyPoolParams(latest)
+  toast.success(`已带入上次奖池「${latest.title}」的配置参数`)
+}
+
+function applyPoolParams(latest: LotteryPool) {
+  lotteryForm.title = latest.title
   lotteryForm.description = latest.description || ''
   lotteryForm.mode = latest.mode
-  lotteryForm.drawAtLocal = buildBeijingQuickPreset('plus15m')
-  lotteryForm.signupStartLocal = ''
+  lotteryForm.drawAtLocal = unixToBeijingDatetimeLocal(latest.draw_at)
+  lotteryForm.signupStartLocal = unixToBeijingDatetimeLocal(latest.signup_start_at)
+  if (latest.reward_quota_day) expiry.align()
+  else expiry.fixed(latest.reward_key_ttl_hours ?? 24)
   lotteryForm.winnerCount = latest.winner_count
-  lotteryForm.winProbabilityText =
-    latest.win_probability !== null && latest.win_probability !== undefined
-      ? String(latest.win_probability)
-      : ''
-  lotteryForm.allowedModels = latest.allowed_models?.length ? [...latest.allowed_models] : ['gemini-4-carbon']
-  lotteryForm.rewardTotalRequests =
-    latest.reward_total_requests > 0 ? latest.reward_total_requests : 15
-  lotteryForm.rewardModelQuotas = { ...(latest.reward_model_quotas || {}) }
-  expiry.align()
-  lotteryForm.rewardRpm = latest.reward_rpm ?? 3
-  lotteryForm.rewardMaxConcurrency = latest.reward_max_concurrency ?? 2
+  lotteryForm.winProbabilityText = latest.win_probability == null ? '' : String(latest.win_probability)
+  lotteryForm.allowedModels = latest.allowed_models?.length ? [...latest.allowed_models] : ['*']
+  lotteryForm.rewardTotalRequests = latest.reward_total_requests
+  lotteryForm.rewardModelQuotas = { ...latest.reward_model_quotas }
+  lotteryForm.rewardRpm = latest.reward_rpm
+  lotteryForm.rewardMaxConcurrency = latest.reward_max_concurrency
   lotteryForm.allowedRoleIdsText = (latest.allowed_role_ids || []).join(', ')
-  toast.success(`已带入上次奖池「${latest.title}」的配置参数`)
 }
 
 function loadPoolForEdit(pool: LotteryPool) {
   activeTab.value = 'lottery'
   editingPoolId.value = pool.id
-  lotteryForm.title = pool.title
-  lotteryForm.description = pool.description || ''
-  lotteryForm.mode = pool.mode
-  lotteryForm.drawAtLocal = unixToBeijingDatetimeLocal(pool.draw_at)
-  lotteryForm.signupStartLocal = unixToBeijingDatetimeLocal(pool.signup_start_at)
-  lotteryForm.winnerCount = pool.winner_count
-  lotteryForm.winProbabilityText =
-    pool.win_probability !== null && pool.win_probability !== undefined
-      ? String(pool.win_probability)
-      : ''
-  lotteryForm.allowedModels = pool.allowed_models?.length ? [...pool.allowed_models] : ['*']
-  lotteryForm.rewardTotalRequests = pool.reward_total_requests || 0
-  lotteryForm.rewardModelQuotas = { ...(pool.reward_model_quotas || {}) }
-  if (pool.reward_quota_day) expiry.align()
-  else expiry.fixed(pool.reward_key_ttl_hours ?? 24)
-  lotteryForm.rewardRpm = pool.reward_rpm ?? 2
-  lotteryForm.rewardMaxConcurrency = pool.reward_max_concurrency ?? 2
-  lotteryForm.allowedRoleIdsText = (pool.allowed_role_ids || []).join(', ')
+  applyPoolParams(pool)
   window.scrollTo({ top: 320, behavior: 'smooth' })
 }
 
@@ -1015,6 +999,8 @@ function onGlobalRefresh() {
   void refreshAll()
 }
 
+watch(() => route.query, applyRouteQueryParams)
+
 onMounted(() => {
   void ensureCatalogLoaded()
   applyRouteQueryParams()
@@ -1254,7 +1240,7 @@ function verdictPill(verdict: string) {
 
                 <!-- 2. 健康号位 -->
                 <td class="py-3 px-3 text-center font-mono whitespace-nowrap">
-                  <template v-if="row.channel === 'pg'">
+                  <template v-if="row.channel !== 'ge'">
                     <span
                       class="px-2 py-0.5 rounded-md font-bold tabular-nums"
                       :class="
@@ -1281,16 +1267,19 @@ function verdictPill(verdict: string) {
                 <!-- 3. 剩余次数 -->
                 <td class="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                   <div class="font-semibold text-gray-900">
-                    {{ row.supply.remaining_requests_raw }} 次
+                    {{ row.supply.unlimited_requests ? '不限' : row.supply.remaining_requests_raw + ' 次' }}
                   </div>
-                  <div class="text-[10px] text-gray-400">
+                  <div
+                    v-if="!row.supply.unlimited_requests"
+                    class="text-[10px] text-gray-400"
+                  >
                     总 {{ row.supply.request_limit_total }}
                   </div>
                 </td>
 
                 <!-- 4. 剩余 Token -->
                 <td class="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                  <template v-if="row.channel === 'pg' && row.supply.token_limit_total > 0">
+                  <template v-if="row.channel !== 'ge' && row.supply.token_limit_total > 0">
                     <div class="font-semibold text-gray-900">
                       {{ formatLargeTokens(row.supply.remaining_tokens_raw) }}
                     </div>
@@ -1311,7 +1300,7 @@ function verdictPill(verdict: string) {
                 <td class="py-3 px-3 whitespace-nowrap">
                   <div class="flex items-center gap-1.5">
                     <strong class="font-mono text-sm font-bold text-gray-900 tabular-nums">
-                      ≈{{ row.supply.effective_remaining }} 次
+                      {{ row.supply.unlimited ? '不限' : '≈' + row.supply.effective_remaining + ' 次' }}
                     </strong>
                     <span
                       v-if="row.channel === 'ge'"
@@ -1319,6 +1308,13 @@ function verdictPill(verdict: string) {
                     >
                       全局共享池
                     </span>
+                    <Badge
+                      v-else-if="row.channel === 'ext'"
+                      variant="purple"
+                      size="sm"
+                    >
+                      手动预算
+                    </Badge>
                     <span
                       v-else-if="row.supply.bottleneck === 'tokens'"
                       class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-purple-50 text-purple-700 border border-purple-200/70"
@@ -1428,7 +1424,7 @@ function verdictPill(verdict: string) {
                           : 'text-emerald-700'
                     "
                   >
-                    {{ row.evaluation.safe_to_issue }} 次
+                    {{ row.supply.unlimited ? '不限' : row.evaluation.safe_to_issue + ' 次' }}
                   </span>
                 </td>
 

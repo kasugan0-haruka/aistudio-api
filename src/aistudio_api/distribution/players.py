@@ -304,7 +304,7 @@ def simulate(token, model):
     result = {
         "model": model,
         "base_model": journal.base_model(model),
-        "channel": "ge" if enforcer.is_ge_model_name(model) else "pg",
+        "channel": journal.model_channel(model),
         "grant_id": None,
         "grant_title": None,
         "remaining_in_source": 0,

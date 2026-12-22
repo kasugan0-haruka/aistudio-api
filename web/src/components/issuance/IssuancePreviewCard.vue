@@ -265,7 +265,7 @@ defineExpose({ refresh: runPreview })
                 'bg-rose-100 text-rose-800': t.verdict === 'red',
               }"
             >
-              占等效容量 {{ Math.round((t.full_utilization_ratio || 0) * 100) }}%
+              {{ t.unlimited ? '未设预算上限' : '占等效容量 ' + Math.round((t.full_utilization_ratio || 0) * 100) + '%' }}
             </span>
           </div>
 
@@ -276,12 +276,15 @@ defineExpose({ refresh: runPreview })
               + 存量 <strong>{{ t.existing_outstanding }}</strong>
             </span>
             <span>
-              = 总承诺 <strong class="text-gray-900">{{ t.projected_outstanding }}</strong> / {{ t.effective_remaining }} 次
+              = 总承诺 <strong class="text-gray-900">{{ t.projected_outstanding }}</strong> / {{ t.unlimited ? '不限' : t.effective_remaining + ' 次' }}
             </span>
           </div>
 
           <!-- Stacked Progress Bar with Safe Capacity Marker -->
-          <div class="space-y-1">
+          <div
+            v-if="!t.unlimited"
+            class="space-y-1"
+          >
             <div class="relative h-2.5 w-full bg-gray-200/80 rounded-full overflow-hidden flex">
               <!-- Existing Outstanding -->
               <div
@@ -315,7 +318,10 @@ defineExpose({ refresh: runPreview })
           </div>
 
           <!-- Actionable Headroom & N-1 Account Fault Tolerance -->
-          <div class="pt-1 border-t border-gray-200/60 space-y-1.5 text-xs">
+          <div
+            v-if="!t.unlimited"
+            class="pt-1 border-t border-gray-200/60 space-y-1.5 text-xs"
+          >
             <div class="flex items-center justify-between gap-2">
               <span class="text-gray-600">发完仍可安全再发</span>
               <span
@@ -334,6 +340,7 @@ defineExpose({ refresh: runPreview })
             </div>
 
             <div
+              v-if="t.channel === 'pg'"
               class="flex items-center gap-1.5 text-[11px] px-2.5 py-1.5 rounded-lg"
               :class="
                 t.n_minus_1_account_margin >= 0

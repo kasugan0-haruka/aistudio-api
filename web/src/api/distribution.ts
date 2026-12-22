@@ -16,6 +16,9 @@ import type {
   CreateTokenPayload,
   DirectIssuancePayload,
   DirectIssuanceResponse,
+  ExternalCreate,
+  ExternalUpdate,
+  ExternalUpstream,
   FailureSlotDetail,
   FailureSlotsResponse,
   GeSyncResult,
@@ -64,8 +67,20 @@ function buildQueryString(params: Record<string, string | number | boolean | nul
 }
 
 const notesUrl = '/api/distribution/public-pool/notes'
+const externalUrl = '/api/distribution/external-upstreams'
 
 export const distributionApi = {
+  listExternal: () => request<{ items: ExternalUpstream[] }>(externalUrl),
+  createExternal: (payload: ExternalCreate) =>
+    request<ExternalUpstream>(externalUrl, { method: 'POST', body: JSON.stringify(payload) }),
+  updateExternal: (id: string, payload: ExternalUpdate) =>
+    request<ExternalUpstream>(externalUrl + '/' + id, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteExternal: (id: string) => request<{ ok: boolean }>(externalUrl + '/' + id, { method: 'DELETE' }),
+  probeExternal: (id: string) =>
+    request<{ ok: boolean; http_status: number; duration_ms: number; error: string }>(
+      externalUrl + '/' + id + '/probe', { method: 'POST' }
+    ),
+
   getPublicPool: () => request<PublicPool>('/api/distribution/public-pool'),
   savePublicPool: (settings: PublicPoolSettings) => request<PublicPool>('/api/distribution/public-pool', {
     method: 'PUT', body: JSON.stringify(settings),

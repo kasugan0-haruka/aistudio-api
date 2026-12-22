@@ -143,7 +143,7 @@ function goToCalls() {
             ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100/80 shadow-2xs'
             : 'bg-gray-50 border-gray-200/80 text-gray-600 hover:bg-gray-100'
         "
-        :title="`点击查看实时在途与调用流水（PG 在途 ${capacityStore.snapshot?.pg_inflight ?? 0} · GE 在途 ${capacityStore.snapshot?.ge_inflight ?? 0}）`"
+        :title="`点击查看实时在途与调用流水（PG 在途 ${capacityStore.snapshot?.pg_inflight ?? 0} · GE 在途 ${capacityStore.snapshot?.ge_inflight ?? 0} · 外部在途 ${capacityStore.snapshot?.ext_inflight ?? 0}）`"
         @click="goToCalls"
       >
         <Activity

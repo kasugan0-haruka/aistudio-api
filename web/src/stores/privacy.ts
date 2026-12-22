@@ -136,6 +136,7 @@ export const usePrivacyStore = defineStore('privacy', () => {
     if ((channel || '').toLowerCase() === 'ge') {
       return nameOrEmail && !screenshotMode.value ? nameOrEmail : 'GE-共享池'
     }
+    if (channel === 'ext' && screenshotMode.value) return '外部-' + stableHexHash4(accountId || '')
     const raw = (nameOrEmail || accountId || '').trim()
     if (!raw) return '-'
 

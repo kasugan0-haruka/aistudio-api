@@ -45,7 +45,13 @@ from aistudio_api.application.openai_compat import (
     parse_error_http_status,
     resolve_model_id,
 )
-from aistudio_api.distribution import call_journal, diagnostics, enforcer, ge_channel
+from aistudio_api.distribution import (
+    call_journal,
+    diagnostics,
+    enforcer,
+    external_channel,
+    ge_channel,
+)
 from aistudio_api.distribution.enforcer import TokenLease
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
@@ -99,9 +105,16 @@ async def list_models(
     rows = [dict(r) for r in ModelCatalog(discovered)]
     filtered_pg_rows = enforcer.filter_model_items(request, rows)
     ge_items = enforcer.filter_model_items(request, await ge_channel.list_models())
+    external_items = enforcer.filter_model_items(
+        request, external_channel.list_models()
+    )
     result: dict[str, Any] = {
         "object": "list",
-        "data": [*[_model(row) for row in filtered_pg_rows], *ge_items],
+        "data": [
+            *[_model(row) for row in filtered_pg_rows],
+            *ge_items,
+            *external_items,
+        ],
     }
     if request.url.path == "/models":
         result["models"] = [_to_gemini_model(row) for row in filtered_pg_rows]
@@ -114,6 +127,14 @@ async def get_model(
     request: Request,
     state: RuntimeState = Depends(get_runtime_state),
 ):
+    if external_channel.is_external_model(model_id):
+        target = enforcer.base_model_id(model_id)
+        for item in enforcer.filter_model_items(
+            request, external_channel.list_models()
+        ):
+            if item["id"] == target:
+                return item
+        raise HTTPException(404, "Model not found")
     if ge_channel.is_ge_model(model_id):
         ge_items = await ge_channel.list_models()
         bare_req = ge_channel.strip_ge_model(model_id)
@@ -399,6 +420,8 @@ async def chat_completions(
 
         lease = enforcer.acquire_token_lease(request, raw_model_str)
 
+        if external_channel.is_external_model(raw_model_str):
+            return external_channel.forward_chat_completion(request, payload, lease)
         if ge_channel.is_ge_model(raw_model_str):
             return ge_channel.forward_chat_completion(request, payload, lease)
 

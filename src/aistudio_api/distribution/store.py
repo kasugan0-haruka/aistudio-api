@@ -32,6 +32,28 @@ logger = get_logger("distribution.store")
 _TOKEN_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 _SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS external_upstreams (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    target_model TEXT NOT NULL DEFAULT '',
+    base_url TEXT NOT NULL,
+    api_key TEXT NOT NULL,
+    outbound_mode TEXT NOT NULL DEFAULT 'direct',
+    rpm_limit INTEGER NOT NULL DEFAULT 0,
+    max_concurrency INTEGER NOT NULL DEFAULT 0,
+    max_requests INTEGER NOT NULL DEFAULT 0,
+    used_requests INTEGER NOT NULL DEFAULT 0,
+    max_tokens INTEGER NOT NULL DEFAULT 0,
+    used_tokens INTEGER NOT NULL DEFAULT 0,
+    expires_at REAL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    tripped_at REAL,
+    tripped_reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS identity_groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -629,6 +651,21 @@ class DistributionStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._initialized_paths: set[Path] = set()
+        self.external_upstreams: dict[str, list[dict[str, Any]]] = {}
+        self.external_by_id: dict[str, dict[str, Any]] = {}
+        self.external_keys: frozenset[str] = frozenset()
+
+    def refresh_external_upstreams(self, conn: sqlite3.Connection) -> None:
+        """Publish a new snapshot under the store lock, after committing changes."""
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        by_id = {}
+        for row in conn.execute("SELECT * FROM external_upstreams ORDER BY created_at"):
+            slot = dict(row)
+            grouped.setdefault(slot["model_id"], []).append(slot)
+            by_id[slot["id"]] = slot
+        self.external_keys = frozenset(s["api_key"] for s in by_id.values())
+        self.external_by_id = by_id
+        self.external_upstreams = grouped
 
     @property
     def lock(self) -> threading.RLock:
@@ -646,6 +683,9 @@ class DistributionStore:
         archiver.reset()
         with self._lock:
             self._initialized_paths.clear()
+            self.external_upstreams = {}
+            self.external_by_id = {}
+            self.external_keys = frozenset()
 
     def initialized(self, path: Path) -> bool:
         return path in self._initialized_paths and path.is_file()
@@ -800,6 +840,7 @@ class DistributionStore:
         from .evidence.schema import migrate
 
         migrate(conn, get_effective_data_dir() / "rp_samples")
+        self.refresh_external_upstreams(conn)
 
     def _import_legacy_verified_users(self, conn: sqlite3.Connection) -> None:
         """首次初始化时只读迁移旧版 daily_claim.db 中的已验证社区成员（绝不创建任何奖池）。"""
@@ -1460,12 +1501,23 @@ class DistributionStore:
         date_key: str,
         grant_id: str | None = None,
         grant_bucket_pattern: str | None = None,
+        external_usage: tuple[str, int] | None = None,
     ) -> None:
         """仅在请求真实成功时扣减 1 次配额（无故障计费落盘）。"""
         now = time.time()
         with self.connect(create=True) as conn:
             assert conn is not None
             with conn:
+                if external_usage:
+                    slot_id, tokens = external_usage
+                    counters = conn.execute(
+                        """UPDATE external_upstreams SET used_requests=used_requests+1,
+                           used_tokens=used_tokens+?, updated_at=? WHERE id=?
+                           RETURNING used_requests,used_tokens,updated_at""",
+                        (tokens, now, slot_id),
+                    ).fetchone()
+                    if counters is None:
+                        raise LookupError("捐赠上游已不存在")
                 if grant_id:
                     g_row = conn.execute(
                         "SELECT used_requests, used_model_quotas_json FROM token_grants WHERE id=?",
@@ -1504,7 +1556,7 @@ class DistributionStore:
                                 token_key,
                             ),
                         )
-                else:
+                elif token_key:
                     row = conn.execute(
                         "SELECT used_requests, used_model_quotas_json FROM yaml_token_usage WHERE key=?",
                         (token_key,),
@@ -1541,6 +1593,9 @@ class DistributionStore:
                         """,
                         (group_id, date_key),
                     )
+            if external_usage:
+                # Both indexes reference the same slot. Publish only committed usage.
+                self.external_by_id[slot_id].update(counters)
 
     def create_managed_token(
         self,
