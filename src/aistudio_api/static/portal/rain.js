@@ -82,6 +82,10 @@
 
       // Fast exit when pixel is neither in the right-eye envelope nor in the Left/Bottom L-zone
       if (d >= 1.38 && zoneWeight <= 0.002) return base;
+      // Zero-pow sRGB chroma pre-filter: outside the right eye (d >= 1.38), low-chroma pixels
+      // (rgbSpread < 0.120 -> Oklab C < 0.072 <= 0.085 skin/dark threshold) have 0.0 L-zone suppression!
+      float rgbSpread = max(base.r, max(base.g, base.b)) - min(base.r, min(base.g, base.b));
+      if (d >= 1.38 && rgbSpread < 0.120) return base;
 
       vec3 baseLin = srgbToLinear(base.rgb);
       vec3 lab = linearToOklab(baseLin);
@@ -89,15 +93,17 @@
 
       // 1. Skin-immune Left + Bottom high-chroma restraint:
       //    Skin, blush, sclera and hair (C <= 0.085) get 0.0 suppression so the girl stays radiant!
+      bool lModified = false;
       if (zoneWeight > 0.002) {
         float highChromaQ = smoothstep(0.085, 0.162, C);
         float suppress = zoneWeight * highChromaQ;
         if (suppress > 0.001) {
           lab.yz *= 1.0 - 0.56 * suppress;
           lab.x  *= 1.0 - 0.075 * suppress;
+          lModified = true;
         }
         if (d >= 1.38) {
-          if (suppress <= 0.001) return base;
+          if (!lModified) return base;
           return vec4(linearToSrgb(max(vec3(0.0), oklabToLinear(lab))), base.a);
         }
       }
@@ -107,7 +113,10 @@
       //    while tightening chromaQ outside d > 0.92 so outer sclera & skin remain untouched.
       float irisWin = 1.0 - smoothstep(0.95, 1.14, d);
       float w = irisWin * focus;
-      if (w <= 0.001) return base;
+      if (w <= 0.001) {
+        if (!lModified) return base;
+        return vec4(linearToSrgb(max(vec3(0.0), oklabToLinear(lab))), base.a);
+      }
 
       float innerIris = 1.0 - smoothstep(0.90, 1.06, d);
       float chromaQ = smoothstep(mix(0.062, 0.036, innerIris), mix(0.098, 0.068, innerIris), C);
@@ -128,15 +137,17 @@
       float pastelAnchor = smoothstep(0.66, 0.88, lab.x) * (1.0 - catchMask);
       lab.x -= (0.056 * darkQ + 0.032 * limbalRing * chromaQ + 0.032 * pastelAnchor * chromaQ) * w;
 
-      // Baseline jewel color: lively vivid base (+32% mid-chroma), keeping natural crystal facet softness
-      // so the saturation shimmer can blossom into deep stained-glass purity without ever raising peak V0!
+      // Baseline jewel color: smoothly weighted by cw = chromaQ * w so w -> 0+ is C^1 continuous with base!
       vec3 steadyLab = lab;
       if (C > 1e-4 && chromaQ > 0.001) {
+        float cw = chromaQ * w;
         float baseHeadroom = 1.0 - 0.52 * smoothstep(0.17, 0.28, C);
-        float baseC = 0.305 * tanh((C * (1.0 + 0.32 * baseHeadroom * chromaQ * w)) / 0.305);
+        float targetC = 0.305 * tanh((C * (1.0 + 0.32 * baseHeadroom)) / 0.305);
+        float baseC = mix(C, targetC, cw);
         steadyLab.yz = (lab.yz / C) * baseC;
       }
-      vec3 steadyLin = clamp(oklabToLinear(steadyLab), 0.003, 0.965);
+      vec3 rawSteadyLin = max(vec3(0.0), oklabToLinear(steadyLab));
+      vec3 steadyLin = mix(rawSteadyLin, clamp(rawSteadyLin, 0.003, 0.965), w);
 
       // Lock exact peak brilliance V0 = max(R,G,B) of the resting facet (Okhsv constant-Value law):
       // Shimmer NEVER raises max(R,G,B) above V0 and NEVER raises min(R,G,B), so 0% flashlight is possible!
@@ -295,7 +306,7 @@
   const particleFS = `
     precision highp float;
     uniform sampler2D hero, atlas;
-    uniform float lod;
+    uniform float lod, camMotion;
     in vec2 uv;
     in vec2 sceneUV;
     flat in vec2 axis;
@@ -315,6 +326,13 @@
         float alpha = opacity;
       #endif
       vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
+      // Smooth bilateral ocular shield: preserve raindrop alpha & glint while preventing high-contrast lashes/irises from warping
+      vec2 eyeR = vec2(0.6388, 0.5098);
+      vec2 eyeL = vec2(0.3685, 0.5080);
+      vec2 eyeGuardRad = vec2(0.076, 0.106);
+      float dEye = min(length((sceneUV - eyeR) / eyeGuardRad), length((sceneUV - eyeL) / eyeGuardRad));
+      float eyeShield = 1.0 - smoothstep(0.78, 1.48, dEye);
+      offset *= 1.0 - mix(0.78, 0.95, camMotion) * eyeShield;
       // The scene's copybackground samples the clean image, not other droplets.
       // Fix the background LOD so steep changes in refraction don't blur the image.
       color = vec4(gradeHero(sceneUV + offset).rgb, alpha);
@@ -408,7 +426,14 @@
     let raf = 0, last = null, elapsed = 0, stopped = false, dirty = true;
     const textureWidth = img.naturalWidth, textureHeight = img.naturalHeight;
     const frameInterval = 1000 / maxFps;
-    let bg, beads, streaks, buffer, emitter, trails, span, crop = initialCrop;
+    let bg, beads, streaks, buffer, emitter, trails, span;
+    let baseCrop = initialCrop.slice(), baseLod = 0;
+    const viewCrop = new Float32Array(initialCrop);
+    let camHero = Number(opts.camera?.hero) || 0;
+    let camPan = Number(opts.camera?.pan) || 0;
+    let camTilt = Number(opts.camera?.tilt) || 0;
+    let camZoom = Number(opts.camera?.zoom) || 0;
+    let camMotion = 0, viewDirty = true;
     let focus = Math.max(0, Math.min(1, Number(opts.focus) || 0)), focusDirty = true;
     let focusOrigin = focus > 0.005 ? performance.now() : 0;
     let nextBurstAt = focusOrigin ? (.95 + Math.random() * .4) : 0, activeBurst = null;
@@ -475,7 +500,7 @@
       // Stable boxes anchored to the iris. Browser chrome resizing within one
       // box only moves the camera. Keep the larger box until the next source.
       const local = assetRect[2] < 1;
-      const width = crop[2] * 3840;
+      const width = baseCrop[2] * 3840;
       const next = !local ? 0 : width <= 1152 && span !== 1440 ? 1152 : 1440;
       if (span === next) return;
       span = next;
@@ -495,11 +520,38 @@
       gl.uniform1f(streaks.u.trailCount, trails);
     }
 
+    function updateViewCrop() {
+      const s = Math.max(.25, 1 + camZoom * camHero);
+      const tx = (camPan * camHero) * .01;
+      const ty = (camTilt * camHero) * .01;
+      viewCrop[0] = baseCrop[0] + baseCrop[2] * (.5 - (.5 + tx) / s);
+      viewCrop[1] = baseCrop[1] + baseCrop[3] * (.5 - (.5 + ty) / s);
+      viewCrop[2] = baseCrop[2] / s;
+      viewCrop[3] = baseCrop[3] / s;
+      return Math.max(0, baseLod - Math.log2(s));
+    }
+
+    function syncView() {
+      if (!viewDirty && !focusDirty) return;
+      const viewLod = updateViewCrop();
+      for (const { p, u } of [bg, beads, streaks]) {
+        gl.useProgram(p);
+        if (viewDirty) {
+          gl.uniform4fv(u.crop, viewCrop);
+          gl.uniform1f(u.lod, viewLod);
+          if (u.camMotion) gl.uniform1f(u.camMotion, camMotion);
+        }
+        if (focusDirty && u.focus) gl.uniform1f(u.focus, focus);
+      }
+      viewDirty = false;
+      focusDirty = false;
+    }
+
     function resize() {
       const box = canvas.clientWidth ? canvas : (canvas.parentElement || canvas);
       const cw = Math.max(1, box.clientWidth), ch = Math.max(1, box.clientHeight);
-      const tw = textureWidth * crop[2] / assetRect[2];
-      const th = textureHeight * crop[3] / assetRect[3];
+      const tw = textureWidth * baseCrop[2] / assetRect[2];
+      const th = textureHeight * baseCrop[3] / assetRect[3];
       const dpr = Math.min(window.devicePixelRatio || 1, maxDpr,
         tw / cw, th / ch, Math.sqrt(pixelBudget / (cw * ch)));
       const w = Math.max(1, Math.round(cw * dpr));
@@ -507,29 +559,31 @@
       if (canvas.width !== w) canvas.width = w;
       if (canvas.height !== h) canvas.height = h;
       gl.viewport(0, 0, w, h);
-      const lod = Math.max(0, Math.log2(Math.max(tw / w, th / h)) - .5);
-      for (const { p, u } of [bg, beads, streaks]) {
-        gl.useProgram(p);
-        gl.uniform4fv(u.crop, crop);
-        gl.uniform1f(u.lod, lod);
-      }
+      baseLod = Math.max(0, Math.log2(Math.max(tw / w, th / h)) - .5);
       fitEmitters();
       dirty = false;
+      viewDirty = true;
+      syncView();
     }
 
-    function syncFocus() {
-      if (!focusDirty) return;
-      focusDirty = false;
-      for (const { p, u } of [bg, beads, streaks]) {
-        gl.useProgram(p);
-        gl.uniform1f(u.focus, focus);
-      }
-    }
-
-    // The owner computes CSS object-position and this world crop together.
+    // The owner computes CSS object-position and this base world crop together.
     function setCrop(next) {
-      if (stopped) return;
-      crop = next;
+      if (stopped || !next) return;
+      const box = canvas.clientWidth ? canvas : (canvas.parentElement || canvas);
+      const sameCrop = Math.abs(next[0] - baseCrop[0]) < 1e-6 &&
+        Math.abs(next[1] - baseCrop[1]) < 1e-6 &&
+        Math.abs(next[2] - baseCrop[2]) < 1e-6 &&
+        Math.abs(next[3] - baseCrop[3]) < 1e-6;
+      baseCrop = next.slice();
+      if (sameCrop && !dirty) {
+        const cw = Math.max(1, box.clientWidth), ch = Math.max(1, box.clientHeight);
+        const tw = textureWidth * baseCrop[2] / assetRect[2];
+        const th = textureHeight * baseCrop[3] / assetRect[3];
+        const dpr = Math.min(window.devicePixelRatio || 1, maxDpr,
+          tw / cw, th / ch, Math.sqrt(pixelBudget / (cw * ch)));
+        if (canvas.width === Math.max(1, Math.round(cw * dpr)) &&
+            canvas.height === Math.max(1, Math.round(ch * dpr))) return;
+      }
       dirty = true;
       if (shadersReady && !mapsReady) {
         resize();
@@ -592,8 +646,7 @@
       return [activeBurst.amp * env, activeBurst.seed];
     }
 
-    function setFocus(next) {
-      if (stopped) return;
+    function applyFocusValue(next) {
       const clamped = Math.max(0, Math.min(1, Number(next) || 0));
       if (clamped <= 0.005) {
         focusOrigin = 0;
@@ -605,14 +658,36 @@
         nextBurstAt = .85 + Math.random() * .35;
         singlesSinceDouble = 1;
       }
-      if (Math.abs(clamped - focus) < 1e-4) return;
-      focus = clamped;
-      focusDirty = true;
-      if (shadersReady && !mapsReady) paintBase();
+      if (Math.abs(clamped - focus) >= 1e-4) {
+        focus = clamped;
+        focusDirty = true;
+      }
+    }
+
+    function setCamera(heroVal, panVal, tiltVal, zoomVal, focusVal = heroVal, moving = false) {
+      if (stopped) return;
+      const h = Number(heroVal) || 0;
+      const p = Number(panVal) || 0;
+      const t = Number(tiltVal) || 0;
+      const z = Number(zoomVal) || 0;
+      const m = moving ? 1 : 0;
+      if (Math.abs(h - camHero) >= 1e-5 || Math.abs(p - camPan) >= 1e-5 ||
+          Math.abs(t - camTilt) >= 1e-5 || Math.abs(z - camZoom) >= 1e-5 || m !== camMotion) {
+        camHero = h; camPan = p; camTilt = t; camZoom = z; camMotion = m;
+        viewDirty = true;
+      }
+      applyFocusValue(focusVal);
+      if (shadersReady && !mapsReady && (viewDirty || focusDirty)) paintBase();
+    }
+
+    function setFocus(next) {
+      if (stopped) return;
+      applyFocusValue(next);
+      if (shadersReady && !mapsReady && focusDirty) paintBase();
     }
 
     function paintBase(pulse = evalIrisPulse()) {
-      syncFocus();
+      syncView();
       gl.disable(gl.BLEND);
       gl.useProgram(bg.p);
       if (focus > 0.001 && bg.u.irisPulse) {
@@ -624,7 +699,9 @@
     function frame(now) {
       raf = 0;
       if (stopped || document.hidden) return;
-      if (!dirty && now + .5 < waitUntil) {
+      opts.beforeFrame?.(now);
+      if (stopped || document.hidden) return;
+      if (!dirty && !viewDirty && !focusDirty && now + .5 < waitUntil) {
         raf = requestAnimationFrame(frame);
         return;
       }
@@ -735,6 +812,7 @@
         gl.uniform1f(streaks.u.widthScale, streakWidth);
         gl.uniform1f(streaks.u.lengthScale, streakLength);
         shadersReady = true;
+        viewDirty = true;
         focusDirty = true;
         resize();
         paintBase();
@@ -768,7 +846,11 @@
         }).catch(error => {
           if (!stopped) { console.warn('[rain]', error); lost(); }
         });
-      return { stop, setCrop, setFocus, baseReady, ready };
+      return {
+        stop, setCrop, setFocus, setCamera,
+        isLooping: () => mapsReady && !stopped && !document.hidden,
+        baseReady, ready,
+      };
     } catch (error) {
       console.warn('[rain]', error);
       stop();

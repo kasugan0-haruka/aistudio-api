@@ -31,8 +31,9 @@
   --blur: blur(40px) saturate(.45) brightness(.85);
 
   /* ===== 动效曲线（整页统一从这里调） ===== */
-  /* 主视觉：快起慢收，长尾“凝实” */
+  /* 主视觉：快起慢收，长尾“凝实”；推镜单独降初速，避免大幅推镜起手跨像素跳变 */
   --ease-hero: cubic-bezier(.22, 1, .36, 1);
+  --ease-camera: cubic-bezier(.33, .65, .36, 1);
   /* 面板上浮：带一点点回弹的阻尼弹簧（峰值约 1.7% 过冲） */
   --ease-spring: linear(0, .006, .025 2.8%, .101 6.1%, .539 18.9%, .721 25.3%, .849 31.5%,
     .937 38.1%, .968 41.8%, .991 45.7%, 1.006 50.1%, 1.015 55%, 1.017 63.9%, 1.001 85.9%, 1);
@@ -86,6 +87,7 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 @media (prefers-reduced-motion: no-preference) {
   .hero-shade, .copy-panel, .redeem-panel, .draw-card, .quota-panel { will-change: opacity; }
   .hero-inner, .dock-pill, .view { will-change: transform; }
+  .hero-inner:has(#fx:not([hidden])) { will-change: auto; }
   .ready .hero-inner { animation: hero-in 1.3s var(--ease-hero) backwards; }
 }
 @keyframes hero-in {
@@ -896,7 +898,7 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
 </nav>
 
 
-<script src="/claim/rain.js?v=30"></script>
+<script src="/claim/rain.js?v=31"></script>
 <script defer src="/claim/probe.js?v=2"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
@@ -2111,11 +2113,35 @@ function easing(property) {
     return mix(lut[i], lut[i + 1], x - i);
   };
 }
-const spring = easing('--ease-spring'), easeHero = easing('--ease-hero');
+const spring = easing('--ease-spring'), easeHero = easing('--ease-hero'), easeCamera = easing('--ease-camera');
 
 // current 是目标，visible 是唯一未停放的页面。交接后背景和指示条可以继续走完各自的曲线。
 let current = 'home', visible = 'home';
-let navFrame = 0, gesture = null, dragClick = null;
+let navFrame = 0, navStep = null, lastNavNow = -1, gesture = null, dragClick = null;
+
+function scheduleNav(fn) {
+  navStep = fn;
+  if (rain?.isLooping?.()) {
+    if (navFrame > 0) cancelAnimationFrame(navFrame);
+    navFrame = -1;
+  } else {
+    if (navFrame > 0) cancelAnimationFrame(navFrame);
+    navFrame = requestAnimationFrame(fn);
+  }
+}
+
+function cancelNav() {
+  navStep = null;
+  if (navFrame > 0) cancelAnimationFrame(navFrame);
+  navFrame = 0;
+}
+
+function runBeforeRainFrame(now) {
+  const fn = navStep;
+  if (!fn || now === lastNavNow) return;
+  lastNavNow = now;
+  fn(now);
+}
 let opening = true, poolsPending = true, quotaPending = true;
 
 // defer 加载的 probe.js 与预热共用此门控。雨滴的持续播放不占用交互锁。
@@ -2220,7 +2246,10 @@ const cardWarmup = (() => {
     observe() { schedule(); },
     unobserve(card) {
       activeCards.delete(card);
-      if (pulse === card.btn) pulse = null;
+      if (pulse === card.btn) {
+        setData(pulse, 'warming', undefined);
+        pulse = null;
+      }
       if (decodingEl === card.btn) decodingEl = null;
     },
     invalidate(el) {
@@ -2811,8 +2840,15 @@ const poolWheel = (() => {
 
 function paintScene() {
   heroShade.style.opacity = document.documentElement.classList.contains('ready') ? Math.max(.002, pose.shade) : pose.shade;
-  heroInner.style.transform = 'translate3d(' + (pan * pose.hero) + '%,' + (tilt * pose.hero) + '%,0) scale(' + (1 + zoom * pose.hero) + ')';
-  rain?.setFocus?.(clamp01(pose.hero));
+  const movingCam = Boolean(navFrame || gesture);
+  const webglActive = Boolean(rain?.setCamera && !fx.hidden);
+  if (webglActive) {
+    if (heroInner.style.transform) heroInner.style.removeProperty('transform');
+  } else {
+    heroInner.style.transform = 'translate3d(' + (pan * pose.hero) + '%,' + (tilt * pose.hero) + '%,0) scale(' + (1 + zoom * pose.hero) + ')';
+  }
+  if (rain?.setCamera) rain.setCamera(pose.hero, pan, tilt, zoom, clamp01(pose.hero), movingCam);
+  else rain?.setFocus?.(clamp01(pose.hero));
   mark.style.opacity = clamp01(1 - pose.mark);
   mark.style.transform = 'translate3d(' + (-14 * pose.mark) + 'px,0,0)';
   const x = mix(centers.get('home'), centers.get('draw'), pose.pill);
@@ -2882,8 +2918,7 @@ screens.addEventListener('animationend', e => {
 });
 
 function takeOver() {
-  cancelAnimationFrame(navFrame);
-  navFrame = 0;
+  cancelNav();
   const stage = stages[visible];
   // 只有打断尚未完成的入场才读一次透明度。普通起拖和逐帧更新不读布局。
   if (!stage.classList.contains('is-entering') || stage.classList.contains('taken')) return;
@@ -2954,8 +2989,7 @@ function handOff() {
 }
 
 function finishSwitch() {
-  cancelAnimationFrame(navFrame);
-  navFrame = 0;
+  cancelNav();
   if (visible !== current) {
     if (visible === 'draw') {
       poolWheel.stop();
@@ -2999,13 +3033,15 @@ function settle(name, dragged = false) {
     stages.draw.inert = true;
     poolWheel.exit(exitDir, parkDrawStage);
   } else if (!leaving && visible === 'draw') {
-    if (poolWheel.isExiting()) poolWheel.enter(true);
-    else poolWheel.cancelScrub();
+    if (poolWheel.isExiting()) {
+      clearEntrance(stages.draw);
+      poolWheel.enter(true);
+    } else poolWheel.cancelScrub();
   }
   const baseExitMs = leavingDraw ? (dragged ? 70 : 120) : (dragged ? 180 : 200);
   const exitMs = Math.round(baseExitMs * (1 - from.out));
   const shadeMs = 450 * Math.abs(to - from.shade);
-  const heroMs = 850 * Math.abs(to - from.hero);
+  const heroMs = 880 * Math.abs(to - from.hero);
   const springMs = leaving ? 540 : 480;
   const endMs = Math.max(springMs, shadeMs, heroMs, leaving ? exitMs + 32 : 0);
   const start = performance.now();
@@ -3013,11 +3049,12 @@ function settle(name, dragged = false) {
   if (leaving && !leavingDraw && exitMs < 16) handOff();
 
   function step(now) {
+    if (navStep !== step) return;
     const elapsed = Math.max(0, now - start);
     const bounce = spring(elapsed / springMs);
     const linear = shadeMs ? clamp01(elapsed / shadeMs) : 1;
     pose.shade = mix(from.shade, to, linear);
-    pose.hero = mix(from.hero, to, heroMs ? easeHero(elapsed / heroMs) : 1);
+    pose.hero = mix(from.hero, to, heroMs ? easeCamera(elapsed / heroMs) : 1);
     pose.mark = mix(from.mark, to, leaving ? easeHero(elapsed / 450) : bounce);
     pose.pill = mix(from.pill, to, bounce);
     paintScene();
@@ -3051,13 +3088,18 @@ function settle(name, dragged = false) {
       pose.redeemAlpha = clamp01(mix(from.redeemAlpha, 1, bounce));
       paintPanel();
     }
-    navFrame = elapsed < endMs || visible !== current ? requestAnimationFrame(step) : 0;
-    if (!navFrame && !poolWheel.isMoving()) {
-      liquidGlass.reset();
-      cardWarmup.schedule();
+    if (elapsed < endMs || visible !== current) {
+      scheduleNav(step);
+    } else {
+      cancelNav();
+      paintScene();
+      if (!poolWheel.isMoving()) {
+        liquidGlass.reset();
+        cardWarmup.schedule();
+      }
     }
   }
-  navFrame = requestAnimationFrame(step);
+  scheduleNav(step);
 }
 
 function switchView(name) {
@@ -3154,8 +3196,8 @@ function moveGesture(e) {
     // 目标页继续停放，松手前不改写 SVG 或开奖数据。
   }
   if (!navFrame && !reduceMotion.matches) {
-    navFrame = requestAnimationFrame(() => {
-      navFrame = 0;
+    scheduleNav(() => {
+      cancelNav();
       dragPosition(g, samples[samples.length - 1].x);
     });
   }
@@ -3778,6 +3820,8 @@ function showStill() {
   rain = null;
   img.hidden = false;
   fx.hidden = true;
+  if (navStep && navFrame === -1) navFrame = requestAnimationFrame(navStep);
+  paintScene();
 }
 
 // 大图直接传 HTMLImageElement 时，texImage2D 仍可能在主线程同步解码。
@@ -3832,7 +3876,9 @@ async function syncHero() {
   rainSrc = src;
   rain = window.startRain(fx, img, {
     bitmap, assetRect: rect, anchor: eyeX, crop: getCrop(rect),
+    camera: { hero: pose.hero, pan, tilt, zoom },
     focus: clamp01(pose.hero),
+    beforeFrame: runBeforeRainFrame,
     // 贴图错过揭幕预算时，先展示已绘好的背景，动画收尾再渐入折射。
     uploadBarrier: () => revealing && opening ? openingDone : null,
     maxDpr: mobile ? 2 : Infinity,
@@ -3852,6 +3898,7 @@ async function syncHero() {
     if (ok) {
       fx.hidden = false;
       img.hidden = true;
+      paintScene();
     } else {
       showStill();
     }
