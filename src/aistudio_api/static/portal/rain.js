@@ -210,7 +210,7 @@
     precision highp int;
     const vec2 scene = vec2(3840., 2160.);
     uniform vec4 crop;
-    uniform float time, widthScale, lengthScale, strength;
+    uniform float time, eyeLag, widthScale, lengthScale, strength;
     uniform uint epoch;
     uniform vec2 spawnX; // centre and width in world pixels
     #ifdef TRAIL
@@ -230,13 +230,70 @@
       return float((x >> 22u) ^ x) * (1.0 / 4294967296.0);
     }
 
+    float eyeFreezeMask(vec2 wuv) {
+      float dR = length((wuv - vec2(0.6388, 0.5098)) / vec2(0.092, 0.130));
+      float dL = length((wuv - vec2(0.3760, 0.5020)) / vec2(0.084, 0.120));
+      return 1.0 - smoothstep(1.0, 1.62, min(dR, dL));
+    }
+
+    #ifdef TRAIL
+    float trailEyeMask(float xPx, float yPx) {
+      vec2 wuv = vec2(xPx, yPx) / scene;
+      float xBand = max(
+        1.0 - smoothstep(0.088, 0.148, abs(wuv.x - 0.6388)),
+        1.0 - smoothstep(0.080, 0.138, abs(wuv.x - 0.3760))
+      );
+      if (xBand <= 0.001) return 0.0;
+      float yBand = smoothstep(-0.08, 0.34, wuv.y) * (1.0 - smoothstep(0.58, 0.76, wuv.y));
+      return xBand * yBand;
+    }
+
+    void evalTrailCycle(float cyc, out float xOut, out float y0Out, out float v0Out, out uint seedAfterV0) {
+      uint s = (epoch + uint(cyc + 1.)) * 150u + uint(gl_InstanceID);
+      xOut = spawnX.x + (randomValue(s) - .5) * spawnX.y;
+      y0Out = (randomValue(s) * 2. - 1.) * 250.;
+      v0Out = mix(10., 100., randomValue(s)) * .6;
+      seedAfterV0 = s;
+    }
+    #endif
+
     void main() {
       vec2 st = vec2(gl_VertexID & 1, gl_VertexID >> 1);
       vec2 local = st - .5;
       vec2 pos;
       #ifdef TRAIL
         // Spread births evenly over three seconds, including smaller emitters.
-        float t = time - float(gl_InstanceID) * (3. / trailCount);
+        float tLive = time - float(gl_InstanceID) * (3. / trailCount);
+        if (tLive < 0. && epoch == 0u) {
+          gl_Position = vec4(2,2,2,1);
+          return;
+        }
+        float t = tLive;
+        if (eyeLag > 1e-4) {
+          float tAnch = tLive - eyeLag;
+          if (tAnch >= 0. || epoch > 0u) {
+            float cAnch = floor(tAnch / 3.);
+            float ageAnch = tAnch - 3. * cAnch;
+            float xA, y0A, v0A;
+            uint sA;
+            evalTrailCycle(cAnch, xA, y0A, v0A, sA);
+            float yPosA = 2160. - 1214.703 - 500. + y0A * 2.66768 + (v0A + 120. * ageAnch) * ageAnch;
+            float wA = trailEyeMask(xA, yPosA);
+            float tCand = tLive - wA * eyeLag;
+            float boundary = 3. * (cAnch + 1.);
+            if (tCand < boundary) {
+              t = tCand;
+            } else {
+              float cLive = floor(tLive / 3.);
+              float xL, y0L, v0L;
+              uint sL;
+              evalTrailCycle(cLive, xL, y0L, v0L, sL);
+              float yPosL = 2160. - 1214.703 - 500. + y0L * 2.66768;
+              float wL = trailEyeMask(xL, yPosL);
+              t = max(boundary, tLive - max(wA, wL) * eyeLag);
+            }
+          }
+        }
         if (t < 0. && epoch == 0u) {
           gl_Position = vec4(2,2,2,1);
           return;
@@ -244,10 +301,9 @@
         float cycle = floor(t / 3.);
         float age = t - 3. * cycle;
         float f = age / 3.;
-        uint s = (epoch + uint(cycle + 1.)) * 150u + uint(gl_InstanceID);
-        float x = spawnX.x + (randomValue(s) - .5) * spawnX.y;
-        float y = (randomValue(s) * 2. - 1.) * 250.;
-        float v0 = mix(10., 100., randomValue(s)) * .6;
+        float x, y, v0;
+        uint s;
+        evalTrailCycle(cycle, x, y, v0, s);
         float speed = v0 + 240. * age;
         // World-space emitter: scale the spawn box, not the falling quad.
         pos = vec2(x, 2160. - 1214.703 - 500. + y * 2.66768);
@@ -265,14 +321,19 @@
         opacity = min(1., min(f / .3, (1. - f) / .5));
         axis = vec2(-1., 0.);
       #else
-        float age = mod(time - birth.x + .001, 64.) - .001;
-        if (age >= birth.y) {
-          gl_Position = vec4(2., 2., 2., 1.);
-          return;
-        }
         uint s = uint(birth.z);
         float x = spawnX.x + (randomValue(s) - .5) * spawnX.y;
         float y = (randomValue(s) * 2. - 1.) * 1024.;
+        float localTime = time;
+        if (eyeLag > 1e-4) {
+          vec2 anchorUV = vec2(x, 2160. - 1148.35242 + y * 1.18549) / scene;
+          localTime -= eyeFreezeMask(anchorUV) * eyeLag;
+        }
+        float age = mod(localTime - birth.x + .001, 64.) - .001;
+        if (age < 0. || age >= birth.y) {
+          gl_Position = vec4(2., 2., 2., 1.);
+          return;
+        }
         float v0 = 30. * .5 * randomValue(s);
         // Keep the seed sequence intact, but cull before exp and rotation.
         float size = mix(50., 100., randomValue(s)) * .6;
@@ -327,6 +388,9 @@
         float alpha = opacity;
       #endif
       vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
+      #ifndef TRAIL
+        if (dot(offset, offset) < 6e-8) discard;
+      #endif
       // The scene's copybackground samples the clean image, not other droplets.
       // Fix the background LOD so steep changes in refraction don't blur the image.
       color = vec4(gradeHero(sceneUV + offset).rgb, alpha);
@@ -427,8 +491,8 @@
     let camPan = Number(opts.camera?.pan) || 0;
     let camTilt = Number(opts.camera?.tilt) || 0;
     let camZoom = Number(opts.camera?.zoom) || 0;
-    let camMotion = 0, rainRate = 1, fadeElapsed = 0, viewDirty = true;
-    let lastBeadTime = -1, lastStreakTime = -1, lastStreakEpoch = -1, lastPulse0 = -1, lastPulse1 = -1;
+    let camMotion = 0, camActiveUntil = 0, eyeFreezeRate = 0, eyeLag = 0, fadeElapsed = 0, viewDirty = true;
+    let lastBeadTime = -1, lastStreakTime = -1, lastStreakEpoch = -1, lastEyeLag = -1, lastPulse0 = -1, lastPulse1 = -1;
     let focus = Math.max(0, Math.min(1, Number(opts.focus) || 0)), focusDirty = true;
     let focusOrigin = focus > 0.005 ? performance.now() : 0;
     let nextBurstAt = focusOrigin ? (.95 + Math.random() * .4) : 0, activeBurst = null;
@@ -508,7 +572,8 @@
       trails = Math.ceil(fullTrails * (trailWidth / trailSpan));
       emitter = makeEmitter(drops, 400 * dropWidth / dropSpan);
       elapsed = 0;
-      lastBeadTime = lastStreakTime = lastStreakEpoch = -1;
+      eyeFreezeRate = eyeLag = 0;
+      lastBeadTime = lastStreakTime = lastStreakEpoch = lastEyeLag = -1;
       gl.useProgram(beads.p);
       gl.uniform2f(beads.u.spawnX, local ? centre : 1897.10767, dropWidth);
       gl.useProgram(streaks.p);
@@ -667,12 +732,15 @@
       const t = Number(tiltVal) || 0;
       const z = Number(zoomVal) || 0;
       const m = moving ? 1 : 0;
-      camMotion = m;
-      if (Math.abs(h - camHero) >= 1e-5 || Math.abs(p - camPan) >= 1e-5 ||
-          Math.abs(t - camTilt) >= 1e-5 || Math.abs(z - camZoom) >= 1e-5) {
+      const moved = Math.abs(h - camHero) >= 1e-5 || Math.abs(p - camPan) >= 1e-5 ||
+          Math.abs(t - camTilt) >= 1e-5 || Math.abs(z - camZoom) >= 1e-5;
+      if (moved) {
         camHero = h; camPan = p; camTilt = t; camZoom = z;
         viewDirty = true;
+        if (m) camActiveUntil = performance.now() + 90;
       }
+      if (!m) camActiveUntil = 0;
+      camMotion = m;
       applyFocusValue(focusVal);
       if (shadersReady && !mapsReady && (viewDirty || focusDirty)) paintBase();
     }
@@ -698,23 +766,24 @@
       if (stopped || document.hidden) return;
       opts.beforeFrame?.(now);
       if (stopped || document.hidden) return;
-      const rawDt = last !== null ? Math.min(.25, Math.max(0, now - last) * .001) : 0;
-      // Smoothly freeze rain simulation during camera transitions, then gently resume after settle
-      const nextRate = camMotion
-        ? Math.max(0, rainRate - rawDt * 20)
-        : Math.min(1, rainRate + rawDt * 5.5);
-      const rainFrozen = nextRate <= 1e-4 && rainRate <= 1e-4;
-      if (!dirty && !viewDirty && !focusDirty && (rainFrozen ? (!fadeIn && !activeBurst) : (now + .5 < waitUntil))) {
-        last = now;
-        rainRate = nextRate;
+      if (!dirty && !viewDirty && !focusDirty && now + .5 < waitUntil) {
         raf = requestAnimationFrame(frame);
         return;
       }
       waitUntil = (dirty ? now : Math.max(waitUntil, now - 1)) + frameInterval;
+      const rawDt = last !== null ? Math.min(.25, Math.max(0, now - last) * .001) : 0;
       last = now;
-      rainRate = nextRate;
-      const simDt = rawDt * rainRate;
-      elapsed += simDt;
+      elapsed += rawDt;
+      // Local eye-zone freeze: rest of screen keeps raining live while high-stress ocular region smoothly pauses during camera pan
+      const freezingEye = camMotion && now <= camActiveUntil && eyeLag < 1.35;
+      if (freezingEye) {
+        eyeFreezeRate = Math.min(1, Math.max(0, eyeFreezeRate) + rawDt * 24);
+      } else if (eyeLag > 0) {
+        eyeFreezeRate = Math.max(-.22, eyeFreezeRate - rawDt * 3.2);
+      } else {
+        eyeFreezeRate = 0;
+      }
+      eyeLag = Math.max(0, Math.min(1.4, eyeLag + rawDt * eyeFreezeRate));
       if (dirty) resize();
       if (fadeIn) {
         // A delayed atlas must not pop thousands of fully refracting drops into view.
@@ -728,17 +797,20 @@
         fadeIn = p < 1;
       }
       const t = elapsed + 10; // Rain_main.starttime, no pre-roll for the fast layer
-      if ((simDt > 0 || emitter.count === 0) && emitter.emit(t)) {
+      if (emitter.emit(t)) {
         gl.bufferData(gl.ARRAY_BUFFER, emitter.data, gl.STREAM_DRAW);
       }
       const pulse = evalIrisPulse();
       const pulseChanged = pulse[0] !== lastPulse0 || (pulse[0] > 0 && pulse[1] !== lastPulse1);
       lastPulse0 = pulse[0];
       lastPulse1 = pulse[1];
+      const lagChanged = Math.abs(eyeLag - lastEyeLag) >= 1e-5;
+      if (lagChanged) lastEyeLag = eyeLag;
       paintBase(pulse, pulseChanged);
       gl.enable(gl.BLEND);
       gl.useProgram(beads.p);
       if (pulseChanged && beads.u.irisPulse) gl.uniform2f(beads.u.irisPulse, pulse[0], pulse[1]);
+      if (lagChanged && beads.u.eyeLag) gl.uniform1f(beads.u.eyeLag, eyeLag);
       const beadTime = t % 64;
       if (beadTime !== lastBeadTime) {
         lastBeadTime = beadTime;
@@ -747,12 +819,14 @@
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, emitter.count);
       gl.useProgram(streaks.p);
       if (pulseChanged && streaks.u.irisPulse) gl.uniform2f(streaks.u.irisPulse, pulse[0], pulse[1]);
-      const epoch = Math.floor(elapsed / 768) * 256;
+      if (lagChanged && streaks.u.eyeLag) gl.uniform1f(streaks.u.eyeLag, eyeLag);
+      const wrapCount = Math.max(0, Math.floor((elapsed - eyeLag) / 768));
+      const epoch = wrapCount * 256;
       if (epoch !== lastStreakEpoch) {
         lastStreakEpoch = epoch;
         gl.uniform1ui(streaks.u.epoch, epoch);
       }
-      const streakTime = elapsed % 768;
+      const streakTime = elapsed - wrapCount * 768;
       if (streakTime !== lastStreakTime) {
         lastStreakTime = streakTime;
         gl.uniform1f(streaks.u.time, streakTime);
