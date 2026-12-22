@@ -877,8 +877,8 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
 </nav>
 
 
-<script src="/claim/rain.js?v=28"></script>
-<script defer src="/claim/probe.js?v=1"></script>
+<script src="/claim/rain.js?v=29"></script>
+<script defer src="/claim/probe.js?v=2"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -1995,9 +1995,12 @@ function applyStatusPayload(data) {
   }
 
   renderHome();
-  renderQuotaPanel();
+  quotaPending = true;
   poolsPending = true;
-  if (!opening || current === 'draw' || !stages.draw.hasAttribute('data-parked')) flushPools();
+  if (!opening || current === 'draw' || !stages.draw.hasAttribute('data-parked')) {
+    flushQuota();
+    flushPools();
+  }
 
   if (detail.open && activePoolId) {
     const updated = appStatus.pools.find(p => p.id === activePoolId);
@@ -2091,7 +2094,7 @@ const spring = easing('--ease-spring'), easeHero = easing('--ease-hero');
 // current 是目标，visible 是唯一未停放的页面。交接后背景和指示条可以继续走完各自的曲线。
 let current = 'home', visible = 'home';
 let navFrame = 0, gesture = null, dragClick = null;
-let opening = true, poolsPending = true;
+let opening = true, poolsPending = true, quotaPending = true;
 
 // defer 加载的 probe.js 与预热共用此门控。雨滴的持续播放不占用交互锁。
 function animatingView() {
@@ -2101,6 +2104,13 @@ function animatingView() {
 
 const portalBusy = () => animatingView() || cardWarmup.active() || liquidGlass.animating();
 
+function flushQuota() {
+  if (!quotaPending) return;
+  quotaPending = false;
+  renderQuotaPanel();
+  liquidGlass.ensure(quotaPanel);
+}
+
 function flushPools() {
   if (!poolsPending) return;
   poolsPending = false;
@@ -2109,28 +2119,41 @@ function flushPools() {
 let pan = -6.6, tilt = -3.6, zoom = .28;
 const pose = { out: 0, shift: 0, alpha: 1, keyAlpha: 1, redeemAlpha: 1, hero: 0, shade: 0, mark: 0, pill: 0 };
 
-// 首页驻留时只预热开场会露面的卡片，每次一张，切页或手势接管立即暂停。
+// 首页驻留时只预热开场会露面的卡片，每次一张，先等位移贴图后台解码完成再脉冲上屏，切页或手势接管立即暂停。
 const cardWarmup = (() => {
-  const warmed = new WeakSet();
-  let pulse = null, frame = 0, remaining = 0;
+  const warmed = new WeakSet(), decodedSet = new WeakSet();
+  let pulse = null, decodingEl = null, frame = 0, remaining = 0;
 
   function pause() {
     cancelAnimationFrame(frame);
     frame = 0;
+    decodingEl = null;
     if (pulse) {
       setData(pulse, 'warming', undefined);
       pulse = null;
     }
   }
   function schedule() {
-    if (opening || frame || gesture || navFrame || document.hidden || !stages.draw.inert ||
+    if (opening || frame || decodingEl || gesture || navFrame || document.hidden || !stages.draw.inert ||
         !stages.draw.hasAttribute('data-parked')) return;
     frame = requestAnimationFrame(batch);
+  }
+  function nextCandidate() {
+    if (quotaPanel.isConnected && !warmed.has(quotaPanel)) return quotaPanel;
+    for (const { btn: el } of activeCards) {
+      if (el.isConnected && !warmed.has(el)) return el;
+    }
+    return null;
   }
   function batch() {
     frame = 0;
     if (animatingView() || document.hidden || !stages.draw.hasAttribute('data-parked')) {
       pause();
+      return;
+    }
+    if (quotaPending) {
+      flushQuota();
+      schedule();
       return;
     }
     if (poolsPending) {
@@ -2145,20 +2168,23 @@ const cardWarmup = (() => {
         pulse = null;
       }
     } else {
-      if (quotaPanel.isConnected && !warmed.has(quotaPanel)) {
-        pulse = quotaPanel;
-        remaining = 2;
-        setData(quotaPanel, 'warming', '');
-      } else {
-        for (const { btn: el } of activeCards) {
-          if (!el.isConnected || warmed.has(el)) continue;
-          pulse = el;
-          remaining = 2;
-          setData(el, 'warming', '');
-          break;
-        }
+      const candidate = nextCandidate();
+      if (!candidate) return;
+      const dec = liquidGlass.prepareSurface(candidate);
+      if (dec && !decodedSet.has(candidate)) {
+        decodingEl = candidate;
+        Promise.resolve(dec).finally(() => {
+          decodedSet.add(candidate);
+          if (decodingEl === candidate) {
+            decodingEl = null;
+            schedule();
+          }
+        });
+        return;
       }
-      if (!pulse) return;
+      pulse = candidate;
+      remaining = 2;
+      setData(candidate, 'warming', '');
     }
     schedule();
   }
@@ -2166,14 +2192,16 @@ const cardWarmup = (() => {
   document.addEventListener('visibilitychange', schedule);
   return {
     pause, schedule,
-    active: () => !!frame || !!pulse,
+    active: () => !!frame || !!pulse || !!decodingEl || quotaPending || poolsPending,
     observe() { schedule(); },
     unobserve(card) {
       activeCards.delete(card);
       if (pulse === card.btn) pulse = null;
+      if (decodingEl === card.btn) decodingEl = null;
     },
     invalidate(el) {
       warmed.delete(el);
+      decodedSet.delete(el);
       if (el === pulse) remaining = 2;
       schedule();
     },
@@ -2927,7 +2955,10 @@ function settle(name, dragged = false) {
   liquidGlass.freeze();
   cardWarmup.pause();
   selectTab(name);
-  if (name === 'draw') flushPools();
+  if (name === 'draw') {
+    flushQuota();
+    flushPools();
+  }
   if (reduceMotion.matches || document.hidden || !document.documentElement.classList.contains('ready')) {
     finishSwitch();
     return;
@@ -3194,10 +3225,10 @@ reduceMotion.addEventListener('change', stopNavigation);
 // 3. 过阻尼紧致光学跟随（外框稳固不果冻化，鼠标划过时产生清澈光线折射流与边缘追光）；
 // 4. ResizeObserver 自动适配显隐/尺寸变化，奖池列表重绘时自动回收旧 SVG filter 杜绝泄漏。
 const liquidGlass = (() => {
-  const SELECTOR = '.dock-track, .copy-panel, .redeem-panel, .draw-detail, .quota-panel';
+  const SELECTOR = '.dock-track, .copy-panel, .redeem-panel, .draw-detail';
   const defs = $('#lg-svg-defs');
   const canRefract = Boolean(defs) && ('chrome' in window) && !/Firefox/i.test(navigator.userAgent);
-  if (!canRefract) return { sync() {}, ensure() {}, reset() {}, freeze() {}, async prepare() {}, animating: () => false };
+  if (!canRefract) return { sync() {}, ensure() {}, prepareSurface: () => null, reset() {}, freeze() {}, async prepare() {}, animating: () => false };
   const frozen = () => gesture || navFrame || poolWheel.isMoving();
 
   const NS = 'http://www.w3.org/2000/svg';
@@ -3278,7 +3309,7 @@ const liquidGlass = (() => {
   async function prepare() {
     await formatReady;
     // 首帧可能早于 ResizeObserver 的首次通知。先统一读尺寸，同尺寸的回调直接复用镜片。
-    const panels = [copyURL, copyKey, track];
+    const panels = [copyURL, copyKey, redeemPanel, track];
     resizeSurfaces(panels.map(target => ({ target })));
     await Promise.race([
       Promise.all(panels.map(el => surfaces.get(el).decoded())),
@@ -3567,6 +3598,7 @@ const liquidGlass = (() => {
     if (useBmp !== undefined) ro.observe(el, { box: 'border-box' });
     return {
       resize, reset, freeze,
+      ready: () => cssW > 0 && cssH > 0,
       decoded: () => lens?.decoded,
       animating: () => !!raf,
       destroy() {
@@ -3581,6 +3613,14 @@ const liquidGlass = (() => {
   // 滚轮仅为首次进入可见带的按钮绑定滤镜，后续滚回直接复用。
   function ensure(el) {
     if (!surfaces.has(el)) surfaces.set(el, createSurface(el));
+  }
+  function prepareSurface(el) {
+    if (useBmp === undefined) return null;
+    ensure(el);
+    const surf = surfaces.get(el);
+    if (!surf) return null;
+    if (!surf.ready()) resizeSurfaces([{ target: el }]);
+    return surf.decoded();
   }
   function sync() {
     for (const [el, surf] of surfaces) {
@@ -3604,12 +3644,11 @@ const liquidGlass = (() => {
   }
   fineHover.addEventListener('change', () => reset());
   addEventListener('blur', () => reset());
-  return { sync, ensure, reset, freeze, prepare, animating };
+  return { sync, ensure, prepareSurface, reset, freeze, prepare, animating };
 })();
 
 // ================= 启动：图片解码完成后再开始“虚→实” =================
 renderHome();
-renderQuotaPanel();
 liquidGlass.sync();
 void refreshStatus();
 setInterval(tick, 1000);
@@ -3619,6 +3658,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) void
 const img = $('.hero img');
 const fx = $('#fx');
 let revealing = false, openingTimer, resolveOpening;
+let rain = null, rainSrc = '', decoding = '', generation = 0, rainBaseReady = Promise.resolve(true);
 const openingDone = new Promise(resolve => { resolveOpening = resolve; });
 function finishOpening() {
   if (!opening) return;
@@ -3627,8 +3667,8 @@ function finishOpening() {
   clearTimeout(openingTimer);
   for (const panel of [copyURL, copyKey, redeemPanel]) panel.style.removeProperty('inline-size');
   if (stages.home.classList.contains('intro')) clearEntrance(stages.home);
-  // 先让恢复自然宽度的胶囊完成一轮布局，奖池构建留给下一帧。
-  requestAnimationFrame(cardWarmup.schedule);
+  // 先让雨滴贴图渐入完成首帧上传，再在空闲帧逐张预热第二页面板与卡片。
+  setTimeout(cardWarmup.schedule, 140);
 }
 
 async function revealPage() {
@@ -3640,7 +3680,14 @@ async function revealPage() {
   copyURL.style.inlineSize = widths[0] + 'px';
   copyKey.style.inlineSize = widths[1] + 'px';
   redeemPanel.style.inlineSize = widths[2] + 'px';
-  await liquidGlass.prepare();
+  // 让首页 4 块液态玻璃贴图解码与后台 ANGLE 三路并行着色器编译同步重叠完成，确保 hero-in 全程在 WebGL GPU 纹理上合成。
+  await Promise.all([
+    liquidGlass.prepare(),
+    Promise.race([rainBaseReady, new Promise(resolve => setTimeout(resolve, 220))]),
+  ]);
+  if (rain?.ready) {
+    await Promise.race([rain.ready, new Promise(resolve => setTimeout(resolve, 60))]);
+  }
   await new Promise(requestAnimationFrame);
   fitWordmark();
   document.documentElement.classList.add('ready');
@@ -3690,10 +3737,10 @@ function getCrop(rect) {
 
 // 由 picture 选择唯一的图源。解码途中换图会拒绝旧的 decode()，保留 img 作为回退。
 const revealTimer = setTimeout(revealPage, 3000);
-let rain = null, rainSrc = '', decoding = '', generation = 0;
 function showStill() {
   generation++;
   decoding = rainSrc = '';
+  rainBaseReady = Promise.resolve(true);
   rain?.stop();
   rain = null;
   img.hidden = false;
@@ -3707,6 +3754,10 @@ async function cachedHeroBitmap(src) {
   try {
     const response = await fetch(src, { mode: 'same-origin', cache: 'only-if-cached' });
     if (response.ok) return await createImageBitmap(await response.blob());
+  } catch {}
+  try {
+    await img.decode();
+    return await createImageBitmap(img);
   } catch {}
   return null;
 }
@@ -3746,7 +3797,6 @@ async function syncHero() {
   if (src !== img.currentSrc || !img.complete || !img.naturalWidth) { bitmap?.close(); return; }
   const mobile = portrait || matchMedia('(max-width: 1024px)').matches;
   rainSrc = src;
-  fx.hidden = false;
   rain = window.startRain(fx, img, {
     bitmap, assetRect: rect, anchor: eyeX, crop: getCrop(rect),
     focus: clamp01(pose.hero),
@@ -3757,13 +3807,26 @@ async function syncHero() {
     maxFps: mobile ? 60 : Infinity
   });
   bitmap?.close();
-  // startRain 同步绘制背景首帧后才让静态图退场。
-  img.hidden = Boolean(rain);
-  fx.hidden = !rain;
-  if (rain?.ready && !revealing) {
-    await Promise.race([rain.ready, new Promise(resolve => setTimeout(resolve, 180))]);
-    if (token !== generation && rain) return;
+  if (!rain) {
+    showStill();
+    revealPage();
+    return;
   }
+  let baseSwapped = false;
+  const swapCanvasNow = ok => {
+    if (baseSwapped || token !== generation || !rain) return;
+    baseSwapped = true;
+    if (ok) {
+      fx.hidden = false;
+      img.hidden = true;
+    } else {
+      showStill();
+    }
+  };
+  rainBaseReady = Promise.resolve(rain.baseReady ?? true).then(ok => {
+    swapCanvasNow(ok);
+    return ok;
+  });
   revealPage();
 }
 img.addEventListener('load', syncHero);

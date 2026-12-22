@@ -1,6 +1,7 @@
 """Stage A contracts for the distribution store and the two HTTP surfaces."""
 
 import json
+import re
 import time
 import zlib
 from unittest.mock import AsyncMock, MagicMock
@@ -475,7 +476,7 @@ async def test_probe_contract_and_binding(monkeypatch):
                 and len(page.headers.get_list("set-cookie")) == 2
             )
             assert "Sec-CH-UA-Form-Factors" in page.headers["accept-ch"]
-            assert page.text.count('src="/claim/probe.js?v=1"') == 1
+            assert len(re.findall(r'src="/claim/probe\.js\?v=\d+"', page.text)) == 1
             assert (await c.get("/claim/probe.js")).status_code == 200
             first = await c.get("/claim/etag")
             etag = first.headers["etag"]

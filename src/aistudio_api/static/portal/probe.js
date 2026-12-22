@@ -613,15 +613,35 @@
     };
   }
 
-  // WebRTC 与 MediaRecorder 首次同步查询可能共同等待硬件编码器初始化。
-  // 用原有 HEVC 格式异步预热，不保存查询结果，仍由原接口计算所有上报字段。
+  // WebRTC 首次创建 RTCPeerConnection 会同步等待媒体编码器工厂初始化（冷启动可达 400ms+）。
+  // 借 mediaCapabilities.encodingInfo(webrtc) 与 VideoEncoder 在后台线程异步预热全套常用编码器（HTTP/HTTPS 均生效）。
   async function prepareCodecs() {
-    if (!window.VideoEncoder?.isConfigSupported) return;
+    const tasks = [];
+    if (navigator.mediaCapabilities?.encodingInfo) {
+      for (const contentType of [
+        'video/webm; codecs="vp8"',
+        'video/webm; codecs="vp9"',
+        'video/mp4; codecs="avc1.42E01E"',
+        'video/mp4; codecs="hvc1.1.6.L93.B0"',
+        'video/webm; codecs="av01.0.04M.08"',
+      ]) {
+        tasks.push(navigator.mediaCapabilities.encodingInfo({
+          type: 'webrtc',
+          video: { contentType, width: 1280, height: 720, bitrate: 2500000, framerate: 30 },
+        }).catch(() => {}));
+      }
+    }
+    if (window.VideoEncoder?.isConfigSupported) {
+      for (const codec of ['vp8', 'vp09.00.10.08', 'avc1.42E01E', 'hvc1.1.6.L93.B0', 'av01.0.04M.08']) {
+        tasks.push(VideoEncoder.isConfigSupported({
+          codec, width: 1280, height: 720, bitrate: 2500000,
+          framerate: 30, hardwareAcceleration: 'prefer-hardware',
+        }).catch(() => {}));
+      }
+    }
+    if (!tasks.length) return;
     try {
-      await Promise.race([VideoEncoder.isConfigSupported({
-        codec: 'hvc1.1.6.L93.B0', width: 1280, height: 720, bitrate: 2500000,
-        framerate: 30, hardwareAcceleration: 'prefer-hardware',
-      }), wait(1200)]);
+      await Promise.race([Promise.all(tasks), wait(1500)]);
     } catch {}
   }
 

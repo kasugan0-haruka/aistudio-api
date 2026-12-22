@@ -17,7 +17,7 @@
   // 2) Right-eye jewel fire + anime quivering specular highlights ("颤动式高光波动"): multi-harmonic
   //    3-7 Hz micro-tremor catchlight displacement, pulsing corneal star-glint corona around (0.6345, 0.4590),
   //    and trembling liquid-crystal waves along facet ridges and the lower concave water crescent.
-  const sampleHero = `
+  const buildSampleHero = detailPass => `
     uniform vec4 assetRect;
     uniform float focus;
     uniform vec2 irisPulse; // x: simultaneous whole-iris saturation pulse [0..1], y: per-burst color seed
@@ -61,7 +61,7 @@
       );
     }
 
-    vec4 gradeHero(vec2 worldUV, bool detailPass) {
+    vec4 gradeHero(vec2 worldUV) {
       vec2 texUV = (worldUV - assetRect.xy) / assetRect.zw;
       vec4 base = textureLod(hero, texUV, lod);
       if (focus <= 0.001) return base;
@@ -114,15 +114,14 @@
       float catchMask = smoothstep(0.86, 0.93, lab.x) * (1.0 - smoothstep(0.030, 0.058, C));
       float limbalRing = smoothstep(0.72, 0.94, d) * (1.0 - smoothstep(0.96, 1.08, d));
 
-      if (detailPass) {
-        vec3 blurLin = srgbToLinear(textureLod(hero, texUV, lod + 1.8).rgb);
-        vec3 blurLab = linearToOklab(blurLin);
-        float detailL = clamp(lab.x - blurLab.x, -0.16, 0.16);
-        vec2 detailAB = clamp(lab.yz - blurLab.yz, vec2(-0.075), vec2(0.075));
-        float clarityW = w * mix(0.28, 0.80, chromaQ) * (1.0 - 0.65 * catchMask);
-        lab.x  += detailL * clarityW;
-        lab.yz += detailAB * (clarityW * 0.65);
-      }
+      ${detailPass ? `
+      vec3 blurLin = srgbToLinear(textureLod(hero, texUV, lod + 1.8).rgb);
+      vec3 blurLab = linearToOklab(blurLin);
+      float detailL = clamp(lab.x - blurLab.x, -0.16, 0.16);
+      vec2 detailAB = clamp(lab.yz - blurLab.yz, vec2(-0.075), vec2(0.075));
+      float clarityW = w * mix(0.28, 0.80, chromaQ) * (1.0 - 0.65 * catchMask);
+      lab.x  += detailL * clarityW;
+      lab.yz += detailAB * (clarityW * 0.65);` : ''}
 
       // Steady ocular depth: crisp obsidian lashes/pupil & gentle pastel midtone anchor (time-invariant!)
       float darkQ = smoothstep(0.02, 0.16, lab.x) * (1.0 - smoothstep(0.26, 0.44, lab.x));
@@ -190,9 +189,9 @@
     uniform float lod;
     in vec2 uv;
     out vec4 color;
-    ${sampleHero}
+    ${buildSampleHero(true)}
     void main() {
-      color = gradeHero(uv, true);
+      color = gradeHero(uv);
     }`;
 
   const particleVS = `
@@ -302,7 +301,7 @@
     flat in vec2 axis;
     flat in float opacity;
     out vec4 color;
-    ${sampleHero}
+    ${buildSampleHero(false)}
     void main() {
       #ifdef TRAIL
         // light_shafts_0 is RG88. ConvertTextureFormat = .rrrg, R is white.
@@ -318,7 +317,7 @@
       vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
       // The scene's copybackground samples the clean image, not other droplets.
       // Fix the background LOD so steep changes in refraction don't blur the image.
-      color = vec4(gradeHero(sceneUV + offset, false).rgb, alpha);
+      color = vec4(gradeHero(sceneUV + offset).rgb, alpha);
     }`;
 
   // Only birth events touch the CPU. The earliest expiry sits at the root of
@@ -414,22 +413,31 @@
     let focusOrigin = focus > 0.005 ? performance.now() : 0;
     let nextBurstAt = focusOrigin ? (.95 + Math.random() * .4) : 0, activeBurst = null;
     let singlesSinceDouble = 1, lastColorSign = 1;
-    let waitUntil = 0, mapsReady = false, fadeIn = false;
+    let waitUntil = 0, shadersReady = false, mapsReady = false, fadeIn = false;
+    const parallelCompile = gl.getExtension('KHR_parallel_shader_compile');
 
-    function program(vs, fs) {
+    function compileProgram(vs, fs) {
       const p = gl.createProgram();
       cleanup.push(() => gl.deleteProgram(p));
+      const shaders = [];
       for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
         const sh = gl.createShader(type);
         gl.shaderSource(sh, source);
         gl.compileShader(sh);
         gl.attachShader(p, sh);
-        gl.deleteShader(sh);
+        shaders.push(sh);
       }
       gl.linkProgram(p);
-      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-        throw Error([gl.getProgramInfoLog(p), ...gl.getAttachedShaders(p).map(s => gl.getShaderInfoLog(s))].join('\n'));
-      }
+      cleanup.push(() => { for (const sh of shaders) gl.deleteShader(sh); shaders.length = 0; });
+      return { p, shaders };
+    }
+
+    function finalizeProgram({ p, shaders }) {
+      const ok = gl.getProgramParameter(p, gl.LINK_STATUS);
+      const err = ok ? '' : [gl.getProgramInfoLog(p), ...shaders.map(s => gl.getShaderInfoLog(s))].join('\n');
+      for (const sh of shaders) gl.deleteShader(sh);
+      shaders.length = 0;
+      if (!ok) throw Error(err);
       gl.useProgram(p);
       const u = {};
       for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) {
@@ -461,7 +469,6 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      if (gl.getError() !== gl.NO_ERROR) throw Error('WebGL texture upload failed on unit ' + unit);
     }
 
     function fitEmitters() {
@@ -489,7 +496,8 @@
     }
 
     function resize() {
-      const cw = Math.max(1, canvas.clientWidth), ch = Math.max(1, canvas.clientHeight);
+      const box = canvas.clientWidth ? canvas : (canvas.parentElement || canvas);
+      const cw = Math.max(1, box.clientWidth), ch = Math.max(1, box.clientHeight);
       const tw = textureWidth * crop[2] / assetRect[2];
       const th = textureHeight * crop[3] / assetRect[3];
       const dpr = Math.min(window.devicePixelRatio || 1, maxDpr,
@@ -523,7 +531,7 @@
       if (stopped) return;
       crop = next;
       dirty = true;
-      if (!mapsReady) {
+      if (shadersReady && !mapsReady) {
         resize();
         paintBase();
       }
@@ -600,7 +608,7 @@
       if (Math.abs(clamped - focus) < 1e-4) return;
       focus = clamped;
       focusDirty = true;
-      if (!mapsReady) paintBase();
+      if (shadersReady && !mapsReady) paintBase();
     }
 
     function paintBase(pulse = evalIrisPulse()) {
@@ -687,18 +695,12 @@
       gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
       texture(0, img, gl.RGBA8);
       gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
-      bg = program(backgroundVS, backgroundFS);
       const version = '#version 300 es\n';
-      beads = program(version + particleVS, version + particleFS);
-      gl.uniform1i(beads.u.atlas, 1);
-      gl.uniform1f(beads.u.strength, dropStrength);
-      gl.uniform1f(beads.u.widthScale, dropSize);
       const trail = version + '#define TRAIL\n';
-      streaks = program(trail + particleVS, trail + particleFS);
-      gl.uniform1i(streaks.u.atlas, 2);
-      gl.uniform1f(streaks.u.strength, streakStrength);
-      gl.uniform1f(streaks.u.widthScale, streakWidth);
-      gl.uniform1f(streaks.u.lengthScale, streakLength);
+      // Kick off all three HLSL compiles in parallel on ANGLE worker threads before querying status
+      const rawBg = compileProgram(backgroundVS, backgroundFS);
+      const rawBeads = compileProgram(version + particleVS, version + particleFS);
+      const rawStreaks = compileProgram(trail + particleVS, trail + particleFS);
 
       buffer = gl.createBuffer();
       cleanup.push(() => gl.deleteBuffer(buffer));
@@ -707,13 +709,45 @@
       gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
       gl.vertexAttribDivisor(0, 1);
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      resize();
-      paintBase(); // synchronous first frame while the two maps decode
       canvas.addEventListener('webglcontextlost', lost);
-      const ready = Promise.allSettled([loadMap('rain-drops.webp', 1280, 256), loadMap('rain-shaft.webp', 256, 512)])
-        .then(async results => {
+
+      const mapsPromise = Promise.allSettled([loadMap('rain-drops.webp', 1280, 256), loadMap('rain-shaft.webp', 256, 512)]);
+      const nextTick = () => new Promise(resolve =>
+        document.hidden ? setTimeout(resolve, 16) : requestAnimationFrame(resolve));
+
+      const baseReady = (async () => {
+        if (parallelCompile) {
+          const progs = [rawBg.p, rawBeads.p, rawStreaks.p];
+          while (!stopped) {
+            if (progs.every(p => gl.getProgramParameter(p, parallelCompile.COMPLETION_STATUS_KHR))) break;
+            await nextTick();
+          }
+        }
+        if (stopped) return false;
+        bg = finalizeProgram(rawBg);
+        beads = finalizeProgram(rawBeads);
+        gl.uniform1i(beads.u.atlas, 1);
+        gl.uniform1f(beads.u.strength, dropStrength);
+        gl.uniform1f(beads.u.widthScale, dropSize);
+        streaks = finalizeProgram(rawStreaks);
+        gl.uniform1i(streaks.u.atlas, 2);
+        gl.uniform1f(streaks.u.strength, streakStrength);
+        gl.uniform1f(streaks.u.widthScale, streakWidth);
+        gl.uniform1f(streaks.u.lengthScale, streakLength);
+        shadersReady = true;
+        focusDirty = true;
+        resize();
+        paintBase();
+        return true;
+      })().catch(error => {
+        if (!stopped) { console.warn('[rain]', error); lost(); }
+        return false;
+      });
+
+      const ready = Promise.all([baseReady, mapsPromise])
+        .then(async ([ok, results]) => {
           try {
-            if (stopped) return;
+            if (!ok || stopped) return;
             const failed = results.find(item => item.status === 'rejected');
             if (failed) throw failed.reason;
             const barrier = opts.uploadBarrier?.();
@@ -727,13 +761,14 @@
           } finally {
             for (const result of results) for (const level of result.value || []) level.close();
           }
+          if (!ok || stopped) return;
           mapsReady = true;
           document.addEventListener('visibilitychange', visibility);
           if (!document.hidden) frame(performance.now());
         }).catch(error => {
           if (!stopped) { console.warn('[rain]', error); lost(); }
         });
-      return { stop, setCrop, setFocus, ready };
+      return { stop, setCrop, setFocus, baseReady, ready };
     } catch (error) {
       console.warn('[rain]', error);
       stop();
