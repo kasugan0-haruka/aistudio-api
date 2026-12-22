@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { rewardModels } from '@/utils/distributionModels.ts'
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { distributionApi } from '@/api/distribution.ts'
 import type {
@@ -344,12 +345,12 @@ function onQuotaRequestsInput() {
 
 async function handleSaveToken() {
   const cleanName = tokenForm.name.trim() || 'API Key'
-  if (tokenForm.overrideModels && tokenForm.allowedModels.length === 0) {
+  if (tokenForm.overrideModels && !rewardModels(tokenForm.allowedModels, tokenForm.modelQuotas).length) {
     toast.error('自定义模型权限至少需要勾选或添加 1 项规则')
     return
   }
 
-  const allowedModelsValue = tokenForm.overrideModels ? tokenForm.allowedModels : null
+  const allowedModelsValue = tokenForm.overrideModels ? rewardModels(tokenForm.allowedModels, tokenForm.modelQuotas) : null
 
   savingToken.value = true
   try {

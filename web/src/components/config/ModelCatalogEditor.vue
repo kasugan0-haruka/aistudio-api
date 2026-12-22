@@ -36,7 +36,9 @@ const enabled = computed({
       />
     </div>
     <fieldset class="space-y-2 text-xs text-gray-700">
-      <legend class="font-semibold">对话模型渠道</legend>
+      <legend class="font-semibold">
+        对话模型渠道
+      </legend>
       <div class="flex flex-wrap gap-3">
         <label
           v-for="variant in variants"
@@ -52,7 +54,9 @@ const enabled = computed({
           {{ variant }}
         </label>
       </div>
-      <p class="text-gray-500">假流式会在生成结束后分段发送。抗截断通过官方单字段 JSON 结构化输出实时剥壳流式传输，仅为支持结构化输出的对话模型下发此渠道。</p>
+      <p class="text-gray-500">
+        假流式会在生成结束后分段发送。抗截断通过官方单字段 JSON 结构化输出实时剥壳流式传输，仅为支持结构化输出的对话模型下发此渠道。
+      </p>
     </fieldset>
     <div class="space-y-4 rounded-xl border border-gray-200 p-4">
       <ConfigTagList

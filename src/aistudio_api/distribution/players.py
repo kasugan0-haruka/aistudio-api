@@ -324,6 +324,18 @@ def simulate(token, model):
             explanation="❌ " + detail.get("message", "调用被拒绝"),
         )
         return result
+    if lease.public_batch_id is not None:
+        from . import public_pool
+
+        count = public_pool.remaining(result["base_model"])
+        result.update(
+            allowed=True,
+            reason_code="OK",
+            funding_source="public_pool",
+            remaining_in_source=count,
+            explanation=f"✅ 个人可用额度不足，将扣减公共池（当前剩余 {count} 次）",
+        )
+        return result
     source = next(
         (g for g in lease.policy.active_grants if g["id"] == lease.grant_id), token
     )

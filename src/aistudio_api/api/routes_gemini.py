@@ -414,12 +414,12 @@ async def create_interaction(
                     yield item
                 completed_cleanly = not saw_error
             finally:
-                del guard
                 try:
                     with CancelScope(shield=True):
                         await result.aclose()
                 finally:
                     lease.settle(success=bool(saw_output and completed_cleanly))
+                del guard
 
         return RequestStreamingResponse(
             _iter_interaction(),

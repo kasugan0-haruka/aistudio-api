@@ -1,6 +1,8 @@
 import { request } from './client.ts'
 import type {
   AvailableModelsCatalog,
+  PublicPool,
+  PublicPoolSettings,
   CallAdmissionPauseState,
   CalibrateCapacityPayload,
   CapacitySettingsPayload,
@@ -58,6 +60,21 @@ function buildQueryString(params: Record<string, string | number | boolean | nul
 }
 
 export const distributionApi = {
+  getPublicPool: () => request<PublicPool>('/api/distribution/public-pool'),
+  savePublicPool: (settings: PublicPoolSettings) => request<PublicPool>('/api/distribution/public-pool', {
+    method: 'PUT', body: JSON.stringify(settings),
+  }),
+  addPublicCredit: (model: string, amount: number, expires_at: string | null) =>
+    request<PublicPool>('/api/distribution/public-pool/add', {
+      method: 'POST', body: JSON.stringify({ model, amount, expires_at }),
+    }),
+  clearPublicCredit: (model: string) => request<PublicPool>('/api/distribution/public-pool/clear', {
+    method: 'POST', body: JSON.stringify({ model }),
+  }),
+  hidePublicNote: (id: number) => request<PublicPool>('/api/distribution/public-pool/notes/' + id, {
+    method: 'DELETE',
+  }),
+
   // ─── Identity Groups ───
   async listGroups(): Promise<IdentityGroup[]> {
     const res = await request<{ items: IdentityGroup[] }>('/api/distribution/groups')

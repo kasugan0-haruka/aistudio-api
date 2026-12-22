@@ -105,6 +105,20 @@ CREATE INDEX IF NOT EXISTS calls_channel ON call_events(channel,started_at);
 CREATE INDEX IF NOT EXISTS calls_model ON call_events(base_model,started_at);
 
 CREATE TABLE IF NOT EXISTS admin_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS public_donations (
+    id INTEGER PRIMARY KEY, discord_id TEXT NOT NULL, model TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK(amount>0), created_at REAL NOT NULL,
+    note TEXT NOT NULL, note_expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS donations_time ON public_donations(created_at);
+CREATE TABLE IF NOT EXISTS public_batches (
+    id INTEGER PRIMARY KEY, model TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount>0),
+    used INTEGER NOT NULL DEFAULT 0 CHECK(used BETWEEN 0 AND amount),
+    created_at REAL NOT NULL, expires_at REAL, revoked_at REAL,
+    donation_id INTEGER REFERENCES public_donations(id), grant_id TEXT
+);
+CREATE INDEX IF NOT EXISTS public_active ON public_batches(model,expires_at)
+    WHERE revoked_at IS NULL AND used<amount;
 CREATE TABLE IF NOT EXISTS quota_calibrations (
  account_id TEXT, model TEXT, window_start REAL, req_offset INTEGER, tok_offset INTEGER,
  PRIMARY KEY(account_id, model)
@@ -403,6 +417,13 @@ def normalize_str_list(raw: object, *, default: list[str] | None = None) -> list
     return list(default) if default is not None else []
 
 
+def reward_models(models: list[str], buckets: dict[str, int]) -> list[str]:
+    selected = models or [name for name, count in buckets.items() if count > 0]
+    if not selected or not all(selected):
+        raise ValueError("请先选择开放模型或配置有效的模型分桶")
+    return selected
+
+
 def normalize_quota_map(raw: object) -> dict[str, int]:
     if not isinstance(raw, dict):
         return {}
@@ -678,7 +699,10 @@ class DistributionStore:
                     "country": "TEXT NOT NULL DEFAULT ''",
                     "last_ua": "TEXT NOT NULL DEFAULT ''",
                 },
-                "lottery_pools": {"public_hidden": "INTEGER"},
+                "lottery_pools": {
+                    "public_hidden": "INTEGER",
+                    "reward_quota_day": "INTEGER NOT NULL DEFAULT 0",
+                },
                 "lottery_entries": {"join_ip": "TEXT"},
                 "redeem_claims": {"claim_ip": "TEXT", "claimed_at": "REAL"},
             }.items():
@@ -1404,13 +1428,21 @@ class DistributionStore:
         date_key: str,
         grant_id: str | None = None,
         grant_bucket_pattern: str | None = None,
+        public_batch_id: int | None = None,
     ) -> None:
         """仅在请求真实成功时扣减 1 次配额（无故障计费落盘）。"""
         now = time.time()
         with self.connect(create=True) as conn:
             assert conn is not None
             with conn:
-                if grant_id:
+                if public_batch_id is not None:
+                    # 已准入的请求即使跨过到期或清零时刻，也只结算原批次。
+                    if not conn.execute(
+                        "UPDATE public_batches SET used=used+1 WHERE id=? AND used<amount",
+                        (public_batch_id,),
+                    ).rowcount:
+                        raise RuntimeError("公共池预占批次异常")
+                elif grant_id:
                     g_row = conn.execute(
                         "SELECT used_requests, used_model_quotas_json FROM token_grants WHERE id=?",
                         (grant_id,),

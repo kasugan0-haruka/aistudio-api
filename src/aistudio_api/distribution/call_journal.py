@@ -64,7 +64,9 @@ def window_start(window, now):
 
 
 def base_model(model):
-    return diagnostics._MODEL_SUFFIX_RE.sub("", model.removeprefix("models/")).strip()
+    from .enforcer import base_model_id
+
+    return base_model_id(model)
 
 
 def bind(request, model, payload, stream):
@@ -190,6 +192,13 @@ def settle(lease, success):
         return
     e["_success"] = success
     if success and lease.policy.track_usage and lease.policy.key:
+        if lease.public_batch_id is not None:
+            e.update(
+                settlement_delta=-1,
+                settlement_status="charged_public_pool",
+                settlement_label="-1 公共池",
+            )
+            return
         title = next(
             (
                 g["title"]

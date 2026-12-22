@@ -60,14 +60,13 @@ export function formatBeijingTime(
   return `${datePart} ${timePart}`
 }
 
-export type BeijingQuickTimePreset =
-  | 'plus30m'
-  | 'plus1h'
-  | 'today16'
-  | 'tomorrow16'
-  | 'next16'
-  | 'tonight20'
-  | 'tomorrow12'
+export const drawPresets = [
+  { key: 'plus15m', label: '+15m' },
+  { key: 'plus25m', label: '+25m' },
+  { key: 'today1601', label: '今日16:01' },
+] as const
+
+export type BeijingQuickTimePreset = typeof drawPresets[number]['key'] | 'today16' | 'tomorrow16' | 'next16'
 
 /**
  * 计算北京时间今日或明日 16:00 的 Unix 秒时间戳。
@@ -87,59 +86,34 @@ export function getBeijing16TargetUnix(kind: 'today16' | 'tomorrow16' | 'next16'
   if (kind === 'tomorrow16') {
     return (tomorrow16Shifted - BJT_OFFSET_MS) / 1000
   }
-  // next16: 若距今日 16:00 尚余 > 5 分钟则取今日 16:00，否则取明日 16:00
-  if (today16Shifted > nowMs + BJT_OFFSET_MS + 5 * 60_000) {
+  if (today16Shifted > nowMs + BJT_OFFSET_MS) {
     return (today16Shifted - BJT_OFFSET_MS) / 1000
   }
   return (tomorrow16Shifted - BJT_OFFSET_MS) / 1000
 }
 
-/**
- * 计算距离北京时间今日或明日 16:00 的小时数（保留 1 位小数，最少 0.5 小时）。
- */
+/** 展示用小时数。自动到期由服务端按边界精确结算。 */
 export function getHoursUntilBeijing16(kind: 'today16' | 'tomorrow16' | 'next16', baseUnixSec?: number | null): number {
-  const refMs = baseUnixSec && baseUnixSec > 0 ? baseUnixSec * 1000 : Date.now()
-  let targetSec = getBeijing16TargetUnix(kind, refMs)
-  if (targetSec <= refMs / 1000 + 600) {
-    targetSec = getBeijing16TargetUnix('tomorrow16', refMs)
-  }
-  const hours = (targetSec - refMs / 1000) / 3600
-  return Math.max(0.5, Math.round(hours * 10) / 10)
+  const now = baseUnixSec ?? Date.now() / 1000
+  const end = getBeijing16TargetUnix(kind, now * 1000)
+  const seconds = end > now ? end - now : end + 86400 - now
+  return Math.max(0.0001, Math.round(seconds / 3600 * 10000) / 10000)
 }
 
-/**
- * 生成常用快捷开奖/到期时间的北京时间 `datetime-local` 值（仅用于表单快捷填充，绝不自动提交）。
- */
-export function buildBeijingQuickPreset(
-  preset: BeijingQuickTimePreset,
-  nowMs = Date.now()
-): string {
-  if (preset === 'plus30m') {
-    return unixToBeijingDatetimeLocal((nowMs + 30 * 60_000) / 1000)
+export function buildBeijingQuickPreset(preset: BeijingQuickTimePreset, nowMs = Date.now()): string {
+  if (preset === 'plus15m' || preset === 'plus25m') {
+    return unixToBeijingDatetimeLocal(nowMs / 1000 + (preset === 'plus15m' ? 15 : 25) * 60)
   }
-  if (preset === 'plus1h') {
-    return unixToBeijingDatetimeLocal((nowMs + 60 * 60_000) / 1000)
+  if (preset === 'today1601') {
+    return unixToBeijingDatetimeLocal(getBeijing16TargetUnix('today16', nowMs) + 60)
   }
-  if (preset === 'today16' || preset === 'tomorrow16' || preset === 'next16') {
-    return unixToBeijingDatetimeLocal(getBeijing16TargetUnix(preset, nowMs))
-  }
+  return unixToBeijingDatetimeLocal(getBeijing16TargetUnix(preset, nowMs))
+}
 
-  const shiftedNow = new Date(nowMs + BJT_OFFSET_MS)
-  const y = shiftedNow.getUTCFullYear()
-  const m = shiftedNow.getUTCMonth()
-  const d = shiftedNow.getUTCDate()
-
-  if (preset === 'tonight20') {
-    let targetShifted = Date.UTC(y, m, d, 20, 0, 0)
-    if (targetShifted <= nowMs + BJT_OFFSET_MS + 60_000) {
-      targetShifted += 86400_000
-    }
-    return unixToBeijingDatetimeLocal((targetShifted - BJT_OFFSET_MS) / 1000)
-  }
-
-  // tomorrow12
-  const tomorrowShifted = Date.UTC(y, m, d + 1, 12, 0, 0)
-  return unixToBeijingDatetimeLocal((tomorrowShifted - BJT_OFFSET_MS) / 1000)
+export function lotteryEffectiveTime(mode: string, draw: string, signup: string, now = Date.now() / 1000) {
+  return mode === 'instant'
+    ? Math.max(now, beijingDatetimeLocalToUnix(signup) ?? now)
+    : beijingDatetimeLocalToUnix(draw) ?? now
 }
 
 /**

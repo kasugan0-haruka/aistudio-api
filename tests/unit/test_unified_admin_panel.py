@@ -1298,3 +1298,36 @@ async def test_call_admission_pause_custom_message(panel):
             players.request_as({"key": ukey}, "POST"), CARBON
         )
         user_lease.release()
+
+
+@pytest.mark.asyncio
+async def test_public_pool_admin_and_capacity(panel, monkeypatch):
+    monkeypatch.setattr(capacity, "account_stats", lambda state: {})
+    monkeypatch.setattr(capacity, "_ge_admin", lambda: None)
+    url = API + "/public-pool"
+    async with panel as client:
+        for path in [
+            "/health",
+            "/claim",
+            "/claim/status",
+            API + "/available-models",
+            API + "/capacity",
+        ]:
+            assert (await client.get(path)).status_code == 200
+        saved = await client.put(url, json={"model_limits": {CARBON: {"rpm_limit": 1}}})
+        assert saved.status_code == 200
+        assert saved.json()["models"][0]["remaining"] == 0
+        assert (
+            await client.post(url + "/add", json={"model": CARBON, "amount": 0})
+        ).status_code == 400
+        added = await client.post(
+            url + "/add",
+            json={"model": CARBON + "-假流式:xhigh", "amount": 5, "expires_at": None},
+        )
+        assert added.json()["models"][0]["remaining"] == 5
+        capacity_data = (await client.get(API + "/capacity")).json()
+        carbon = next(r for r in capacity_data["models"] if r["model"] == CARBON)
+        assert carbon["liabilities"]["public_pool_unspent"] == 5
+        assert carbon["liabilities"]["outstanding_total"] == 5
+        cleared = await client.post(url + "/clear", json={"model": CARBON})
+        assert cleared.json()["models"][0]["remaining"] == 0

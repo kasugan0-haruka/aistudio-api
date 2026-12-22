@@ -656,29 +656,51 @@ async function loadLinkedFailureSlot(slotId: string) {
           v-model="filters.channel"
           class="px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:border-brand-500"
         >
-          <option value="">渠道: 全部 (PG+GE)</option>
-          <option value="pg">仅 PG 号池</option>
-          <option value="ge">仅 GE (:8800)</option>
+          <option value="">
+            渠道: 全部 (PG+GE)
+          </option>
+          <option value="pg">
+            仅 PG 号池
+          </option>
+          <option value="ge">
+            仅 GE (:8800)
+          </option>
         </select>
 
         <select
           v-model="filters.status"
           class="px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:border-brand-500"
         >
-          <option value="">状态: 全部</option>
-          <option value="ok">成功 (ok)</option>
-          <option value="error">报错 (error)</option>
-          <option value="aborted">客户端断流 (499)</option>
-          <option value="rejected">准入拒绝 (401/403/429)</option>
+          <option value="">
+            状态: 全部
+          </option>
+          <option value="ok">
+            成功 (ok)
+          </option>
+          <option value="error">
+            报错 (error)
+          </option>
+          <option value="aborted">
+            客户端断流 (499)
+          </option>
+          <option value="rejected">
+            准入拒绝 (401/403/429)
+          </option>
         </select>
 
         <select
           v-model="filters.settlement"
           class="px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:border-brand-500"
         >
-          <option value="">结算: 全部</option>
-          <option value="charged">实扣额度 (-1)</option>
-          <option value="free">故障免扣 / 跳过 (0)</option>
+          <option value="">
+            结算: 全部
+          </option>
+          <option value="charged">
+            实扣额度 (-1)
+          </option>
+          <option value="free">
+            故障免扣 / 跳过 (0)
+          </option>
         </select>
 
         <div class="relative">
@@ -726,15 +748,33 @@ async function loadLinkedFailureSlot(slotId: string) {
         <table class="w-full text-left border-collapse text-xs">
           <thead>
             <tr class="bg-gray-50/85 border-b border-gray-100 text-[11px] font-semibold text-gray-500">
-              <th class="py-3 px-4">玩家昵称</th>
-              <th class="py-3 px-3 text-right">总请求</th>
-              <th class="py-3 px-3 text-right">成功</th>
-              <th class="py-3 px-3 text-right">报错/中断</th>
-              <th class="py-3 px-3 text-right">实扣额度</th>
-              <th class="py-3 px-3 text-right">免扣保护</th>
-              <th class="py-3 px-3 text-right">总 Tokens</th>
-              <th class="py-3 px-3">最近调用</th>
-              <th class="py-3 px-4 text-right">操作</th>
+              <th class="py-3 px-4">
+                玩家昵称
+              </th>
+              <th class="py-3 px-3 text-right">
+                总请求
+              </th>
+              <th class="py-3 px-3 text-right">
+                成功
+              </th>
+              <th class="py-3 px-3 text-right">
+                报错/中断
+              </th>
+              <th class="py-3 px-3 text-right">
+                实扣额度
+              </th>
+              <th class="py-3 px-3 text-right">
+                免扣保护
+              </th>
+              <th class="py-3 px-3 text-right">
+                总 Tokens
+              </th>
+              <th class="py-3 px-3">
+                最近调用
+              </th>
+              <th class="py-3 px-4 text-right">
+                操作
+              </th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-100 font-mono">
@@ -806,14 +846,30 @@ async function loadLinkedFailureSlot(slotId: string) {
           <thead>
             <tr class="bg-gray-50/85 border-b border-gray-100 text-[11px] font-semibold text-gray-500 whitespace-nowrap">
               <th class="py-3 px-3 w-7" />
-              <th class="py-3 px-3">时间 (UTC+8)</th>
-              <th class="py-3 px-3">玩家昵称</th>
-              <th class="py-3 px-3">渠道 · 命中号位</th>
-              <th class="py-3 px-3">请求模型变体</th>
-              <th class="py-3 px-3">HTTP / 状态</th>
-              <th class="py-3 px-3 text-right">首字 / 总耗时</th>
-              <th class="py-3 px-3 text-right">输入 / 思考 / 输出</th>
-              <th class="py-3 px-4 text-right">额度结算</th>
+              <th class="py-3 px-3">
+                时间 (UTC+8)
+              </th>
+              <th class="py-3 px-3">
+                玩家昵称
+              </th>
+              <th class="py-3 px-3">
+                渠道 · 命中号位
+              </th>
+              <th class="py-3 px-3">
+                请求模型变体
+              </th>
+              <th class="py-3 px-3">
+                HTTP / 状态
+              </th>
+              <th class="py-3 px-3 text-right">
+                首字 / 总耗时
+              </th>
+              <th class="py-3 px-3 text-right">
+                输入 / 思考 / 输出
+              </th>
+              <th class="py-3 px-4 text-right">
+                额度结算
+              </th>
             </tr>
           </thead>
 

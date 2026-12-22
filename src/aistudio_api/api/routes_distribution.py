@@ -15,6 +15,7 @@ from aistudio_api.distribution import (
     ge_channel,
     lottery,
     players,
+    public_pool,
 )
 from aistudio_api.distribution.store import distribution_store
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
@@ -272,27 +273,28 @@ async def get_available_models_catalog(
     pg_models: list[dict[str, str]] = []
     seen_pg: set[str] = set()
     for row in pg_rows:
-        mid = str(row.get("id") or row.get("name") or "").removeprefix("models/")
+        mid = enforcer.base_model_id(
+            str(row.get("baseModelId") or row.get("id") or row.get("name") or "")
+        )
         if mid and mid not in seen_pg:
             seen_pg.add(mid)
             pg_models.append(
                 {
                     "id": mid,
                     "channel": "pg",
-                    "display_name": str(row.get("displayName") or mid),
+                    "display_name": mid,
                 }
             )
 
     ge_raw = await ge_channel.list_models()
-    ge_models = [
-        {
-            "id": str(item["id"]),
-            "bare_id": f"ge/{ge_channel.strip_ge_model(str(item['id']))}",
-            "channel": "ge",
-            "display_name": str(item["id"]),
-        }
+    ge_ids = dict.fromkeys(
+        enforcer.base_model_id("ge/" + ge_channel.strip_ge_model(str(item["id"])))
         for item in ge_raw
         if item.get("id")
+    )
+    ge_models = [
+        {"id": mid, "bare_id": mid, "channel": "ge", "display_name": mid}
+        for mid in ge_ids
     ]
 
     return {
@@ -301,6 +303,35 @@ async def get_available_models_catalog(
         "ge_models": ge_models,
         "items": [*pg_models, *ge_models],
     }
+
+
+@router.get("/public-pool")
+def get_public_pool():
+    return public_pool.snapshot(admin=True)
+
+
+@router.put("/public-pool")
+def configure_public_pool(req: public_pool.Settings):
+    public_pool.configure(req)
+    return get_public_pool()
+
+
+@router.post("/public-pool/add")
+def add_public_credit(req: public_pool.Credit):
+    public_pool.add(req)
+    return get_public_pool()
+
+
+@router.post("/public-pool/clear")
+def clear_public_credit(req: public_pool.Clear):
+    public_pool.clear(req.model)
+    return get_public_pool()
+
+
+@router.delete("/public-pool/notes/{identifier}")
+def remove_public_note(identifier: int):
+    public_pool.hide_note(identifier)
+    return get_public_pool()
 
 
 # ─── Custom Scheduled & Instant Lottery Pools CRUD (Starts 100% Empty!) ───

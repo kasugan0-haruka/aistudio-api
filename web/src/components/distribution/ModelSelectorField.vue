@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { baseModels } from '@/utils/distributionModels.ts'
 import { computed, ref } from 'vue'
 import type { AvailableModelsCatalog } from '@/types/distribution.ts'
 import { Check, Plus, Sparkles, X } from 'lucide-vue-next'
@@ -21,9 +22,9 @@ const emit = defineEmits<{
 
 const customPatternInput = ref('')
 
-const isAllModels = computed(() => {
-  return !props.modelValue.length || props.modelValue.includes('*')
-})
+const isAllModels = computed(() => props.modelValue.includes('*'))
+const pgModels = computed(() => baseModels(props.catalog?.pg_models))
+const geModels = computed(() => baseModels(props.catalog?.ge_models))
 
 const customList = computed(() => {
   return props.modelValue.filter((m) => m !== '*' && m.trim() !== '')
@@ -38,17 +39,7 @@ const quickPatterns = [
 ]
 
 function setMode(all: boolean) {
-  if (all) {
-    emit('update:modelValue', ['*'])
-  } else {
-    const existing = customList.value
-    if (existing.length > 0) {
-      emit('update:modelValue', [...existing])
-    } else {
-      const firstPg = props.catalog?.pg_models?.[0]?.id
-      emit('update:modelValue', firstPg ? [firstPg] : ['gemini-*'])
-    }
-  }
+  emit('update:modelValue', all ? ['*'] : [...customList.value])
 }
 
 function toggleItem(id: string) {
@@ -94,7 +85,7 @@ function handleCustomKeydown(e: KeyboardEvent) {
 
 function selectAllChannel(channel: 'pg' | 'ge') {
   const set = new Set(customList.value)
-  const items = channel === 'pg' ? props.catalog?.pg_models || [] : props.catalog?.ge_models || []
+  const items = channel === 'pg' ? pgModels.value : geModels.value
   for (const item of items) {
     set.add(item.bare_id || item.id)
   }
@@ -102,7 +93,7 @@ function selectAllChannel(channel: 'pg' | 'ge') {
 }
 
 function clearChannel(channel: 'pg' | 'ge') {
-  const items = channel === 'pg' ? props.catalog?.pg_models || [] : props.catalog?.ge_models || []
+  const items = channel === 'pg' ? pgModels.value : geModels.value
   const channelSet = new Set(items.flatMap((i) => [i.id, i.bare_id || i.id]))
   const next = customList.value.filter((x) => !channelSet.has(x))
   emit('update:modelValue', next)
@@ -240,7 +231,7 @@ function clearChannel(channel: 'pg' | 'ge') {
         <div class="bg-white border border-gray-200/80 rounded-xl p-2.5 flex flex-col">
           <div class="flex items-center justify-between pb-2 mb-2 border-b border-gray-100">
             <span class="text-xs font-semibold text-gray-800">
-              PG 号池模型 ({{ catalog?.pg_models?.length || 0 }})
+              PG 号池模型 ({{ pgModels.length || 0 }})
             </span>
             <div class="flex items-center gap-2 text-[11px]">
               <button
@@ -267,7 +258,7 @@ function clearChannel(channel: 'pg' | 'ge') {
             加载模型目录中…
           </div>
           <div
-            v-else-if="!catalog?.pg_models?.length"
+            v-else-if="!pgModels.length"
             class="text-xs text-gray-400 py-3 text-center"
           >
             暂无已探测 PG 模型，可使用上方通配符
@@ -277,7 +268,7 @@ function clearChannel(channel: 'pg' | 'ge') {
             class="max-h-40 overflow-y-auto space-y-1 pr-1"
           >
             <label
-              v-for="m in catalog.pg_models"
+              v-for="m in pgModels"
               :key="m.id"
               class="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-gray-50 text-xs cursor-pointer select-none"
             >
@@ -299,7 +290,7 @@ function clearChannel(channel: 'pg' | 'ge') {
         <div class="bg-white border border-gray-200/80 rounded-xl p-2.5 flex flex-col">
           <div class="flex items-center justify-between pb-2 mb-2 border-b border-gray-100">
             <span class="text-xs font-semibold text-blue-800">
-              GE 通道模型 ({{ catalog?.ge_models?.length || 0 }})
+              GE 通道模型 ({{ geModels.length || 0 }})
             </span>
             <div class="flex items-center gap-2 text-[11px]">
               <button
@@ -326,7 +317,7 @@ function clearChannel(channel: 'pg' | 'ge') {
             加载模型目录中…
           </div>
           <div
-            v-else-if="!catalog?.ge_models?.length"
+            v-else-if="!geModels.length"
             class="text-xs text-gray-400 py-3 text-center"
           >
             同机 GE (:8800) 暂无返回模型，可点选 <code>ge/*</code>
@@ -336,7 +327,7 @@ function clearChannel(channel: 'pg' | 'ge') {
             class="max-h-40 overflow-y-auto space-y-1 pr-1"
           >
             <label
-              v-for="m in catalog.ge_models"
+              v-for="m in geModels"
               :key="m.id"
               class="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-blue-50/40 text-xs cursor-pointer select-none"
             >

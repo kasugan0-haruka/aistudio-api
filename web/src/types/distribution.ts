@@ -171,6 +171,7 @@ export interface LotteryPool {
   allowed_models: string[]
   reward_total_requests: number
   reward_model_quotas: Record<string, number>
+  reward_quota_day?: boolean
   reward_key_ttl_hours: number
   reward_rpm: number
   reward_max_concurrency: number
@@ -203,6 +204,7 @@ export interface SaveLotteryPoolPayload {
   allowed_models: string[]
   reward_total_requests: number
   reward_model_quotas: Record<string, number>
+  reward_quota_day?: boolean
   reward_key_ttl_hours: number
   reward_rpm: number
   reward_max_concurrency: number
@@ -390,6 +392,7 @@ export interface CapacityModelLiabilities {
   shared_max_exposure: number
   pending_lottery: number
   pending_redeem: number
+  public_pool_unspent: number
   outstanding_total: number
   player_consumed_today: number
   redemption_rate: number
@@ -570,6 +573,7 @@ export interface RedeemCodeCampaign {
   allowed_models: string[]
   quota_requests: number
   model_quotas?: Record<string, number>
+  reward_quota_day?: boolean
   reward_ttl_hours: number
   expires_at: number | null
   enabled: boolean
@@ -583,6 +587,7 @@ export interface CreateRedeemCodePayload {
   allowed_models: string[]
   quota_requests: number
   model_quotas?: Record<string, number>
+  reward_quota_day?: boolean
   reward_ttl_hours?: number
   expires_at?: number | string | null
 }
@@ -1075,4 +1080,20 @@ export interface RpComparison {
   }>
   intervals: RpInterval[]
   blocks: Array<Frequency & { kind: number; classification: string }>
+}
+
+export interface PoolLimits {
+  rpm_limit: number
+  max_concurrency: number
+}
+
+export interface PublicPoolSettings extends PoolLimits {
+  enabled: boolean
+  model_limits: Record<string, PoolLimits>
+}
+
+export interface PublicPool extends PublicPoolSettings {
+  inflight: number
+  models: { model: string; remaining: number; used: number; total: number; inflight: number }[]
+  donations: { previous_day: boolean; id: number; donor: string; amount: number; model: string; note: string; created_at: number }[]
 }

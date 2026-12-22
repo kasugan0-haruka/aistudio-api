@@ -330,9 +330,9 @@ async def _stream(
         yield "data: [DONE]\n\n"
         completed_cleanly = not saw_error and saw_terminal
     finally:
-        del guard
         if lease is not None:
             lease.settle(success=bool(saw_visible and completed_cleanly))
+        del guard
 
 
 async def _keepalive(
@@ -370,9 +370,9 @@ async def _keepalive(
         )
         yield bytes(_error(exc).body)
     finally:
-        del guard
         if lease is not None:
             lease.settle(success=bool(saw_visible and completed_cleanly))
+        del guard
         await close_generation_task(task)
 
 

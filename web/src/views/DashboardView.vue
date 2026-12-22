@@ -563,12 +563,24 @@ function openPlayerInspect(playerId: string | null | undefined) {
         <table class="w-full text-left border-collapse text-xs">
           <thead>
             <tr class="bg-gray-50/80 border-b border-gray-100 text-[11px] font-semibold text-gray-500">
-              <th class="py-2.5 px-4">时间</th>
-              <th class="py-2.5 px-3">玩家</th>
-              <th class="py-2.5 px-3">渠道 · 号位</th>
-              <th class="py-2.5 px-3">请求模型</th>
-              <th class="py-2.5 px-3">HTTP / 错误摘要</th>
-              <th class="py-2.5 px-4 text-right">额度结算</th>
+              <th class="py-2.5 px-4">
+                时间
+              </th>
+              <th class="py-2.5 px-3">
+                玩家
+              </th>
+              <th class="py-2.5 px-3">
+                渠道 · 号位
+              </th>
+              <th class="py-2.5 px-3">
+                请求模型
+              </th>
+              <th class="py-2.5 px-3">
+                HTTP / 错误摘要
+              </th>
+              <th class="py-2.5 px-4 text-right">
+                额度结算
+              </th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-100 font-mono">

@@ -50,7 +50,7 @@
 html, body { margin: 0; min-height: 100%; overflow: hidden; }
 body { min-height: 100dvh; background: #0c0c18; }
 button { font: inherit; color: inherit; }
-:where(.copy-panel, .redeem-panel .cp-label, .rp-msg, .rp-btn, .draw-card, .quota-panel, .qp-action, .dock-track, .tab, .btn, .icon-btn) {
+:where(.copy-panel, .redeem-panel .cp-label, .rp-msg, .rp-btn, .public-panel, .draw-card, .quota-panel, .qp-action, .dock-track, .tab, .btn, .icon-btn) {
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
@@ -84,7 +84,7 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 .ready .hero-inner { opacity: 1; }
 .ready .hero-shade { opacity: .002; }
 @media (prefers-reduced-motion: no-preference) {
-  .hero-shade, .copy-panel, .redeem-panel, .draw-card, .quota-panel { will-change: opacity; }
+  .hero-shade, .copy-panel, .redeem-panel, .public-panel, .draw-card, .quota-panel { will-change: opacity; }
   .hero-inner, .dock-pill, .view { will-change: transform; }
   .ready .hero-inner { animation: hero-in 1.3s var(--ease-hero) backwards; }
 }
@@ -178,7 +178,7 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 .view { inline-size: min(clamp(400px, 30vw, 540px), 100%); display: grid; gap: 10px; }
 /* 仅移动容器。透明度留给玻璃表面，避免父级截断 backdrop 取样。 */
 .ready .view .rise { opacity: 1; }
-body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .dock-track) { scale: 1; transition: none; }
+body[data-dragging] :is(.copy-panel, .redeem-panel, .public-panel, .draw-card, .quota-panel, .dock-track) { scale: 1; transition: none; }
 
 /* 分离上浮与透明度。中途接管时，仅撤下 glass-fade，纵向弹簧自然走完。 */
 .rise { opacity: 0; }
@@ -203,7 +203,7 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
 /* ================= 统一 Apple iOS 26 物理折射液态玻璃材质 ================= */
 /* 供底部切换条 (.dock-track)、接入胶囊 (.copy-panel)、个人额度面板 (.quota-panel)、奖池卡片 (.draw-card) 与详情弹窗 (.draw-detail) 共用：
    中心 0 模糊全透明 + 边缘曲面物理折射与微色散 + 0.85px 追光镜面高光细边 + 紧致无回弹鼠标折射流。 */
-:is(.dock-track, .copy-panel, .redeem-panel, .draw-card, .draw-detail, .quota-panel) {
+:is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .draw-detail, .quota-panel) {
   --mx: 28%; --my: 20%; --ang: 158deg; --glow: 0;
   --rim-hi: .62; --rim-lo: .36; --lg-tint: transparent; --lg-spot: 120px 56px;
   overflow: hidden;
@@ -218,7 +218,7 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
     0 8px 24px -8px rgb(4 4 14 / .46),
     0 1px 2px rgb(4 4 14 / .2);
 }
-:is(.dock-track, .copy-panel, .redeem-panel, .draw-card, .draw-detail, .quota-panel)::before {
+:is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .draw-detail, .quota-panel)::before {
   content: ""; position: absolute; inset: 0; border-radius: inherit; padding: .85px; pointer-events: none; z-index: 2;
   background: linear-gradient(var(--ang), rgb(255 255 255 / var(--rim-hi)) 0%, rgb(255 255 255 / .13) 38%, rgb(255 255 255 / .05) 62%, rgb(206 226 255 / var(--rim-lo)) 100%);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
@@ -388,30 +388,17 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
 .rp-input::selection { background: rgb(255 95 168 / .36); color: #fff; }
 .rp-input:disabled { opacity: .55; cursor: not-allowed; }
 .rp-btn {
-  flex: none;
-  block-size: 23px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: .85px solid rgb(255 144 198 / .44);
-  background: linear-gradient(155deg, rgb(255 95 168 / .34), rgb(255 95 168 / .18));
-  box-shadow: inset 0 .6px .4px rgb(255 255 255 / .34);
-  color: #fff;
-  font-size: 11px;
-  font-weight: 560;
-  line-height: 1;
-  letter-spacing: .08em;
-  text-indent: .08em;
-  white-space: nowrap;
-  cursor: pointer;
-  display: inline-grid;
-  place-items: center;
-  text-shadow: 0 1px 3px rgb(4 4 14 / .52);
+  flex: none; block-size: 23px; padding: 0 11px;
+  border: 0; background: none; box-shadow: none;
+  color: rgb(241 244 255 / .82); font-size: 12px; font-weight: 400;
+  line-height: 1; letter-spacing: .08em; white-space: nowrap; cursor: pointer;
   touch-action: manipulation;
-  transition: background-color .18s, border-color .18s, opacity .18s, scale .14s cubic-bezier(.22, 1, .36, 1);
+  transition: color .18s, text-shadow .18s, opacity .18s;
 }
-.rp-btn:active { scale: .95; }
-.rp-btn:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 2px; }
-.rp-btn:disabled { cursor: not-allowed; opacity: .52; border-color: rgb(255 255 255 / .16); background: rgb(255 255 255 / .08); }
+.rp-btn:not(:disabled):is(:hover, :focus-visible) {
+  color: #fff; text-shadow: 0 0 6px rgb(255 255 255 / .68), 0 0 14px rgb(207 226 255 / .42);
+}
+.rp-btn:disabled { cursor: not-allowed; opacity: .52; }
 .rp-btn[data-busy] { animation: breathe .9s ease-in-out infinite alternate; }
 @media (prefers-reduced-motion: reduce) {
   .copy-panel, .cp-icon, .cp-state, .rp-label, .rp-msg, .rp-btn { transition: none; }
@@ -447,21 +434,24 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
 .empty { display: grid; gap: 14px; padding-block: 6px; font-size: 14px; color: var(--ink-2); }
 
 /* ================= 开奖页左侧 · 极简个人额度面板与下挂核销胶囊栈 ================= */
-/* 父容器仅负责定位与拖拽平移，不设透明度或滤镜，确保上下两块液态玻璃独立折射采样。 */
+/* 父容器仅负责定位与拖拽平移，不设透明度或滤镜，确保三块液态玻璃独立折射采样。 */
 .draw-left {
   --copy-ink: #eef1ff;
   --copy-muted: rgb(224 231 255 / .68);
   position: absolute;
   inset-inline-start: max(22px, min(2.8vw, 52px), env(safe-area-inset-left));
-  inset-block-start: max(20px, 20dvh);
+  --stack-top: max(var(--stage-top, 16px), min(12dvh, 100dvh - 900px));
+  inset-block-start: var(--stack-top);
   inline-size: min(306px, calc(100vw - 44px));
-  max-block-size: calc(80dvh - var(--draw-bottom) - var(--card-h) - 20px);
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
-  pointer-events: none;
+  max-block-size: calc(100dvh - var(--draw-bottom) - var(--card-h) - var(--stack-top) - 24px);
+  display: flex; flex-direction: column; gap: 10px;
+  overflow-y: auto; scrollbar-width: none; overscroll-behavior: contain;
+  pointer-events: auto;
 }
+.draw-left::-webkit-scrollbar, .public-scroll::-webkit-scrollbar { display: none; }
+.draw-left > .redeem-panel { flex: none; }
 .quota-panel {
+  flex: none;
   --lg-tint: rgb(9 11 26 / .2);
   --lg-spot: 210px 140px;
   position: relative;
@@ -475,10 +465,13 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
   pointer-events: auto;
 }
 .quota-panel > * { position: relative; z-index: 1; min-inline-size: 0; }
-.draw-stage[inert] :is(.quota-panel, .redeem-panel) { pointer-events: none; }
+.draw-stage[inert] :is(.draw-left, .quota-panel, .redeem-panel, .public-panel) { pointer-events: none; }
 @media (prefers-reduced-motion: no-preference) {
   .ready .draw-stage.is-entering:not(.taken) .quota-panel {
     animation: quota-in .68s var(--ease-spring) 36ms backwards, glass-fade .6s var(--ease-hero) 36ms backwards;
+  }
+  .ready .draw-stage.is-entering:not(.taken) .public-panel {
+    animation: quota-in .68s var(--ease-spring) 128ms backwards, glass-fade .6s var(--ease-hero) 128ms backwards;
   }
   .ready .draw-stage.is-entering:not(.taken) .redeem-panel {
     animation: quota-in .68s var(--ease-spring) 84ms backwards, glass-fade .6s var(--ease-hero) 84ms backwards;
@@ -495,7 +488,7 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
 .qp-grants {
   list-style: none; margin: 0; padding: 0 0 4px;
   display: grid; gap: 12px;
-  max-block-size: 214px; overflow-y: auto; scrollbar-width: none;
+  max-block-size: clamp(64px, 100dvh - 726px, 214px); overflow-y: auto; scrollbar-width: none;
 }
 .qp-grants::-webkit-scrollbar { display: none; }
 .qp-grant { display: grid; gap: 6px; }
@@ -529,6 +522,51 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
 }
 .qp-action:active { scale: .97; }
 .qp-action:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 2px; }
+
+/* 公共池的表单和列表复用同一块镜片，滚动只发生在内部。 */
+.public-panel {
+  position: relative; flex: none; display: grid; grid-template-rows: auto minmax(0,1fr);
+  --lg-tint: rgb(9 11 26 / .24); --lg-spot: 210px 140px;
+  border-radius: 18px; color: var(--copy-ink); text-shadow: 0 1px 4px rgb(4 4 14 / .58);
+  padding: 12px 0 10px; gap: 5px; pointer-events: auto;
+  max-block-size: clamp(128px, 100dvh - 599px, 248px);
+}
+.public-head, .public-model, .public-submit { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.public-head { padding-inline: 16px; min-block-size: 22px; }
+.public-head strong { font-size: 14px; font-weight: 560; letter-spacing: .04em; }
+.public-panel button {
+  color: #ffbfdd; font-size: 12.5px; background: none; border: 0; padding: 3px 0 3px 9px; cursor: pointer;
+}
+.public-panel button:is(:hover, :focus-visible) { color: white; text-shadow: 0 0 9px #ff9bce; }
+.public-panel button:disabled { opacity: .55; }
+.public-scroll { min-block-size: 0; overflow-y: auto; scrollbar-width: none; padding-inline: 16px; }
+.public-model { font-size: 12.5px; padding-block: 8px; font-variant-numeric: tabular-nums; }
+.public-model + .public-model { border-block-start: 1px solid rgb(242 247 255 / .20); }
+.public-model span:first-child { overflow-wrap: anywhere; }
+.public-model span:last-child { flex: none; color: #deefff; }
+.public-note, .public-empty { font-size: 12px; line-height: 1.55; color: rgb(226 233 255 / .84); margin: 5px 0; overflow-wrap: anywhere; }
+.public-note { padding: 7px 9px; border-radius: 10px; background: rgb(248 250 255 / .075); }
+.public-note small { display: block; font-size: 10.5px; color: #ffc8e4; }
+.public-form { display: grid; gap: 6px; }
+.public-form :is(input,select) {
+  min-width: 0; width: 100%; padding: 6px 8px; border-radius: 9px; border: 1px solid rgb(255 255 255 / .19);
+  color: #fff; font: inherit; font-size: 12px; background: rgb(5 6 15 / .26); color-scheme: dark;
+}
+.public-form option { background: #252636; }
+.public-form input::placeholder { color: var(--copy-muted); }
+.public-submit input { flex: 1; }
+.public-submit button { flex: none; }
+.public-msg { margin: 0; font-size: 11px; color: #ffd8ed; overflow-wrap: anywhere; }
+.public-msg:empty { display: none; }
+@media (max-width: 720px), (orientation: portrait) {
+  .public-form :is(input,select) { font-size: 16px; }
+  .public-panel { max-block-size: clamp(120px, 100dvh - 500px, 235px); }
+}
+@media (max-height: 740px) {
+  .draw-left > .quota-panel { padding-block: 10px; gap: 6px; }
+  .draw-left .qp-grants { max-block-size: 72px; }
+  .draw-left > .public-panel { padding-block: 8px; }
+}
 
 /* ================= 开奖入口（底部滑块上方 · 中密边疏非线性横向滚轮） ================= */
 #view-draw {
@@ -703,11 +741,7 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
   .icon-btn:hover { color: var(--ink); background: rgb(255 255 255 / .08); }
   .copy-panel:hover { color: #fff; --rim-hi: .78; }
   .redeem-panel:hover { --rim-hi: .76; }
-  .rp-btn:not(:disabled):hover {
-    background: linear-gradient(155deg, rgb(255 95 168 / .48), rgb(255 95 168 / .28));
-    border-color: rgb(255 166 210 / .66);
-  }
-  .quota-panel:hover { --rim-hi: .76; }
+  .public-panel:hover, .quota-panel:hover { --rim-hi: .76; }
   .qp-action:hover { background: rgb(255 95 168 / .32); border-color: rgb(255 156 204 / .62); }
   .btn:hover { opacity: .9; }
   .btn.line:hover { background: rgb(255 255 255 / .06); opacity: 1; }
@@ -856,6 +890,24 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
           <button class="rp-btn" id="redeem-btn" type="submit">兑换</button>
         </div>
       </form>
+      <aside class="public-panel" id="public-panel" aria-labelledby="public-title">
+        <div class="public-head">
+          <strong id="public-title">公共池</strong>
+          <button type="button" id="public-toggle" aria-controls="public-form" aria-expanded="false" hidden>捐赠</button>
+        </div>
+        <div class="public-scroll" id="public-scroll">
+          <p class="public-msg" id="public-msg" role="status"></p>
+          <div id="public-list"></div>
+          <form id="public-form" class="public-form" autocomplete="off" hidden>
+            <select id="public-model" aria-label="捐赠模型和可捐次数" required></select>
+            <input id="public-note" type="text" aria-label="捐赠留言" placeholder="选填留言 · 最多 20 字，保留 24 小时">
+            <div class="public-submit">
+              <input id="public-amount" type="number" inputmode="numeric" aria-label="捐赠次数" min="1" step="1" value="1" required>
+              <button id="public-submit" type="submit">确认捐赠</button>
+            </div>
+          </form>
+        </div>
+      </aside>
     </div>
     <section class="view" id="view-draw" role="tabpanel" aria-labelledby="tab-draw" aria-roledescription="carousel">
       <!-- 底部滑块上方多奖池非线性横向滚轮，卡片由脚本按 /claim/status 返回的奖池渲染 -->
@@ -968,7 +1020,7 @@ function formatRewardSummary(pool) {
     && pool.reward_key_ttl_hours !== ''
     && Number(pool.reward_key_ttl_hours) === 0;
   const ttlHours = hasZeroTtl ? 0 : (Number(pool.reward_key_ttl_hours) || 24);
-  const ttlText = ttlHours === 0
+  const ttlText = pool.reward_quota_day ? '本额度日结束时到期' : ttlHours === 0
     ? '永久有效'
     : `有效 ${Number.isInteger(ttlHours) ? `${ttlHours}h` : `${ttlHours.toFixed(1)}h`}`;
   return `奖励：${modelText} · ${quotaText} · ${ttlText}`;
@@ -1255,6 +1307,96 @@ redeemForm.addEventListener('submit', async e => {
 });
 
 // ================= 开奖页左侧：极简个人额度分项列表 =================
+const publicPanel = $('#public-panel'), publicList = $('#public-list'), publicForm = $('#public-form');
+const publicToggle = $('#public-toggle'), publicModel = $('#public-model'), publicAmount = $('#public-amount');
+const publicNote = $('#public-note'), publicMsg = $('#public-msg'), publicSubmit = $('#public-submit');
+let poolSignature = '', donating = false;
+
+function showDonation(open) {
+  publicList.hidden = open;
+  publicForm.hidden = !open;
+  publicToggle.setAttribute('aria-expanded', String(open));
+  setText(publicToggle, open ? '取消' : '捐赠');
+  setText(publicMsg, '');
+  $('#public-scroll').scrollTop = 0;
+}
+function updateDonationLimit() {
+  const choice = appStatus.public_pool?.donatable.find(item => item.model === publicModel.value);
+  publicAmount.max = String(choice?.max || 0);
+}
+function renderPublicPool() {
+  const pool = appStatus.public_pool;
+  if (!pool) return;
+  const signature = JSON.stringify(pool);
+  if (signature === poolSignature) return;
+  poolSignature = signature;
+  const canDonate = pool.enabled && pool.donatable.length > 0;
+  publicToggle.hidden = !canDonate;
+  if (!canDonate && !publicForm.hidden) showDonation(false);
+  const selected = publicModel.value;
+  publicModel.replaceChildren(...pool.donatable.map(item =>
+    new Option(item.model + ' · 可捐 ' + item.max + ' 次', item.model)));
+  if (pool.donatable.some(item => item.model === selected)) publicModel.value = selected;
+  updateDonationLimit();
+  const fragment = document.createDocumentFragment();
+  function append(tag, style, text, parent = fragment) {
+    const node = document.createElement(tag);
+    node.className = style;
+    node.textContent = text;
+    parent.append(node);
+    return node;
+  }
+  if (!pool.enabled || !pool.models.length) {
+    append('p', 'public-empty', pool.enabled ? '暂无共享额度，欢迎捐赠。' : '公共池暂时关闭。');
+  } else {
+    for (const item of pool.models) {
+      const row = append('div', 'public-model', '');
+      append('span', '', item.model, row);
+      append('span', '', '余 ' + item.remaining + ' 次', row);
+    }
+  }
+  for (const entry of pool.donations) {
+    const row = append('p', 'public-note', '');
+    append('small', '', entry.donor + ' · ' + entry.model + ' × ' + entry.amount, row);
+    append('span', '', entry.note, row);
+  }
+  publicList.replaceChildren(fragment);
+}
+
+publicToggle.addEventListener('click', () => showDonation(publicForm.hidden));
+publicModel.addEventListener('change', updateDonationLimit);
+publicForm.addEventListener('submit', async e => {
+  e.preventDefault();
+  if (donating) return;
+  const note = publicNote.value.trim();
+  if (Array.from(note).length > 20) {
+    setText(publicMsg, '留言最多 20 字');
+    return;
+  }
+  donating = publicSubmit.disabled = publicToggle.disabled = true;
+  setText(publicMsg, '正在捐赠…');
+  try {
+    const resp = await fetch('/claim/public-pool/donate', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({ model: publicModel.value, amount: Number(publicAmount.value), note }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setText(publicMsg, typeof data.detail === 'string' ? data.detail : '捐赠失败，请核对可捐次数');
+      return;
+    }
+    publicForm.reset();
+    showDonation(false);
+    applyStatusPayload(data.status);
+    setText(publicMsg, '已捐赠，谢谢你的分享！');
+  } catch {
+    setText(publicMsg, '未能确认结果，请刷新核对额度');
+  } finally {
+    donating = publicSubmit.disabled = publicToggle.disabled = false;
+  }
+});
+
 const quotaPanel = $('#quota-panel');
 const qpUser = $('#qp-user'), qpNote = $('#qp-note'), qpGrants = $('#qp-grants'), qpAction = $('#qp-action');
 let quotaBarFills = [];
@@ -1997,6 +2139,7 @@ drawBtn.addEventListener('click', async () => {
 // ================= 状态拉取与定时倒计时触发 =================
 function applyStatusPayload(data) {
   if (!data || typeof data !== 'object') return;
+  if (data.server_now < appStatus.server_now) return;
   if (Number.isFinite(data.server_now)) {
     clockOffsetMs = data.server_now * 1000 - Date.now();
   }
@@ -2130,8 +2273,10 @@ function flushQuota() {
   if (!quotaPending) return;
   quotaPending = false;
   renderQuotaPanel();
+  renderPublicPool();
   liquidGlass.ensure(quotaPanel);
   liquidGlass.ensure(redeemPanel);
+  liquidGlass.ensure(publicPanel);
 }
 
 function flushPools() {
@@ -2140,7 +2285,7 @@ function flushPools() {
   renderPoolList();
 }
 let pan = -6.6, tilt = -3.6, zoom = .28;
-const pose = { out: 0, shift: 0, alpha: 1, keyAlpha: 1, redeemAlpha: 1, hero: 0, shade: 0, mark: 0, pill: 0 };
+const pose = { out: 0, shift: 0, alpha: 1, keyAlpha: 1, redeemAlpha: 1, publicAlpha: 1, hero: 0, shade: 0, mark: 0, pill: 0 };
 
 // 首页驻留时只预热开场会露面的卡片，每次一张，先等位移贴图后台解码完成再脉冲上屏，切页或手势接管立即暂停。
 const cardWarmup = (() => {
@@ -2164,6 +2309,7 @@ const cardWarmup = (() => {
   function nextCandidate() {
     if (quotaPanel.isConnected && !warmed.has(quotaPanel)) return quotaPanel;
     if (redeemPanel.isConnected && !warmed.has(redeemPanel)) return redeemPanel;
+    if (publicPanel.isConnected && !warmed.has(publicPanel)) return publicPanel;
     for (const { btn: el } of activeCards) {
       if (el.isConnected && !warmed.has(el)) return el;
     }
@@ -2635,6 +2781,7 @@ const poolWheel = (() => {
 
   // 滚轮与触控板双指滑动：在开奖页任意位置滚动均可顺滑驱动横向滚轮
   addEventListener('wheel', e => {
+    if (e.target.closest?.('.draw-left')) return;
     if (visible !== 'draw' || stages.draw.inert || detail.open || gesture?.axis === 'x' || e.ctrlKey) return;
     let d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
     if (!d) return;
@@ -2830,8 +2977,10 @@ function paintPanel() {
     drawView.style.transform = pose.out > 0 ? 'none' : 'translate3d(' + pose.shift + 'px,0,0)';
     const qAlpha = clamp01(pose.alpha * (1 - pose.out * .35));
     const rAlpha = clamp01(pose.redeemAlpha * (1 - pose.out * .35));
+    const pAlpha = clamp01(pose.publicAlpha * (1 - pose.out * .35));
     quotaPanel.style.opacity = qAlpha;
     redeemPanel.style.opacity = rAlpha;
+    publicPanel.style.opacity = pAlpha;
     drawLeft.style.transform = (pose.out > 0 || pose.shift)
       ? 'translate3d(' + (pose.out > 0 ? (-24 * pose.out).toFixed(2) : (pose.shift * .5).toFixed(2)) + 'px,0,0)'
       : '';
@@ -2893,6 +3042,7 @@ function takeOver() {
   } else {
     pose.alpha = Number(getComputedStyle(quotaPanel).opacity);
     pose.redeemAlpha = Number(getComputedStyle(redeemPanel).opacity);
+    pose.publicAlpha = Number(getComputedStyle(publicPanel).opacity);
   }
   stage.classList.add('taken');
   paintPanel();
@@ -2906,6 +3056,7 @@ function parkDrawStage() {
   drawLeft.style.removeProperty('transform');
   quotaPanel.style.removeProperty('opacity');
   redeemPanel.style.removeProperty('opacity');
+  publicPanel.style.removeProperty('opacity');
   resetSlots();
   poolWheel.resetParked();
   if (!gesture && !navFrame) {
@@ -2922,6 +3073,7 @@ function handOff() {
   if (leavingDraw) {
     quotaPanel.style.opacity = '0';
     redeemPanel.style.opacity = '0';
+    publicPanel.style.opacity = '0';
     drawLeft.style.transform = 'translate3d(-24px,0,0)';
   } else {
     old.setAttribute('data-parked', '');
@@ -2932,7 +3084,7 @@ function handOff() {
   }
   // 重置只发生在交接后。开奖滚轮若正在沿轨道滑出右侧，则在后台继续滑完再停放。
   pose.out = pose.shift = 0;
-  pose.alpha = pose.keyAlpha = pose.redeemAlpha = 1;
+  pose.alpha = pose.keyAlpha = pose.redeemAlpha = pose.publicAlpha = 1;
   visible = current;
   const stage = stages[visible];
   const wasRollingDraw = visible === 'draw' && !stage.hasAttribute('data-parked');
@@ -2945,6 +3097,7 @@ function handOff() {
     drawLeft.style.removeProperty('transform');
     quotaPanel.style.removeProperty('opacity');
     redeemPanel.style.removeProperty('opacity');
+    publicPanel.style.removeProperty('opacity');
   }
   if (!reduceMotion.matches && !document.hidden && !wasRollingDraw) stage.classList.add('is-entering');
   if (visible === 'draw') {
@@ -2965,7 +3118,7 @@ function finishSwitch() {
     handOff();
   } else {
     pose.out = pose.shift = 0;
-    pose.alpha = pose.keyAlpha = pose.redeemAlpha = 1;
+    pose.alpha = pose.keyAlpha = pose.redeemAlpha = pose.publicAlpha = 1;
     if (visible === 'draw') poolWheel.cancelScrub();
     paintPanel();
     stages[visible].inert = false;
@@ -3028,6 +3181,7 @@ function settle(name, dragged = false) {
         const qt = exitMs > 0 ? clamp01(elapsed / Math.max(exitMs, 150)) : 1;
         quotaPanel.style.opacity = (from.alpha * (1 - qt)).toFixed(3);
         redeemPanel.style.opacity = (from.redeemAlpha * (1 - qt)).toFixed(3);
+        publicPanel.style.opacity = (from.publicAlpha * (1 - qt)).toFixed(3);
         drawLeft.style.transform = 'translate3d(' + (-mix(from.out * 24, 24, qt)).toFixed(2) + 'px,0,0)';
         if (!poolWheel.isExiting() || (elapsed >= exitMs && activeCards.size <= 2)) {
           handOff();
@@ -3041,6 +3195,7 @@ function settle(name, dragged = false) {
         pose.alpha = from.alpha * (1 - t);
         pose.keyAlpha = from.keyAlpha * (1 - t);
         pose.redeemAlpha = from.redeemAlpha * (1 - t);
+        pose.publicAlpha = from.publicAlpha * (1 - t);
         paintPanel();
       }
     } else if (!leaving) {
@@ -3049,6 +3204,7 @@ function settle(name, dragged = false) {
       pose.alpha = clamp01(mix(from.alpha, 1, bounce));
       pose.keyAlpha = clamp01(mix(from.keyAlpha, 1, bounce));
       pose.redeemAlpha = clamp01(mix(from.redeemAlpha, 1, bounce));
+      pose.publicAlpha = clamp01(mix(from.publicAlpha, 1, bounce));
       paintPanel();
     }
     navFrame = elapsed < endMs || visible !== current ? requestAnimationFrame(step) : 0;
@@ -3086,7 +3242,7 @@ document.addEventListener('click', e => { const g = e.target.closest('[data-goto
 function beginGesture(e) {
   dragClick = null;
   if (gesture && e.pointerId !== gesture.id) { cancelGesture(); return; }
-  if (visible === 'draw' && e.target.closest('.pool-list')) return;
+  if (visible === 'draw' && e.target.closest('.pool-list, .draw-left')) return;
   const surface = e.target.closest('.screens, .dock-track');
   if (!surface || detail.open || !e.isPrimary || e.button !== 0 || e.buttons !== 1 ||
       e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
@@ -3123,6 +3279,7 @@ function dragPosition(g, x) {
   pose.alpha = mix(from.alpha, forward ? 0 : 1, t);
   pose.keyAlpha = mix(from.keyAlpha, forward ? 0 : 1, t);
   pose.redeemAlpha = mix(from.redeemAlpha, forward ? 0 : 1, t);
+  pose.publicAlpha = mix(from.publicAlpha, forward ? 0 : 1, t);
   pose.mark = mix(from.mark, end, t);
   pose.shade = mix(from.shade, end, t);
   pose.hero = mix(from.hero, end, t);
@@ -3522,7 +3679,7 @@ const liquidGlass = (() => {
       // 窗口连续缩放时，只留最近几种尺寸，仍在用的镜片由各表面持有。
       lenses.delete(key);
       lenses.set(key, lens);
-      if (lenses.size > 8) lenses.delete(lenses.keys().next().value);
+      if (lenses.size > 16) lenses.delete(lenses.keys().next().value);
       cssW = nw; cssH = nh; cssR = nr;
       installIdleMap(lens.idle.strips);
       for (const n of [filterEl, feImg]) { n.setAttribute('width', cssW); n.setAttribute('height', cssH); }
@@ -3530,7 +3687,7 @@ const liquidGlass = (() => {
       el.style.backdropFilter = bf;
       el.style.webkitBackdropFilter = bf;
       renderMap(lens.idle);
-      if (el.classList.contains('draw-card') || el === quotaPanel || el === redeemPanel) cardWarmup.invalidate(el);
+      if (el.classList.contains('draw-card') || el === quotaPanel || el === redeemPanel || el === publicPanel) cardWarmup.invalidate(el);
     }
 
     function setScale(node, scale) {

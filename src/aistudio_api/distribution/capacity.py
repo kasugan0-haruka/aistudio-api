@@ -25,7 +25,7 @@ from aistudio_api.infrastructure.config import (
     yaml_store,
 )
 
-from . import call_journal as journal, ge_channel, issuance, lottery
+from . import call_journal as journal, ge_channel, issuance, lottery, public_pool
 from .store import distribution_store as db
 
 MODELS = (
@@ -350,6 +350,7 @@ def supply(accounts, samples):
 
 
 def _obligations(now, exclude):
+    yield from public_pool.obligations(now)
     groups = {g["id"]: g for g in db.list_groups()}
     for token in db.list_unified_tokens():
         group = groups.get(token["group_id"], {})
@@ -399,6 +400,7 @@ def liabilities(model, rows, rewards):
     amounts = {
         "granted_unspent": 0,
         "permanent_unspent": 0,
+        "public_pool_unspent": 0,
         "shared_max_exposure": 0,
         "pending_lottery": 0,
         "pending_redeem": 0,
@@ -408,7 +410,7 @@ def liabilities(model, rows, rewards):
         if not amount:
             continue
         if (
-            kind.endswith("_unspent")
+            kind in ("permanent_unspent", "granted_unspent")
             and r["quota_requests"]
             and _is_multi_family_grant(r)
         ):
@@ -465,7 +467,13 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
     ge = ge_state([r for r in events if r["channel"] == "ge"], now)
     models = []
     attention = set()
-    for model in (*MODELS, "ge/*"):
+    shared_models = {
+        r["allowed_models"][0]
+        for kind, r, _ in rewards
+        if kind == "public_pool_unspent"
+        and not r["allowed_models"][0].startswith("ge/")
+    }
+    for model in (*MODELS, *sorted(shared_models.difference(MODELS)), "ge/*"):
         is_ge = model == "ge/*"
         channel = "ge" if is_ge else "pg"
         rows = [
@@ -510,7 +518,7 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
                     accounts.append(account)
                     if not account["healthy"]:
                         attention.add(aid)
-            if not accounts:
+            if not accounts and model not in shared_models:
                 continue
             s = supply(accounts, samples)
         debt = liabilities(model, rows, rewards)

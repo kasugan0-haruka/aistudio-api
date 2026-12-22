@@ -286,7 +286,10 @@ function openCalibrateModal(acc: CapacityAccountBreakdown) {
             </div>
             <p class="text-xs text-gray-500 mt-0.5">
               美国太平洋时间每日零点重置（北京时间夏季 15:00、冬季 16:00）。回答与跳过均计入配额。
-              <span v-if="geStatus?.stale" class="text-amber-700">当前为网关流水估算。</span>
+              <span
+                v-if="geStatus?.stale"
+                class="text-amber-700"
+              >当前为网关流水估算。</span>
             </p>
           </div>
         </div>
