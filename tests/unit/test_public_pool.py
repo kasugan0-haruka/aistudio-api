@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from aistudio_api.api import routes_claim, routes_distribution
 from aistudio_api.api.app import app
 from aistudio_api.api.state import runtime_state
+from aistudio_api.application import model_catalog
 from aistudio_api.distribution import (
     call_journal,
     capacity,
@@ -73,6 +74,56 @@ def gift(n=1, model=C, note=""):
 
 def claim(n=1, model=C, **kwargs):
     pool.claim(UID, pool.Claim(model=model, amount=n), **kwargs)
+
+
+@pytest.fixture()
+def helium_catalog(monkeypatch):
+    monkeypatch.setattr(
+        model_discovery,
+        "_cached_models",
+        [
+            {"id": "gemini-helium", "aliases": ["featured-helium", "omni"]},
+            {"id": "gemini-robotics-er-2-preview", "aliases": ["featured-robotics"]},
+            {"id": "omni", "aliases": ["omni-featured"]},
+        ],
+    )
+    monkeypatch.setattr(model_discovery, "_cached_by_id", {})
+    model_discovery._rebuild_model_index()
+    monkeypatch.setattr(
+        model_catalog,
+        "get_configured_model_catalog",
+        lambda: {"include_models": ["gemini-*"], "exclude_models": ["*robotics*"]},
+    )
+    monkeypatch.setattr(ge_channel, "cached_model_ids", set)
+
+
+@pytest.mark.parametrize("pattern", ["*helium*", "*"])
+def test_donatable_uses_exposed_primary_models(player, helium_catalog, pattern):
+    db.update_unified_token(player, {"quota_requests": 4, "allowed_models": [pattern]})
+    assert "featured-helium" in model_discovery.cached_model_ids()
+    assert model_discovery.canonical_model_id("omni") == "omni"  # Primary ID wins.
+    assert pool.snapshot(UID)["donatable"] == [{"model": "gemini-helium", "max": 4}]
+    assert pool._candidates(
+        [{"allowed_models": ["featured-helium"], "model_quotas": {"omni": 1}}],
+        ["featured-robotics", "gemini-robotics-er-2-preview"],
+    ) == ["gemini-helium"]
+
+
+def test_pool_alias_writes_use_primary_model(player, helium_catalog):
+    alias, model = "featured-helium", "gemini-helium"
+    db.update_unified_token(player, {"quota_requests": 2, "allowed_models": [model]})
+    gift(model=alias, note="加油")
+    pool.add(pool.Credit(model=alias, amount=2))
+    claim(3, alias)
+    assert pool.Claim(model="models/FEATURED-HELIUM-流式", amount=1).model == model
+    assert balance(model)["used"] == 3
+    assert pool.snapshot()["notes"][0]["model"] == model
+    grants = db.list_active_grants_for_user(UID)
+    assert grants and all(g["allowed_models"] == [model] for g in grants)
+    with db.connect() as conn:
+        for table in ("public_donations", "public_claims", "public_batches"):
+            rows = conn.execute(f"SELECT DISTINCT model FROM {table}")
+            assert [r[0] for r in rows] == [model]
 
 
 def test_claim_split_merge_rolling_quota_and_no_redonation(player):

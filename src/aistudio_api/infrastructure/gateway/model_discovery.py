@@ -62,6 +62,8 @@ class ModelDiscoveryService:
             clean = model_raw_id.removeprefix("models/").lower()
             if clean:
                 idx.setdefault(clean, model_info)
+        # Like ModelCatalog, give every primary ID precedence over aliases.
+        for model_info in self._cached_models:
             raw_aliases = model_info.get("aliases")
             if isinstance(raw_aliases, list):
                 for alias in raw_aliases:
@@ -305,6 +307,17 @@ class ModelDiscoveryService:
                 return model_info
         return None
 
+    def cached_models(self) -> tuple[Mapping[str, object], ...]:
+        """Return ListModels rows without fetching or expanding aliases."""
+        return tuple(self._cached_models)
+
+    def canonical_model_id(self, model_id: str) -> str:
+        """Resolve a cached alias to its primary ID, preserving upstream spelling."""
+        row = self.get_cached_model_info(model_id)
+        if row:
+            model_id = str(row.get("id") or row.get("name") or model_id)
+        return model_id.removeprefix("models/")
+
     def cached_model_ids(self) -> set[str]:
         """Return actual IDs and aliases, preserving case for suffix disambiguation."""
         names: set[str] = set()
@@ -330,9 +343,11 @@ class ModelDiscoveryService:
             model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
             if model_raw_id.removeprefix("models/").lower() == clean_target:
                 return model_info
+        for model_info in self._cached_models:
             raw_aliases = model_info.get("aliases")
             if isinstance(raw_aliases, list) and any(
-                str(a).lower() == clean_target for a in raw_aliases
+                str(a).removeprefix("models/").lower() == clean_target
+                for a in raw_aliases
             ):
                 return model_info
         return None

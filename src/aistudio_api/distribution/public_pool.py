@@ -12,6 +12,7 @@ from typing import Annotated, Literal
 from fastapi import HTTPException
 from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
+from aistudio_api.application.model_catalog import ModelCatalog
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
 from . import enforcer, ge_channel, issuance, lottery
@@ -19,7 +20,7 @@ from .store import distribution_store as db
 
 
 def _model(raw: str) -> str:
-    name = enforcer.base_model_id(raw)
+    name = model_discovery.canonical_model_id(enforcer.base_model_id(raw)).lower()
     if not re.fullmatch(
         r"(?:[a-z0-9][a-z0-9._-]{0,31}/)?[a-z0-9][a-z0-9._-]{0,126}", name
     ):
@@ -266,13 +267,13 @@ def _sources(conn, uid, now):
 def _candidates(rows, models):
     from .capacity import MODELS
 
-    names = (
-        set(MODELS)
-        | set(models)
-        | model_discovery.cached_model_ids()
-        | ge_channel.cached_model_ids()
-        | set(db.external_upstreams)
-    )
+    # Capacity defaults are only a fallback until ListModels is available.
+    discovered = model_discovery.cached_models()
+    catalog = ModelCatalog(discovered or [{"id": m} for m in MODELS])
+    pg = {enforcer.base_model_id(str(row["baseModelId"])) for row in catalog}
+    # A balance or an explicit grant must not reintroduce a hidden PG model.
+    hidden = {name.lower() for name in catalog.index} - pg
+    names = pg | set(models) | ge_channel.cached_model_ids() | set(db.external_upstreams)
     for row in rows:
         names.update([*row["allowed_models"], *row["model_quotas"]])
     result = set()
@@ -281,7 +282,7 @@ def _candidates(rows, models):
             result.add(_model(raw))
         except ValueError:
             continue  # Wildcards authorize concrete models only.
-    return sorted(result)
+    return sorted(result - hidden)
 
 
 def _funding(rows, model):
