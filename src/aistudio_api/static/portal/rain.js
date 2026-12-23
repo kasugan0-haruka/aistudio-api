@@ -94,14 +94,14 @@
       float zoneWeight = lZone * (1.0 - eyeProtect);
 
       if (d2 >= 1.2996 && zoneWeight <= 0.002) {
-        color = vec4(base.rgb, 0.0);
+        color = vec4(base.rgb, 1.0);
         return;
       }
       float rgbMax = max(base.r, max(base.g, base.b));
       vec2 rgBg = vec2(base.r - base.g, base.b - base.g);
       vec2 abProxy = vec2(0.24272 * rgBg.x + 0.06485 * rgBg.y, 0.09024 * rgBg.x - 0.30702 * rgBg.y);
       if (d2 >= 1.2996 && dot(abProxy, abProxy) < 0.00385 * (0.32 + rgbMax)) {
-        color = vec4(base.rgb, 0.0);
+        color = vec4(base.rgb, 1.0);
         return;
       }
 
@@ -119,14 +119,14 @@
           lModified = true;
         }
         if (d2 >= 1.2996) {
-          color = vec4(lModified ? linearToSrgb(max(vec3(0.0), oklabToLinear(lab))) : base.rgb, 0.0);
+          color = vec4(lModified ? linearToSrgb(max(vec3(0.0), oklabToLinear(lab))) : base.rgb, 1.0);
           return;
         }
       }
 
       float w = 1.0 - smoothstep(0.95, 1.14, d);
       if (w <= 0.001) {
-        color = vec4(lModified ? linearToSrgb(max(vec3(0.0), oklabToLinear(lab))) : base.rgb, 0.0);
+        color = vec4(lModified ? linearToSrgb(max(vec3(0.0), oklabToLinear(lab))) : base.rgb, 1.0);
         return;
       }
 
@@ -166,47 +166,41 @@
         finalLin = mix(finalLin, sparkle, catchMask * w);
       }
 
-      // Store native full-resolution emitMask in gradedHero.a so 1px specular catchlights get 0.0 pulse bleed!
-      float emitMask = detailC > 1e-4 ? clamp(chromaQ * (1.0 - catchMask) * w, 0.0, 1.0) : 0.0;
-      color = vec4(linearToSrgb(finalLin), emitMask);
+      color = vec4(linearToSrgb(finalLin), 1.0);
     }`;
 
-  // Pre-bakes the 3 Lagrange poles (polarity = +1, -1, 0) + (cos(0.6*hue), sin(0.6*hue), emitMask)
-  // into a 2x2-quadrant irisAtlas (TEXTURE4: 1024x512 on desktop, 512x256 on mobile; no mipmaps needed),
-  // eliminating 100% of Oklab / pow() / atan() / colorMathGLSL from every runtime fragment shader!
-  const irisBakeFS = `#version 300 es
+  // Pre-bakes a 16-texel mip-grid-aligned signed-delta opalescent eye sub-patch pulsedEyeTex (TEXTURE4,
+  // with full hardware mipchain). Every pulsedEye texel stores (128.0 / 255.0) + clamp(vividSrgb - c1.rgb, -127/255, 127/255):
+  // outside the iris and on catchlights/lashes (emitMask == 0), every texel is exact byte 128 across ALL mip levels
+  // (2x2 box-filter average of 128 is exact 128!), eliminating 100% of downsampled LOD bleed while keeping runtime
+  // shimmer at a single clamp(c1.rgb + irisPulse * (dPulse - 128/255), 0, 1) with 0 Oklab / 0 pow() / 0 atan()!
+  const pulsedEyeBakeFS = `#version 300 es
     precision highp float;
     precision highp sampler2D;
     uniform sampler2D hero;
     uniform sampler2D gradedHero;
     uniform vec4 assetRect;
+    uniform vec4 eyePatchRect; // xy: (ix0 / W, iy0 / H), zw: (W / pw, H / ph)
     uniform int useRightEye;
     uniform float baseLodBias;
     in vec2 texUV;
     out vec4 color;
+    const vec4 ZERO_DELTA = vec4(128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0);
     ${colorMathGLSL}
     void main() {
-      bool rightHalf = texUV.x >= 0.5;
-      bool bottomHalf = texUV.y >= 0.5;
-      vec2 localUV = fract(texUV * 2.0);
-      // Exact inverse of runtime inner [2..254]x[2..126] (or [4..508]x[4..252] at 1024x512) quadrant mapping
-      vec2 qNorm = clamp((localUV * vec2(256.0, 128.0) - 2.0) / vec2(252.0, 124.0), 0.0, 1.0);
-      vec2 rel = (qNorm - 0.5) * 2.32;
+      vec2 hUV = eyePatchRect.xy + texUV / eyePatchRect.zw;
+      vec2 worldUV = assetRect.xy + hUV * assetRect.zw;
       vec2 eyeCenter = (useRightEye != 0) ? vec2(0.6388, 0.5098) : vec2(0.3738, 0.5048);
-      vec2 worldUV = eyeCenter + rel * vec2(0.0520, 0.0740);
-      vec2 hUV = (worldUV - assetRect.xy) / assetRect.zw;
-
-      vec4 c1 = textureLod(gradedHero, hUV, 0.0);
+      vec2 rel = (worldUV - eyeCenter) / vec2(0.0520, 0.0740);
       float d2 = dot(rel, rel);
-      float neutralA = bottomHalf ? 0.0 : 0.5;
       if (d2 >= 1.2996) {
-        color = vec4(c1.rgb, neutralA);
+        color = ZERO_DELTA;
         return;
       }
       float d = sqrt(d2);
       float irisWin = 1.0 - smoothstep(0.95, 1.14, d);
       if (irisWin <= 0.002) {
-        color = vec4(c1.rgb, neutralA);
+        color = ZERO_DELTA;
         return;
       }
 
@@ -215,28 +209,36 @@
       float C = length(baseLab.yz);
       float innerIris = 1.0 - smoothstep(0.90, 1.06, d);
       float chromaQ = smoothstep(mix(0.062, 0.036, innerIris), mix(0.098, 0.068, innerIris), C);
-      float catchMask = smoothstep(0.86, 0.93, baseLab.x) * (1.0 - smoothstep(0.030, 0.058, C));
-      float emitMask = clamp(chromaQ * (1.0 - catchMask) * irisWin, 0.0, 1.0);
+      // Erode catchlight protection by 2 texels (5x5 max of catchMask) so both 1.28x 4K magnification
+      // and mip1/mip2 downsampling (e.g. 720p LOD ~ 0.73) keep all 2x2 box-filter texels at exact byte 128!
+      vec2 stepUV = 1.0 / vec2(textureSize(hero, 0));
+      float catchMax = smoothstep(0.86, 0.93, baseLab.x) * (1.0 - smoothstep(0.030, 0.058, C));
+      for (int oy = -2; oy <= 2; oy++) {
+        for (int ox = -2; ox <= 2; ox++) {
+          if (ox == 0 && oy == 0) continue;
+          vec3 nLab = linearToOklab(srgbToLinear(textureLod(hero, hUV + vec2(float(ox), float(oy)) * stepUV, baseLodBias).rgb));
+          float nC = length(nLab.yz);
+          catchMax = max(catchMax, smoothstep(0.86, 0.93, nLab.x) * (1.0 - smoothstep(0.030, 0.058, nC)));
+        }
+      }
+      float emitMask = clamp(chromaQ * (1.0 - catchMax) * irisWin, 0.0, 1.0);
+      if (emitMask <= 0.002) {
+        color = ZERO_DELTA;
+        return;
+      }
 
+      vec4 c1 = textureLod(gradedHero, hUV, 0.0);
       vec3 c1Lin = srgbToLinear(c1.rgb);
       vec3 steadyLab = linearToOklab(c1Lin);
       float detailC = length(steadyLab.yz);
-      if (detailC <= 1e-4) emitMask = 0.0;
-
-      // Bottom-right quadrant Q3 stores co-sampled resting c1.rgb + co-sampled emitMask on the atlas grid
-      if (rightHalf && bottomHalf) {
-        color = vec4(c1.rgb, emitMask);
-        return;
-      }
-      if (emitMask <= 0.002) {
-        color = vec4(c1.rgb, neutralA);
+      if (detailC <= 1e-4) {
+        color = ZERO_DELTA;
         return;
       }
 
       float V0 = clamp(max(max(c1Lin.r, c1Lin.g), c1Lin.b), 0.006, 0.965);
       float hueAngle = atan(steadyLab.z, steadyLab.y);
-      float pol = bottomHalf ? 0.0 : (rightHalf ? -1.0 : 1.0);
-      float dTheta = 0.26 * pol;
+      float dTheta = 0.24 * cos(0.6 * hueAngle - 0.55);
       float dt2 = dTheta * dTheta;
       float sn = dTheta * (1.0 - dt2 * 0.16605);
       float cs = 1.0 - dt2 * (0.5 - dt2 * 0.0415);
@@ -248,11 +250,9 @@
       float candPeak = max(1e-4, max(max(candLin.r, candLin.g), candLin.b));
       candLin *= V0 / candPeak;
 
-      vec3 poleSrgb = linearToSrgb(mix(c1Lin, candLin, 0.46 * emitMask));
-      float outA = bottomHalf
-        ? emitMask
-        : (0.5 + 0.5 * (rightHalf ? sin(0.6 * hueAngle) : cos(0.6 * hueAngle)));
-      color = vec4(poleSrgb, outA);
+      vec3 vividSrgb = linearToSrgb(mix(c1Lin, candLin, 0.46 * emitMask));
+      vec3 signedDelta = clamp(vividSrgb - c1.rgb, vec3(-127.0 / 255.0), vec3(127.0 / 255.0));
+      color = vec4(vec3(128.0 / 255.0) + signedDelta, 1.0);
     }`;
 
   const copyFS = `#version 300 es
@@ -269,6 +269,9 @@
   const buildSampleHero = forParticle => {
     const sample0 = forParticle ? 'SAMPLE_HERO0(texUV, gX, gY, sampLod)' : 'textureLod(hero, texUV, lod)';
     const sample1 = forParticle ? 'SAMPLE_HERO1(texUV, gX, gY, sampLod)' : 'textureLod(gradedHero, texUV, lod)';
+    const samplePulse = forParticle
+      ? 'textureGrad(pulsedEye, patchUV, gX * eyePatchRect.zw, gY * eyePatchRect.zw)'
+      : 'textureLod(pulsedEye, patchUV, lod)';
     const header = forParticle ? `
     #ifdef MOBILE_GPU
       #define SAMPLE_HERO0(uv, gx, gy, l) textureLod(hero, uv, l)
@@ -281,11 +284,11 @@
       ? 'mediump vec4 gradeHeroParticle(vec2 worldUV, vec2 texUV, vec2 gX, vec2 gY, float sampLod)'
       : 'mediump vec4 gradeHero(vec2 worldUV)';
     const initTexUV = forParticle ? '' : 'vec2 texUV = (worldUV - assetRect.xy) / assetRect.zw;';
-    const sharedDesktopGrade = `
+    const sharedGrade = `
       if (focus <= 0.001) return vec4((${sample0}).rgb, 1.0);
       bool fullDesktop = useRightEye != 0;
       vec2 eyeCenter = fullDesktop ? vec2(0.6388, 0.5098) : vec2(0.3738, 0.5048);
-      if (irisTrig.x <= 0.002 || focus <= 0.005) {
+      if (irisPulse <= 0.002 || focus <= 0.005) {
         if (focus >= 0.999) return vec4((${sample1}).rgb, 1.0);
         vec2 relSkip = (worldUV - eyeCenter) / vec2(0.0520, 0.0740);
         if (dot(relSkip, relSkip) >= 1.60 && worldUV.y <= 0.530 &&
@@ -295,81 +298,27 @@
         return vec4(mix((${sample0}).rgb, (${sample1}).rgb, focus), 1.0);
       }
       mediump vec4 c1 = ${sample1};
-      vec2 rel = (worldUV - eyeCenter) / vec2(0.0520, 0.0740);
-      float d2 = dot(rel, rel);
-      if (d2 >= 1.2996 || c1.a <= 0.002) {
+      vec2 patchUV = (texUV - eyePatchRect.xy) * eyePatchRect.zw;
+      if (patchUV.x <= 0.01 || patchUV.x >= 0.99 || patchUV.y <= 0.01 || patchUV.y >= 0.99) {
         return focus >= 0.999 ? vec4(c1.rgb, 1.0) : vec4(mix((${sample0}).rgb, c1.rgb, focus), 1.0);
       }
-      #ifdef MOBILE_GPU
-        mediump float cMax = max(c1.r, max(c1.g, c1.b));
-        mediump float cMin = min(c1.r, min(c1.g, c1.b));
-        mediump float liveCatch = smoothstep(0.78, 0.88, c1.r * 0.30 + c1.g * 0.59 + c1.b * 0.11)
-          * (1.0 - smoothstep(0.085, 0.175, cMax - cMin));
-        mediump float effMask = c1.a * (1.0 - liveCatch);
-        if (effMask <= 0.002) {
-          return focus >= 0.999 ? vec4(c1.rgb, 1.0) : vec4(mix((${sample0}).rgb, c1.rgb, focus), 1.0);
-        }
-      #else
-        vec4 c0Post = ${sample0};
-        mediump float effMask = min(c1.a, evalPostEmitMask(c0Post.rgb, d2));
-        if (effMask <= 0.002) {
-          return focus >= 0.999 ? vec4(c1.rgb, 1.0) : vec4(mix(c0Post.rgb, c1.rgb, focus), 1.0);
-        }
-      #endif
-      vec2 qUV = clamp(rel * (1.0 / 2.32) + 0.5, 0.0, 1.0) * vec2(252.0 / 512.0, 124.0 / 256.0) + vec2(2.0 / 512.0, 2.0 / 256.0);
-      mediump vec4 qPos = textureLod(irisAtlas, qUV, 0.0);
-      mediump vec4 qNeg = textureLod(irisAtlas, qUV + vec2(0.5, 0.0), 0.0);
-      mediump vec3 qZer = textureLod(irisAtlas, qUV + vec2(0.0, 0.5), 0.0).rgb;
-      mediump vec4 qBase = textureLod(irisAtlas, qUV + vec2(0.5, 0.5), 0.0);
-      mediump vec2 cs6 = vec2(qPos.a, qNeg.a) * 2.0 - 1.0;
-      mediump float pol = clamp(irisTrig.y * cs6.x + irisTrig.z * cs6.y, -1.0, 1.0);
-      mediump vec3 fullPulse = (0.5 * pol * (pol - 1.0)) * qNeg.rgb + (1.0 - pol * pol) * qZer + (0.5 * pol * (pol + 1.0)) * qPos.rgb;
-      mediump float maskScale = clamp(effMask / max(qBase.a, 0.02), 0.0, 1.25);
-      mediump vec3 pulsedRgb = clamp(c1.rgb + (clamp(irisTrig.x, 0.0, 1.0) * maskScale) * (fullPulse - qBase.rgb), 0.0, 1.0);
-      #ifdef MOBILE_GPU
-        return focus >= 0.999 ? vec4(pulsedRgb, 1.0) : vec4(mix((${sample0}).rgb, pulsedRgb, focus), 1.0);
-      #else
-        return focus >= 0.999 ? vec4(pulsedRgb, 1.0) : vec4(mix(c0Post.rgb, pulsedRgb, focus), 1.0);
-      #endif`;
+      mediump vec3 dPulse = (${samplePulse}).rgb - (128.0 / 255.0);
+      mediump vec3 pulsedRgb = clamp(c1.rgb + clamp(irisPulse, 0.0, 1.0) * dPulse, 0.0, 1.0);
+      return focus >= 0.999 ? vec4(pulsedRgb, 1.0) : vec4(mix((${sample0}).rgb, pulsedRgb, focus), 1.0);`;
     const body = forParticle ? `
       #ifdef MOBILE_GPU
         return vec4((focus < 0.5 ? ${sample0} : ${sample1}).rgb, 1.0);
       #else
-        ${sharedDesktopGrade}
-      #endif` : sharedDesktopGrade;
+        ${sharedGrade}
+      #endif` : sharedGrade;
     return `
     uniform sampler2D gradedHero;
-    ${forParticle ? '#ifndef MOBILE_GPU\n    uniform sampler2D irisAtlas;\n    #endif' : 'uniform sampler2D irisAtlas;'}
+    ${forParticle ? '#ifndef MOBILE_GPU\n    uniform sampler2D pulsedEye;\n    uniform vec4 eyePatchRect;\n    #endif' : 'uniform sampler2D pulsedEye;\n    uniform vec4 eyePatchRect;'}
     uniform vec4 assetRect;
     uniform int useRightEye;
     uniform mediump float focus;
-    uniform mediump vec3 irisTrig; // x: pulse amp [0..1], y: sin(seed * 1.7), z: cos(seed * 1.7)
+    uniform mediump float irisPulse;
     ${header}
-    #ifndef MOBILE_GPU
-    float evalPostEmitMask(vec3 srgb, float d2) {
-      vec3 c = clamp(srgb, 0.0, 1.0);
-      vec3 hi = ((((0.05446387 * c - 0.22567630) * c + 0.59497543) * c + 0.54649359) * c + 0.02867965) * c + 0.00106376;
-      vec3 lin = mix(c / 12.92, hi, step(vec3(0.04045), c));
-      vec3 lms = vec3(
-        0.4122214708 * lin.r + 0.5363325363 * lin.g + 0.0514459929 * lin.b,
-        0.2119034982 * lin.r + 0.6806995451 * lin.g + 0.1073969566 * lin.b,
-        0.0883024619 * lin.r + 0.2817188376 * lin.g + 0.6299787005 * lin.b
-      );
-      vec3 lms_ = pow(max(lms, vec3(1e-7)), vec3(0.3333333333));
-      float L = 0.2104542553 * lms_.x + 0.7936177850 * lms_.y - 0.0040720468 * lms_.z;
-      vec2 ab = vec2(
-        1.9779984951 * lms_.x - 2.4285922050 * lms_.y + 0.4505937099 * lms_.z,
-        0.0259040371 * lms_.x + 0.7827717662 * lms_.y - 0.8086757660 * lms_.z
-      );
-      float C = length(ab);
-      float d = sqrt(d2);
-      float irisWin = 1.0 - smoothstep(0.95, 1.14, d);
-      float innerIris = 1.0 - smoothstep(0.90, 1.06, d);
-      float chromaQ = smoothstep(mix(0.062, 0.036, innerIris), mix(0.098, 0.068, innerIris), C);
-      float catchMask = smoothstep(0.86, 0.93, L) * (1.0 - smoothstep(0.030, 0.058, C));
-      return clamp(chromaQ * (1.0 - catchMask) * irisWin, 0.0, 1.0);
-    }
-    #endif
 
     ${sig} {
       ${initTexUV}
@@ -881,9 +830,9 @@
     const textureHeight = needFboDownscale ? Math.max(2, Math.min(mobileMaxDim, Math.round(rawH * heroScale * .5) * 2)) : rawH;
     const frameInterval = Number.isFinite(maxFps) && maxFps > 0 ? 1000 / maxFps : 0;
     let bg, beads, streaks, buffer, emitter, trails, span;
-    let heroTex = null, rawHeroTex = null, gradedHeroTex = null, irisAtlasTex = null, bakedUseRight = -1;
-    const IRIS_ATLAS_W = Math.min(maxTexSize, isMobile ? 512 : 1024);
-    const IRIS_ATLAS_H = Math.min(maxTexSize, isMobile ? 256 : 512);
+    let heroTex = null, rawHeroTex = null, gradedHeroTex = null, pulsedEyeTex = null, bakedUseRight = -1;
+    let eyePatchW = 4, eyePatchH = 4;
+    const eyePatchRect = new Float32Array([0, 0, 1, 1]);
     let baseCrop = initialCrop.slice(), baseLod = 0;
     const viewCrop = new Float32Array(initialCrop);
     let camHero = Number(opts.camera?.hero) || 0;
@@ -891,11 +840,11 @@
     let camTilt = Number(opts.camera?.tilt) || 0;
     let camZoom = Number(opts.camera?.zoom) || 0;
     let camMotion = 0, camActiveUntil = 0, eyeFreezeRate = 0, eyeLag = 0, fadeElapsed = 0, viewDirty = true;
-    let lastBeadTime = -1, lastStreakTime = -1, lastStreakEpoch = -1, lastEyeLag = -1, lastDualTrail = -1, lastPulse0 = -1, lastPulse1 = -1;
+    let lastBeadTime = -1, lastStreakTime = -1, lastStreakEpoch = -1, lastEyeLag = -1, lastDualTrail = -1, lastPulse = -1;
     let focus = Math.max(0, Math.min(1, Number(opts.focus) || 0)), focusDirty = true;
     let irisActive = focus > 0.005, irisClock = 0;
     let nextBurstAt = irisActive ? (.95 + Math.random() * .4) : 0, activeBurst = null;
-    let singlesSinceDouble = 1, lastColorSign = 1;
+    let singlesSinceDouble = 1;
     let waitUntil = 0, shadersReady = false, mapsReady = false, fadeIn = false;
     const parallelCompile = gl.getExtension('KHR_parallel_shader_compile');
 
@@ -953,7 +902,8 @@
       }
       gl.uniform1i(u.hero, 0);
       if (u.gradedHero) gl.uniform1i(u.gradedHero, 3);
-      if (u.irisAtlas) gl.uniform1i(u.irisAtlas, 4);
+      if (u.pulsedEye) gl.uniform1i(u.pulsedEye, 4);
+      if (u.eyePatchRect) gl.uniform4fv(u.eyePatchRect, eyePatchRect);
       gl.uniform4fv(u.assetRect, assetRect);
       if (u.texSize) gl.uniform2f(u.texSize, textureWidth, textureHeight);
       return { p, u };
@@ -1009,14 +959,41 @@
       raw.shaders.length = 0;
     }
 
+    function computeEyePatch(useRight) {
+      const cx = useRight ? .6388 : .3738;
+      const cy = useRight ? .5098 : .5048;
+      const rx = .0520 * 1.16, ry = .0740 * 1.16;
+      const hMinX = (cx - rx - assetRect[0]) / assetRect[2];
+      const hMaxX = (cx + rx - assetRect[0]) / assetRect[2];
+      const hMinY = (cy - ry - assetRect[1]) / assetRect[3];
+      const hMaxY = (cy + ry - assetRect[1]) / assetRect[3];
+      const W = textureWidth, H = textureHeight;
+      // Align origin & dimensions to 16-texel boundaries with >=8-texel zero-delta border so mip levels 0..4
+      // share exact 2^k box-filter phase with gradedHeroTex and coarse LODs never clip or misalign!
+      const align = 16, pad = 8;
+      let ix0 = Math.max(0, Math.min(W - align, Math.floor(hMinX * W - pad) & ~(align - 1)));
+      let iy0 = Math.max(0, Math.min(H - align, Math.floor(hMinY * H - pad) & ~(align - 1)));
+      let rawW1 = Math.max(align, Math.ceil(hMaxX * W + pad) - ix0);
+      let rawH1 = Math.max(align, Math.ceil(hMaxY * H + pad) - iy0);
+      const pw = Math.min(maxTexSize, Math.min(W - ix0, (rawW1 + align - 1) & ~(align - 1)));
+      const ph = Math.min(maxTexSize, Math.min(H - iy0, (rawH1 + align - 1) & ~(align - 1)));
+      eyePatchW = Math.max(4, pw);
+      eyePatchH = Math.max(4, ph);
+      eyePatchRect[0] = ix0 / W;
+      eyePatchRect[1] = iy0 / H;
+      eyePatchRect[2] = W / eyePatchW;
+      eyePatchRect[3] = H / eyePatchH;
+    }
+
     function bakeGradedAndIris(useRight, preBake = null, preIris = null, preCopy = null) {
       const rawB = preBake || compileTransientProgram(bakeVS, bakeFS);
-      const rawI = preIris || compileTransientProgram(bakeVS, irisBakeFS);
+      const rawI = preIris || compileTransientProgram(bakeVS, pulsedEyeBakeFS);
       const needDownsample = Boolean(rawHeroTex);
       const rawC = needDownsample ? (preCopy || compileTransientProgram(bakeVS, copyFS)) : preCopy;
       const fbo = gl.createFramebuffer();
       const blendWasOn = gl.isEnabled(gl.BLEND);
       try {
+        while (gl.getError() !== gl.NO_ERROR) {}
         if (!fbo) throw Error('gradedHero FBO alloc failed');
         checkLinked(rawB);
         checkLinked(rawI);
@@ -1051,7 +1028,7 @@
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, heroTex);
 
-        // 2) Bake steady-state Page 2 gradedHero (TEXTURE3, RGBA8 with native emitMask in .a) & build mipchain
+        // 2) Bake steady-state Page 2 gradedHero (TEXTURE3, RGBA8) & build mipchain
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, null);
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
@@ -1072,29 +1049,40 @@
         gl.bindTexture(gl.TEXTURE_2D, gradedHeroTex);
         gl.generateMipmap(gl.TEXTURE_2D);
 
-        // 3) Bake 4-quadrant Lagrange irisAtlas (TEXTURE4: 1024x512 desktop / 512x256 mobile, 0 runtime Oklab!)
+        // 3) Bake 1:1 integer-texel-aligned fixed-peak opalescent eye sub-patch pulsedEyeTex (TEXTURE4) & build mipchain!
+        computeEyePatch(useRight);
         gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_2D, pulsedEyeTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, eyePatchW, eyePatchH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
         gl.bindTexture(gl.TEXTURE_2D, null);
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, irisAtlasTex, 0);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, pulsedEyeTex, 0);
         if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-          throw Error('irisAtlas bake FBO incomplete');
+          throw Error('pulsedEye bake FBO incomplete');
         }
-        gl.viewport(0, 0, IRIS_ATLAS_W, IRIS_ATLAS_H);
+        gl.viewport(0, 0, eyePatchW, eyePatchH);
         gl.useProgram(rawI.p);
         gl.uniform1i(gl.getUniformLocation(rawI.p, 'hero'), 0);
         gl.uniform1i(gl.getUniformLocation(rawI.p, 'gradedHero'), 3);
         gl.uniform4fv(gl.getUniformLocation(rawI.p, 'assetRect'), assetRect);
+        gl.uniform4fv(gl.getUniformLocation(rawI.p, 'eyePatchRect'), eyePatchRect);
         gl.uniform1i(gl.getUniformLocation(rawI.p, 'useRightEye'), useRight);
         gl.uniform1f(gl.getUniformLocation(rawI.p, 'baseLodBias'), 0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
 
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_2D, pulsedEyeTex);
+        gl.generateMipmap(gl.TEXTURE_2D);
+
+        const bakeErr = gl.getError();
+        if (bakeErr !== gl.NO_ERROR) throw Error('GL bake error ' + bakeErr);
         bakedUseRight = useRight;
       } finally {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         if (fbo) gl.deleteFramebuffer(fbo);
         gl.activeTexture(gl.TEXTURE4);
-        gl.bindTexture(gl.TEXTURE_2D, irisAtlasTex);
+        gl.bindTexture(gl.TEXTURE_2D, pulsedEyeTex);
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, gradedHeroTex);
         gl.activeTexture(gl.TEXTURE0);
@@ -1174,7 +1162,8 @@
       if (!viewDirty && !focusDirty) return;
       const viewLod = updateViewCrop();
       const useRight = computeUseRight();
-      if (gradedHeroTex && useRight !== bakedUseRight) {
+      const rebaked = Boolean(gradedHeroTex && useRight !== bakedUseRight);
+      if (rebaked) {
         bakeGradedAndIris(useRight);
       }
       for (const { p, u } of [bg, beads, streaks]) {
@@ -1183,6 +1172,9 @@
           if (u.crop) gl.uniform4fv(u.crop, viewCrop);
           gl.uniform1f(u.lod, viewLod);
           if (u.useRightEye) gl.uniform1i(u.useRightEye, useRight);
+        }
+        if (rebaked && u.eyePatchRect) {
+          gl.uniform4fv(u.eyePatchRect, eyePatchRect);
         }
         if (focusDirty && u.focus) gl.uniform1f(u.focus, focus);
       }
@@ -1244,14 +1236,12 @@
       singlesSinceDouble = isDouble ? 0 : singlesSinceDouble + 1;
       const beatDur = .072 + Math.random() * .0135; // 3/2 of (.048 ~ .057) -> 72ms ~ 85.5ms
       const echoGap = .0233 + Math.random() * .0047; // 2/3 of (.035 ~ .042) -> 23.3ms ~ 28.0ms
-      const seed = Math.random() * TAU;
       const amp = .90 + Math.random() * .14;
       return {
         start: startAt,
         isDouble,
         beatDur,
         echoGap,
-        seed,
         amp,
         duration: isDouble ? (echoGap + beatDur) : beatDur,
       };
@@ -1263,18 +1253,18 @@
     }
 
     function evalIrisPulse() {
-      if (!irisActive || focus <= .005) return [0, 0];
+      if (!irisActive || focus <= .005) return 0;
       const t = irisClock;
       if (!activeBurst && t >= nextBurstAt) {
         if (camMotion) nextBurstAt = Math.max(nextBurstAt, t + .24);
         else activeBurst = spawnIrisBurst(t);
       }
-      if (!activeBurst) return [0, 0];
+      if (!activeBurst) return 0;
       const dt = t - activeBurst.start;
       if (dt > activeBurst.duration) {
         nextBurstAt = t + nextIrisGap();
         activeBurst = null;
-        return [0, 0];
+        return 0;
       }
       let env = bellShape(dt / activeBurst.beatDur);
       if (activeBurst.isDouble) {
@@ -1284,7 +1274,7 @@
         const notch = 1 - .68 * Math.exp(-((dt - mid) * (dt - mid)) / (sig * sig));
         env = Math.max(env, b2) * notch;
       }
-      return [activeBurst.amp * env, activeBurst.seed * 1.7];
+      return Math.min(1, activeBurst.amp * env);
     }
 
     function applyFocusValue(next) {
@@ -1343,12 +1333,12 @@
       }
     }
 
-    function paintBase(pulse = evalIrisPulse(), pulseChanged = true, sinY = Math.sin(pulse[1]), cosY = Math.cos(pulse[1])) {
+    function paintBase(pulse = evalIrisPulse(), pulseChanged = true) {
       syncView();
       gl.disable(gl.BLEND);
       gl.useProgram(bg.p);
-      if (pulseChanged && bg.u.irisTrig) {
-        gl.uniform3f(bg.u.irisTrig, pulse[0], sinY, cosY);
+      if (pulseChanged && bg.u.irisPulse) {
+        gl.uniform1f(bg.u.irisPulse, pulse);
       }
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
@@ -1387,19 +1377,16 @@
         gl.bufferData(gl.ARRAY_BUFFER, emitter.data, gl.STREAM_DRAW);
       }
       const pulse = evalIrisPulse();
-      const pulseChanged = pulse[0] !== lastPulse0 || (pulse[0] > 0 && pulse[1] !== lastPulse1);
-      lastPulse0 = pulse[0];
-      lastPulse1 = pulse[1];
-      const sinY = pulseChanged && pulse[0] > 0 ? Math.sin(pulse[1]) : 0;
-      const cosY = pulseChanged && pulse[0] > 0 ? Math.cos(pulse[1]) : 1;
+      const pulseChanged = pulse !== lastPulse;
+      lastPulse = pulse;
       const dual = eyeLag > 1e-4 ? 1 : 0;
       const dualChanged = dual !== lastDualTrail;
       const lagChanged = dualChanged || Math.abs(eyeLag - lastEyeLag) >= 1e-5;
       if (lagChanged) lastEyeLag = eyeLag;
-      paintBase(pulse, pulseChanged, sinY, cosY);
+      paintBase(pulse, pulseChanged);
       gl.enable(gl.BLEND);
       gl.useProgram(beads.p);
-      if (pulseChanged && beads.u.irisTrig) gl.uniform3f(beads.u.irisTrig, pulse[0], sinY, cosY);
+      if (pulseChanged && beads.u.irisPulse) gl.uniform1f(beads.u.irisPulse, pulse);
       if (lagChanged && beads.u.eyeLag) gl.uniform1f(beads.u.eyeLag, eyeLag);
       const beadTime = t % 64;
       if (beadTime !== lastBeadTime) {
@@ -1408,7 +1395,7 @@
       }
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, emitter.count);
       gl.useProgram(streaks.p);
-      if (pulseChanged && streaks.u.irisTrig) gl.uniform3f(streaks.u.irisTrig, pulse[0], sinY, cosY);
+      if (pulseChanged && streaks.u.irisPulse) gl.uniform1f(streaks.u.irisPulse, pulse);
       if (lagChanged && streaks.u.eyeLag) gl.uniform1f(streaks.u.eyeLag, eyeLag);
       if (dualChanged) {
         lastDualTrail = dual;
@@ -1523,14 +1510,15 @@
       }
       uploadSource = null;
       gradedHeroTex = texture(3, null, gl.RGBA8, textureWidth, textureHeight, true);
-      irisAtlasTex = texture(4, null, gl.RGBA8, IRIS_ATLAS_W, IRIS_ATLAS_H, false);
+      computeEyePatch(computeUseRight());
+      pulsedEyeTex = texture(4, null, gl.RGBA8, eyePatchW, eyePatchH, true);
       const allocErr = gl.getError();
       if (allocErr !== gl.NO_ERROR) throw Error('GL texture alloc error ' + allocErr);
       const version = '#version 300 es\n' + (isMobile ? '#define MOBILE_GPU\n' : '');
       const trail = version + '#define TRAIL\n';
       // Kick off all HLSL compiles (including one-shot bakes) in parallel on ANGLE worker threads
       const rawBake = compileTransientProgram(bakeVS, bakeFS);
-      const rawIrisBake = compileTransientProgram(bakeVS, irisBakeFS);
+      const rawIrisBake = compileTransientProgram(bakeVS, pulsedEyeBakeFS);
       const rawCopy = needFboDownscale ? compileTransientProgram(bakeVS, copyFS) : null;
       cleanup.push(() => {
         releaseTransientProgram(rawBake);

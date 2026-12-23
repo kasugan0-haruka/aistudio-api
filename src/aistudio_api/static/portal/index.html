@@ -6,7 +6,7 @@
 <title>Kasugano · 公益站</title>
 <link rel="preload" href="/claim/assets/fonts/marcellus.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/claim/assets/fonts/alimama-fangyuan-nav.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/claim/rain.js?v=39" as="script">
+<link rel="preload" href="/claim/rain.js?v=40" as="script">
 <link rel="preload" href="/claim/assets/rain-drops.webp" as="fetch" type="image/webp" crossorigin media="(prefers-reduced-motion: no-preference)">
 <link rel="preload" href="/claim/assets/rain-shaft.webp" as="fetch" type="image/webp" crossorigin media="(prefers-reduced-motion: no-preference)">
 <style>
@@ -55,7 +55,7 @@
 html, body { margin: 0; min-height: 100%; overflow: hidden; }
 body { min-height: 100dvh; background: #0c0c18; }
 button { font: inherit; color: inherit; }
-:where(.copy-panel, .redeem-panel .cp-label, .rp-msg, .rp-btn, .public-panel, .draw-card, .quota-panel, .qp-action, .dock-track, .tab, .btn, .icon-btn) {
+:where(.copy-panel, .redeem-panel .cp-label, .rp-msg, .rp-btn, .public-panel, .notes-panel, .draw-card, .quota-panel, .qp-action, .dock-track, .tab, .btn, .icon-btn) {
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
@@ -89,7 +89,7 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 .ready .hero-inner { opacity: 1; }
 .ready .hero-shade { opacity: .002; }
 @media (prefers-reduced-motion: no-preference) {
-  .hero-shade, .copy-panel, .redeem-panel, .public-panel, .draw-card, .quota-panel { will-change: opacity; }
+  .hero-shade, .copy-panel, .redeem-panel, .public-panel, .notes-panel, .draw-card, .quota-panel { will-change: opacity; }
   .hero-inner, .dock-pill, .view { will-change: transform; }
   .hero-inner:has(#fx:not([hidden])) { will-change: auto; }
   .ready .hero-inner { animation: hero-in 1.3s var(--ease-hero) backwards; }
@@ -185,7 +185,7 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 .view { inline-size: min(clamp(400px, 30vw, 540px), 100%); display: grid; gap: 10px; }
 /* 仅移动容器。透明度留给玻璃表面，避免父级截断 backdrop 取样。 */
 .ready .view .rise { opacity: 1; }
-body[data-dragging] :is(.copy-panel, .redeem-panel, .public-panel, .draw-card, .quota-panel, .dock-track) { scale: 1; transition: none; }
+body[data-dragging] :is(.copy-panel, .redeem-panel, .public-panel, .notes-panel, .draw-card, .quota-panel, .dock-track) { scale: 1; transition: none; }
 
 /* 分离上浮与透明度。中途接管时，仅撤下 glass-fade，纵向弹簧自然走完。 */
 .rise { opacity: 0; }
@@ -210,7 +210,7 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .public-panel, .draw-card, .
 /* ================= 统一 Apple iOS 26 物理折射液态玻璃材质 ================= */
 /* 供底部切换条 (.dock-track)、接入胶囊 (.copy-panel)、个人额度面板 (.quota-panel)、奖池卡片 (.draw-card) 与详情弹窗 (.draw-detail) 共用：
    中心 0 模糊全透明 + 边缘曲面物理折射与微色散 + 0.85px 追光镜面高光细边 + 紧致无回弹鼠标折射流。 */
-:is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .draw-detail, .quota-panel) {
+:is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .notes-panel, .draw-card, .draw-detail, .quota-panel) {
   --mx: 28%; --my: 20%; --ang: 158deg; --glow: 0;
   --rim-hi: .62; --rim-lo: .36; --lg-tint: transparent; --lg-spot: 120px 56px;
   overflow: hidden;
@@ -225,7 +225,7 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .public-panel, .draw-card, .
     0 8px 24px -8px rgb(4 4 14 / .46),
     0 1px 2px rgb(4 4 14 / .2);
 }
-:is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .draw-detail, .quota-panel)::before {
+:is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .notes-panel, .draw-card, .draw-detail, .quota-panel)::before {
   content: ""; position: absolute; inset: 0; border-radius: inherit; padding: .85px; pointer-events: none; z-index: 2;
   background: linear-gradient(var(--ang), rgb(255 255 255 / var(--rim-hi)) 0%, rgb(255 255 255 / .13) 38%, rgb(255 255 255 / .05) 62%, rgb(206 226 255 / var(--rim-lo)) 100%);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
@@ -492,13 +492,16 @@ body[data-dragging], body[data-dragging] * {
   pointer-events: auto;
 }
 .quota-panel > * { position: relative; z-index: 1; min-inline-size: 0; }
-.draw-stage[inert] :is(.draw-left, .quota-panel, .redeem-panel, .public-panel) { pointer-events: none; }
+.draw-stage[inert] :is(.draw-left, .quota-panel, .redeem-panel, .public-panel, .notes-panel) { pointer-events: none; }
 @media (prefers-reduced-motion: no-preference) {
   .ready .draw-stage.is-entering:not(.taken) .quota-panel {
     animation: quota-in .68s var(--ease-spring) 36ms backwards, glass-fade .6s var(--ease-hero) 36ms backwards;
   }
   .ready .draw-stage.is-entering:not(.taken) .public-panel {
     animation: quota-in .68s var(--ease-spring) 128ms backwards, glass-fade .6s var(--ease-hero) 128ms backwards;
+  }
+  .ready .draw-stage.is-entering:not(.taken) .notes-panel {
+    animation: quota-in .68s var(--ease-spring) 168ms backwards, glass-fade .6s var(--ease-hero) 168ms backwards;
   }
   .ready .draw-stage.is-entering:not(.taken) .redeem-panel {
     animation: quota-in .68s var(--ease-spring) 84ms backwards, glass-fade .6s var(--ease-hero) 84ms backwards;
@@ -606,6 +609,53 @@ body[data-dragging], body[data-dragging] * {
   .draw-left > .public-panel { padding-block: 8px; }
 }
 
+/* 捐赠留言（仅桌面端）：紧接公共池下方同宽对齐，单块静止镜片承载内部无痕纵向滚动与不联通分隔线。 */
+.notes-panel {
+  position: relative; flex: none; inline-size: 100%;
+  --lg-tint: rgb(9 11 26 / .24); --lg-spot: 210px 140px;
+  border-radius: 18px; color: var(--copy-ink); text-shadow: 0 1px 4px rgb(4 4 14 / .58);
+  padding-block: 2px; pointer-events: auto;
+}
+.notes-viewport {
+  position: relative; z-index: 1;
+  padding-inline: 16px; overflow: hidden;
+  max-block-size: clamp(132px, 19dvh, 188px);
+}
+.notes-viewport[data-scrolling] {
+  -webkit-mask-image: linear-gradient(180deg, transparent, #000 8px, #000 calc(100% - 8px), transparent);
+  mask-image: linear-gradient(180deg, transparent, #000 8px, #000 calc(100% - 8px), transparent);
+}
+.notes-viewport:focus-visible { outline: 1.5px solid rgb(255 155 206 / .65); outline-offset: -2px; border-radius: 12px; }
+[data-mobile-ua] .notes-panel { display: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .notes-viewport { overflow-y: auto; scrollbar-width: none; overscroll-behavior: contain; }
+  .notes-viewport::-webkit-scrollbar { display: none; }
+}
+.notes-track { position: relative; will-change: transform; }
+.notes-viewport:not([data-scrolling]) > .notes-track { will-change: auto; }
+.note-item { padding-block: 10px; display: grid; gap: 3px; min-inline-size: 0; }
+.note-item + .note-item,
+.notes-group + .notes-group > .note-item:first-child {
+  border-block-start: 1px solid rgb(242 247 255 / .20);
+}
+.note-meta {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  font-size: 11.5px; line-height: 16px; min-inline-size: 0;
+}
+.note-author {
+  flex: 1 1 42%; font-weight: 540; color: #ffdaef;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-inline-size: 0;
+}
+.note-tag {
+  flex: 0 1 56%; max-inline-size: 56%; overflow: hidden; text-overflow: ellipsis;
+  font-size: 11px; color: rgb(222 239 255 / .78);
+  font-variant-numeric: tabular-nums; white-space: nowrap; text-align: end;
+}
+.note-text {
+  margin: 0; font-size: 12.5px; line-height: 1.48; color: rgb(242 245 255 / .94);
+  overflow-wrap: anywhere;
+}
+
 /* ================= 开奖入口（底部滑块上方 · 中密边疏非线性横向滚轮） ================= */
 #view-draw {
   --card-w: clamp(236px, 13.6vw, 262px);
@@ -651,31 +701,9 @@ body[data-dragging], body[data-dragging] * {
   grid-template-rows: auto 1fr auto auto;
 }
 .pool-list[data-wheel-dragging] .draw-card { cursor: grabbing; }
-.draw-card[data-offscreen], .note-card[data-offscreen] {
+.draw-card[data-offscreen] {
   backdrop-filter: none !important; -webkit-backdrop-filter: none !important; will-change: auto;
   pointer-events: none; opacity: 0 !important;
-}
-/* 每个槽位尺寸相同，轨道不裁切玻璃的背景采样。 */
-.note-rail {
-  --note-w: clamp(276px, 16vw, 304px); --note-h: 44px;
-  position: absolute; inset-inline: 0; inset-block-end: max(10px, env(safe-area-inset-bottom));
-  block-size: var(--note-h); pointer-events: none; user-select: none;
-}
-.note-track { list-style: none; margin: 0; padding: 0; }
-.note-track > li {
-  position: absolute; inset-block-start: 0; inset-inline-start: 50%; margin-inline-start: calc(var(--note-w) * -.5);
-  inline-size: var(--note-w); block-size: var(--note-h); visibility: hidden;
-}
-.note-track > li[data-active] { visibility: inherit; will-change: transform; }
-.note-card {
-  --lg-tint: rgb(9 11 26 / .30); position: relative; inline-size: 100%; block-size: 100%;
-  border-radius: 14px; padding-inline: 12px; display: grid; align-content: center; gap: 1px;
-  grid-template-columns: minmax(0, 1fr); white-space: nowrap; text-shadow: 0 1px 4px #06081f;
-  font-size: 12.5px; line-height: 17px; color: white; letter-spacing: 0;
-}
-.note-card small { color: #ffdaef; font-size: 10.5px; line-height: 13px; overflow: hidden; text-overflow: ellipsis; }
-@media (prefers-reduced-motion: no-preference) {
-  .ready .draw-stage.is-entering:not(.taken) .note-card { animation: glass-fade .6s var(--ease-hero) 128ms backwards; }
 }
 .draw-card[data-focal] {
   --rim-hi: .78;
@@ -803,7 +831,7 @@ body[data-dragging], body[data-dragging] * {
   .icon-btn:hover { color: var(--ink); background: rgb(255 255 255 / .08); }
   .copy-panel:hover { color: #fff; --rim-hi: .78; }
   .redeem-panel:hover { --rim-hi: .76; }
-  .public-panel:hover, .quota-panel:hover { --rim-hi: .76; }
+  .public-panel:hover, .notes-panel:hover, .quota-panel:hover { --rim-hi: .76; }
   .qp-action:hover { background: rgb(255 95 168 / .32); border-color: rgb(255 156 204 / .62); }
   .btn:hover { opacity: .9; }
   .btn.line:hover { background: rgb(255 255 255 / .06); opacity: 1; }
@@ -833,11 +861,6 @@ body[data-dragging], body[data-dragging] * {
     --draw-bottom: var(--panel-bottom);
     --card-h: 148px;
   }
-  .note-rail {
-    --note-h: 38px;
-    inset-block-end: calc(var(--dock-bottom) + var(--dock-height) + 8px);
-  }
-  .draw-stage[data-has-notes] { --draw-bottom: calc(var(--panel-bottom) + 46px); }
   .draw-left {
     inset-inline-start: max(16px, env(safe-area-inset-left));
     inset-block-start: var(--stage-top);
@@ -894,7 +917,7 @@ body[data-dragging], body[data-dragging] * {
   .draw-desc { -webkit-line-clamp: 1; line-clamp: 1; }
   .count { margin-top: 4px; font-size: 28px; }
 }
-/* 移动端与触屏合成器减负：保留清澈透底玻璃与高光细边，消除实时雨景上的逐帧 Tile-Resolve、双层蒙版与开场全屏模糊离屏缓冲。 */
+/* 移动端与触屏合成器减负：保留液态玻璃折射与 0.85px 镜面高光细边，彻底关闭留言面板与开场全屏重模糊。 */
 @keyframes hero-in-lite {
   from { opacity: 0; scale: var(--intro-scale, 1.05); }
   to   { opacity: 1; scale: 1; }
@@ -904,6 +927,7 @@ body[data-dragging], body[data-dragging] * {
   to   { opacity: 1; translate: 0 0; }
 }
 @media (max-width: 1024px), (pointer: coarse), (hover: none) {
+  .notes-panel { display: none !important; }
   .stage { overflow-y: hidden; }
   :where(.screens, .screens *, .dock-track, .dock-track *) { touch-action: pinch-zoom; }
   :where(.qp-grants, .qp-grants *, .public-scroll, .public-scroll *, .draw-detail, .draw-detail *) { touch-action: pan-y pinch-zoom; }
@@ -912,50 +936,20 @@ body[data-dragging], body[data-dragging] * {
     background: linear-gradient(0deg, rgb(5 6 15 / .72) 0%, rgb(5 6 15 / .42) 25%, rgb(5 6 15 / .12) 42%, transparent 56%);
   }
   .cp-label, .cp-value, .cp-state, .rp-msg { -webkit-text-stroke: 0; }
-  .wordmark, .copy-panel, .redeem-panel, .public-panel, .quota-panel, .draw-card, .note-card,
+  .wordmark, .copy-panel, .redeem-panel, .public-panel, .quota-panel, .draw-card,
   .cp-label, .cp-value, .cp-state, .rp-msg, .rp-input, .rp-btn, .tab, .tab > [aria-hidden] {
     text-shadow: 0 1px 2px rgb(4 4 14 / .66);
   }
   .line-bar > i, .dock-pill { box-shadow: none; }
-  .pool-list > li:not([data-active]), .note-track > li:not([data-active]) { visibility: hidden; }
-  .pool-list > li[data-active], .note-track > li[data-active] { visibility: inherit; will-change: transform, opacity; }
-  .draw-card[data-offscreen], .note-card[data-offscreen] { opacity: 1 !important; }
-  :is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .draw-detail, .quota-panel)::before {
-    content: none;
-  }
-  :is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .quota-panel) {
-    --mob-rim: .2;
-    --lg-fill: rgb(10 12 28 / .24);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background: linear-gradient(165deg, rgb(34 40 68 / .34) 0%, var(--lg-fill) 54%, rgb(14 18 38 / .3) 100%);
-    box-shadow:
-      inset 0 0 0 1px rgb(255 255 255 / var(--mob-rim)),
-      inset 0 1px 0 rgb(255 255 255 / .34);
-  }
-  .copy-panel { --lg-fill: rgb(8 10 24 / .22); }
-  .dock-track { --lg-fill: rgb(10 12 28 / .28); }
-  .redeem-panel { --lg-fill: rgb(9 11 26 / .28); }
-  .quota-panel, .public-panel { --lg-fill: rgb(9 11 26 / .3); }
-  .note-card { --lg-fill: rgb(9 11 26 / .34); }
-  .draw-detail {
-    backdrop-filter: blur(8px) saturate(1.1);
-    -webkit-backdrop-filter: blur(8px) saturate(1.1);
-    box-shadow:
-      inset 0 0 0 1px rgb(255 255 255 / .22),
-      inset 0 1px 0 rgb(255 255 255 / .36);
-  }
-  :is(.draw-card[data-focal], .copy-panel[data-copied], .redeem-panel:focus-within, .public-panel:focus-within, .redeem-panel[data-ok], .redeem-panel[data-err], .dock-track:active, .copy-panel:active, .draw-card:active) {
-    --mob-rim: .36;
-  }
+  .pool-list > li:not([data-active]) { visibility: hidden; }
+  .pool-list > li[data-active] { visibility: inherit; will-change: transform; }
 }
 @media (prefers-reduced-motion: no-preference) and (max-width: 1024px),
        (prefers-reduced-motion: no-preference) and (pointer: coarse),
        (prefers-reduced-motion: no-preference) and (hover: none) {
   .ready .hero-inner { animation-name: hero-in-lite; }
   .ready .wordmark span { animation-name: mark-in-lite; }
-  .ready .draw-stage.is-entering:not(.taken) .note-card { animation: none; }
-  :is(.wordmark, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .quota-panel) { will-change: auto; }
+  :is(.wordmark, .copy-panel, .redeem-panel, .public-panel, .draw-card, .quota-panel) { will-change: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
   .hero-inner { transform: none !important; }
@@ -1047,15 +1041,17 @@ body[data-dragging], body[data-dragging] * {
           </form>
         </div>
       </aside>
+      <aside class="notes-panel" id="notes-panel" aria-label="捐赠留言" hidden>
+        <div class="notes-viewport" id="notes-viewport">
+          <div class="notes-track" id="notes-track"></div>
+        </div>
+      </aside>
     </div>
     <section class="view" id="view-draw" role="tabpanel" aria-labelledby="tab-draw" aria-roledescription="carousel">
       <!-- 底部滑块上方多奖池非线性横向滚轮，卡片由脚本按 /claim/status 返回的奖池渲染 -->
       <ul class="pool-list" id="pool-list" aria-label="奖池横向滚轮"></ul>
       <p class="sr-only" id="wheel-status" role="status" aria-live="polite"></p>
     </section>
-    <div class="note-rail" id="note-rail" aria-label="社区捐赠寄语" hidden>
-      <ul class="note-track" id="note-track"></ul>
-    </div>
   </div>
 </main>
 
@@ -1090,7 +1086,7 @@ body[data-dragging], body[data-dragging] * {
 </nav>
 
 
-<script src="/claim/rain.js?v=39"></script>
+<script src="/claim/rain.js?v=40"></script>
 <script defer fetchpriority="low" src="/claim/probe.js?v=7"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
@@ -1100,6 +1096,7 @@ const mobileComposite = matchMedia('(max-width: 1024px), (pointer: coarse), (hov
 const portraitMedia = matchMedia('(max-aspect-ratio: 4/5)');
 const mobileUA = Boolean(navigator.userAgentData?.mobile) || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 const isMobileDevice = () => mobileComposite.matches || mobileUA;
+if (mobileUA) document.documentElement.setAttribute('data-mobile-ua', '');
 
 let appStatus = {
   oauth_configured: true,
@@ -2524,13 +2521,13 @@ function cancelNav() {
   navFrame = 0;
 }
 
-// 单时钟：切页、开奖滚轮与寄语轨道在同一回调里按同一 now 写完 DOM，rain.js 随后用这一帧的相机画 WebGL。
+// 单时钟：切页、开奖滚轮与左侧留言滚动在同一回调里按同一 now 写完 DOM，rain.js 随后用这一帧的相机画 WebGL。
 function runBeforeRainFrame(now) {
   frameNow = now;
   try {
     runNav(now);
     poolWheel.pump(now);
-    noteRail.pump(now);
+    notesFeed.pump(now);
     if (countFrame === -1 && now !== countDue) stepCounts(now);
   } finally {
     frameNow = -1;
@@ -2559,10 +2556,11 @@ function flushQuota() {
   quotaPending = false;
   renderQuotaPanel();
   renderPublicPool();
-  noteRail.update(appStatus.public_pool?.notes || []);
+  notesFeed.update(appStatus.public_pool?.notes || []);
   liquidGlass.ensure(quotaPanel);
   liquidGlass.ensure(redeemPanel);
   liquidGlass.ensure(publicPanel);
+  if (!notesPanel.hidden) liquidGlass.ensure(notesPanel);
 }
 
 function flushPools() {
@@ -2579,6 +2577,7 @@ const cardWarmup = (() => {
   let pulse = null, decodingEl = null, frame = 0, remaining = 0, warmupGen = 0;
 
   function pause() {
+    warmupGen++;
     cancelAnimationFrame(frame);
     frame = 0;
     decodingEl = null;
@@ -2596,6 +2595,7 @@ const cardWarmup = (() => {
     if (quotaPanel.isConnected && !warmed.has(quotaPanel)) return quotaPanel;
     if (redeemPanel.isConnected && !warmed.has(redeemPanel)) return redeemPanel;
     if (publicPanel.isConnected && !warmed.has(publicPanel)) return publicPanel;
+    if (!notesPanel.hidden && !isMobileDevice() && notesPanel.isConnected && !warmed.has(notesPanel)) return notesPanel;
     for (const { btn: el } of activeCards) {
       if (el.isConnected && !warmed.has(el)) return el;
     }
@@ -2632,7 +2632,7 @@ const cardWarmup = (() => {
         const prepareIdle = cb => window.requestIdleCallback ? requestIdleCallback(cb, { timeout: 180 }) : setTimeout(cb, 16);
         prepareIdle(() => {
           if (decodingEl !== candidate || decodeGen !== warmupGen || animatingView() || document.hidden || !stages.draw.hasAttribute('data-parked')) {
-            if (decodingEl === candidate) decodingEl = null;
+            if (decodingEl === candidate && decodeGen === warmupGen) decodingEl = null;
             return;
           }
           const dec = liquidGlass.prepareSurface(candidate);
@@ -2664,14 +2664,19 @@ const cardWarmup = (() => {
         setData(pulse, 'warming', undefined);
         pulse = null;
       }
-      if (decodingEl === card.btn) decodingEl = null;
+      if (decodingEl === card.btn) {
+        warmupGen++;
+        decodingEl = null;
+      }
     },
     invalidate(el) {
-      warmupGen++;
       warmed.delete(el);
       decodedSet.delete(el);
       if (el === pulse) remaining = 2;
-      if (el === decodingEl) decodingEl = null;
+      if (el === decodingEl) {
+        warmupGen++;
+        decodingEl = null;
+      }
       schedule();
     },
   };
@@ -2682,7 +2687,7 @@ const cardWarmup = (() => {
 // 1. 空间密度：中心 (u = 0) 导数 dX/du 最小，首张卡片停在底部滑块正上方中央，中心邻近保持约 41px 舒展呼吸间距，向两侧渐次拉开至稀疏；
 // 2. 速度梯度：滚动时屏幕速度 |dX/dt| = (dX/du) * |ds/dt|，越靠近两侧边缘的卡片滑动速度自然越快，滑入中心时柔和减速驻留；
 // 3. 入场编舞：切入开奖页时所有卡片从画面右侧视口外按 68ms 梯次依次滑入，采用快起柔收的现代混合弹簧曲线轻盈落位，中途随时可滚轮或拖拽无缝接管。
-// 两条轨道共用同一条单调水平曲线，中心慢、边缘快。
+// 单调水平曲线，中心慢、边缘快。
 function wheelX(u, w) {
   const u2 = u * u;
   const su = Math.sqrt(u2 + .16) - .4;
@@ -2693,10 +2698,28 @@ function edgeFade(x, halfVw) {
   return 1 - .58 * clamp01((Math.abs(x) - halfVw * .72) / Math.max(120, halfVw * .32));
 }
 
-const noteRail = (() => {
-  const rail = $('#note-rail'), track = $('#note-track'), slots = [];
-  let notes = [], pos = 0, stride = 1, raf = 0, last = 0, lastNoteNow = -1, due = -1, alpha = 1;
-  let noteW = 0, halfVw = 0, layoutKnown = false, lastVw = window.innerWidth || 0;
+const notesPanel = $('#notes-panel');
+const shortModelName = raw => {
+  if (!raw) return '';
+  const id = baseModelId(raw).replace(/^(?:[a-z0-9._-]+\/)+/, '');
+  if (!id) return '';
+  const code = id.match(/^gemini-(?:\d+(?:\.\d+)?-)?(carbon|neon|hydrogen|helium|argon|krypton|xenon|radon|orchestrator)\b/);
+  if (code) return code[1];
+  return id
+    .replace(/^(?:gemini|claude|deepseek)-/, '')
+    .replace(/-(?:preview|latest|exp)(?:-[a-z0-9.-]+)?$/, '')
+    .replace(/-\d{8}$/, '');
+};
+
+// 桌面端左侧捐赠留言：单块静止液态玻璃镜片，内部超高等高克隆无痕循环；移动端彻底关闭零开销。
+const notesFeed = (() => {
+  const viewport = $('#notes-viewport'), track = $('#notes-track');
+  let rawNotes = [], signature = '';
+  let groupA = null, groupB = null, pendingResume = null;
+  let viewportH = 0, groupAH = 0, cycleHeight = 0;
+  let y = 0, appliedTransform = '', scrolling = false;
+  let raf = 0, last = 0, lastNoteNow = -1, due = -1;
+  let hovered = false, focused = false;
 
   function runNoteFrame(now) {
     const prev = frameNow;
@@ -2715,166 +2738,241 @@ const noteRail = (() => {
   function unschedule() {
     if (raf > 0) cancelAnimationFrame(raf);
     raf = 0;
+    last = 0;
+    lastNoteNow = -1;
   }
   function rehome() {
     if (raf === -1) raf = requestAnimationFrame(runNoteFrame);
   }
-  function measure() {
-    if (!slots.length) return;
-    const w = slots[0].li.offsetWidth;
-    const rw = rail.offsetWidth;
-    if (w > 40 && rw > 40) {
-      noteW = w;
-      halfVw = rw / 2;
-      layoutKnown = true;
+  function resetOffset() {
+    y = 0;
+    if (appliedTransform) {
+      appliedTransform = '';
+      track.style.removeProperty('transform');
+    }
+  }
+  function removeClone() {
+    if (!groupB) return;
+    ro.unobserve(groupB);
+    groupB.remove();
+    groupB = null;
+    cycleHeight = 0;
+  }
+  function clearDom() {
+    unschedule();
+    removeClone();
+    if (groupA) {
+      ro.unobserve(groupA);
+      groupA = null;
+    }
+    groupAH = 0;
+    scrolling = false;
+    viewport.removeAttribute('data-scrolling');
+    resetOffset();
+    track.replaceChildren();
+  }
+  function buildGroup(items) {
+    const box = document.createElement('div');
+    box.className = 'notes-group';
+    for (const entry of items) {
+      const row = document.createElement('div');
+      row.className = 'note-item';
+      if (entry.id !== undefined && entry.id !== null) row.dataset.noteId = String(entry.id);
+      const meta = document.createElement('div');
+      meta.className = 'note-meta';
+      const author = document.createElement('span');
+      author.className = 'note-author';
+      author.textContent = entry.author || '';
+      meta.append(author);
+      const shortModel = entry.model ? shortModelName(entry.model) : '';
+      if (shortModel) {
+        const tag = document.createElement('span');
+        tag.className = 'note-tag';
+        tag.textContent = entry.amount ? `${shortModel} × ${entry.amount}` : shortModel;
+        meta.append(tag);
+      }
+      const text = document.createElement('p');
+      text.className = 'note-text';
+      text.textContent = entry.content || '';
+      row.append(meta, text);
+      box.append(row);
+    }
+    return box;
+  }
+
+  function applyY() {
+    const nextTransform = y > 0 ? `translate3d(0,${(-y).toFixed(2)}px,0)` : '';
+    if (appliedTransform !== nextTransform) {
+      appliedTransform = nextTransform;
+      if (nextTransform) track.style.transform = nextTransform;
+      else track.style.removeProperty('transform');
+    }
+  }
+
+  function shouldRun() {
+    return !notesPanel.hidden && !isMobileDevice() && !reduceMotion.matches &&
+      !document.hidden && visible === 'draw' && !stages.draw.hasAttribute('data-parked') &&
+      scrolling && cycleHeight > 0 && !hovered && !focused;
+  }
+
+  function syncOverflow() {
+    if (notesPanel.hidden || isMobileDevice() || !groupA) {
+      pendingResume = null;
+      removeClone();
+      scrolling = false;
+      viewport.removeAttribute('data-scrolling');
+      if (viewport.hasAttribute('tabindex')) viewport.removeAttribute('tabindex');
+      resetOffset();
+      unschedule();
+      return;
+    }
+    const measured = viewportH > 0 && groupAH > 0;
+    const overflows = measured && groupAH > viewportH + 1.5;
+    if (reduceMotion.matches && overflows) viewport.tabIndex = 0;
+    else if (viewport.hasAttribute('tabindex')) viewport.removeAttribute('tabindex');
+    const wantScroll = !reduceMotion.matches && overflows;
+    if (wantScroll) {
+      if (!groupB) {
+        groupB = groupA.cloneNode(true);
+        groupB.setAttribute('aria-hidden', 'true');
+        track.append(groupB);
+        cycleHeight ||= groupAH + 1;
+        ro.observe(groupB, { box: 'border-box' });
+      }
+      scrolling = true;
+      viewport.setAttribute('data-scrolling', '');
+      const cap = Math.max(1, cycleHeight || (groupAH + 1));
+      if (pendingResume && measured) {
+        const match = pendingResume.id
+          ? [...groupA.children].find(el => el.dataset.noteId === pendingResume.id)
+          : null;
+        y = match ? (match.offsetTop + Math.min(pendingResume.offset, Math.max(0, match.offsetHeight - 1))) : (pendingResume.rawY || 0);
+        pendingResume = null;
+        if (y >= cap) y %= cap;
+        applyY();
+      } else if (cycleHeight > 0 && y >= cycleHeight) {
+        y %= cycleHeight;
+        applyY();
+      }
     } else {
-      const cssW = parseFloat(getComputedStyle(rail).getPropertyValue('--note-w'));
-      if (cssW > 40) noteW = cssW;
-      halfVw = (window.innerWidth || document.documentElement.clientWidth || 1440) / 2;
+      if (measured && reduceMotion.matches && overflows && pendingResume) {
+        const match = pendingResume.id
+          ? [...groupA.children].find(el => el.dataset.noteId === pendingResume.id)
+          : null;
+        viewport.scrollTop = match
+          ? (match.offsetTop + Math.min(pendingResume.offset, Math.max(0, match.offsetHeight - 1)))
+          : (pendingResume.rawY || 0);
+        pendingResume = null;
+      } else if (measured && !overflows) {
+        pendingResume = null;
+      }
+      removeClone();
+      scrolling = false;
+      viewport.removeAttribute('data-scrolling');
+      resetOffset();
     }
+    sync();
   }
 
-  // 只在第一次收到寄语时分配。整圈滚过后复用原槽位、SVG filter 和同尺寸静态镜片。
-  function allocate() {
-    for (let i = 0; i < 10; i++) {
-      const li = document.createElement('li'), card = document.createElement('div');
-      const by = document.createElement('small'), text = document.createElement('span');
-      card.className = 'note-card';
-      card.setAttribute('data-offscreen', '');
-      card.append(by, text);
-      li.append(card);
-      track.append(li);
-      slots.push({ li, card, by, text, active: false, entry: null });
-      liquidGlass.ensure(card);
+  const ro = new ResizeObserver(entries => {
+    for (const entry of entries) {
+      const block = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+      if (entry.target === viewport) viewportH = entry.contentBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+      else if (entry.target === groupA) groupAH = block;
+      else if (entry.target === groupB) cycleHeight = block;
     }
-    layoutKnown = false;
-  }
-
-  function show(slot, active) {
-    if (active === slot.active) return;
-    slot.active = active;
-    slot.li.toggleAttribute('data-active', active);
-    slot.card.toggleAttribute('data-offscreen', !active);
-    if (!active) {
-      slot.li.style.removeProperty('transform');
-      slot.li.style.removeProperty('opacity');
-      slot.card.style.removeProperty('opacity');
-      slot.transform = '';
-      slot.opacity = -1;
-    }
-  }
-
-  function paint() {
-    const still = reduceMotion.matches;
-    const compositeLi = mobileComposite.matches;
-    const q = compositeLi ? 50 : 1000;
-    const first = Math.floor(pos / stride) - slots.length / 2 + 1;
-    for (let i = first; i < first + slots.length; i++) {
-      const slot = slots[(i % slots.length + slots.length) % slots.length];
-      const u = i * stride - pos;
-      const x = wheelX(u, noteW);
-      const scale = 1 - .085 * Math.tanh(.28 * u * u);
-      const active = still ? i === 0 : Math.abs(x) <= halfVw + noteW * .5 * scale + 12;
-      show(slot, active);
-      if (!active) continue;
-      const entry = notes[(i % notes.length + notes.length) % notes.length];
-      if (slot.entry !== entry) {
-        slot.entry = entry;
-        const tag = entry.model ? ' · ' + entry.model + (entry.amount ? ' × ' + entry.amount : '') : '';
-        setText(slot.by, entry.author + tag);
-        setText(slot.text, entry.content);
-      }
-      const transform = `translate3d(${x.toFixed(2)}px,0,0) scale(${scale.toFixed(4)})`;
-      if (slot.transform !== transform) {
-        slot.transform = transform;
-        slot.li.style.transform = transform;
-      }
-      const opacity = Math.round(clamp01(alpha * edgeFade(x, halfVw)) * q) / q;
-      if (slot.opacity !== opacity) {
-        slot.opacity = opacity;
-        if (compositeLi) {
-          if (slot.card.style.opacity) slot.card.style.removeProperty('opacity');
-          slot.li.style.opacity = opacity;
-        } else {
-          if (slot.li.style.opacity) slot.li.style.removeProperty('opacity');
-          slot.card.style.opacity = opacity;
-        }
-      }
-    }
-  }
+    syncOverflow();
+  });
+  ro.observe(viewport, { box: 'border-box' });
 
   function frame(now) {
     raf = 0;
+    if (!shouldRun()) {
+      last = 0;
+      lastNoteNow = -1;
+      return;
+    }
     if (now === lastNoteNow) {
       schedule();
       return;
     }
     lastNoteNow = now;
-    if (mobileComposite.matches && (gesture || navFrame || poolWheel.isMoving())) {
-      last = 0;
-      schedule();
-      return;
-    }
-    const dt = last ? Math.min(.12, Math.max(0, (now - last) / 1000)) : 0;
+    const dt = last ? Math.min(.1, Math.max(0, (now - last) / 1000)) : 0;
     last = now;
-    if (dt > 0) {
-      pos += .22 * dt;
-      paint();
+    if (dt > 0 && cycleHeight > 0) {
+      y += 15 * dt;
+      if (y >= cycleHeight) y %= cycleHeight;
+      applyY();
     }
     schedule();
   }
 
   function sync() {
-    const paused = rail.hidden || document.hidden || stages.draw.hasAttribute('data-parked') || visible !== 'draw';
-    if (paused || reduceMotion.matches) {
+    if (!shouldRun()) {
       unschedule();
-      last = 0;
-      lastNoteNow = -1;
-    }
-    if (paused) {
-      for (const slot of slots) show(slot, false);
       return;
     }
-    if (!layoutKnown || !noteW || !halfVw) measure();
-    if (reduceMotion.matches) pos = 0;
-    paint();
-    if (!raf && !reduceMotion.matches) schedule();
+    schedule();
   }
-  addEventListener('resize', () => {
-    if (window.innerWidth !== lastVw) {
-      lastVw = window.innerWidth;
-      layoutKnown = false;
+
+  function render() {
+    const mobileOff = isMobileDevice();
+    if (mobileOff || !rawNotes.length) {
+      notesPanel.hidden = true;
+      pendingResume = null;
+      signature = mobileOff ? 'm' : '0';
+      clearDom();
+      return;
     }
+    const nextSig = JSON.stringify(rawNotes);
+    const wasHidden = notesPanel.hidden;
+    notesPanel.hidden = false;
+    if (wasHidden) liquidGlass.ensure(notesPanel);
+    if (nextSig === signature && groupA) {
+      syncOverflow();
+      return;
+    }
+    let resume = pendingResume;
+    const activeOffset = (groupA && scrolling && y > 0)
+      ? y
+      : (groupA && reduceMotion.matches && viewport.scrollTop > 0 ? viewport.scrollTop : 0);
+    if (!resume && activeOffset > 0) {
+      for (const child of groupA.children) {
+        const top = child.offsetTop, h = child.offsetHeight;
+        if (h > 0 && activeOffset < top + h) {
+          resume = { id: child.dataset.noteId || '', offset: Math.max(0, activeOffset - top), rawY: activeOffset };
+          break;
+        }
+      }
+      if (!resume) resume = { id: '', offset: 0, rawY: activeOffset };
+    }
+    signature = nextSig;
+    clearDom();
+    pendingResume = resume;
+    groupA = buildGroup(rawNotes);
+    track.append(groupA);
+    ro.observe(groupA, { box: 'border-box' });
+    if (stages.draw.hasAttribute('data-parked')) cardWarmup.observe();
     sync();
+  }
+
+  notesPanel.addEventListener('pointerenter', () => { hovered = true; sync(); });
+  notesPanel.addEventListener('pointerleave', () => { hovered = false; sync(); });
+  notesPanel.addEventListener('focusin', () => { focused = true; sync(); });
+  notesPanel.addEventListener('focusout', e => {
+    if (!notesPanel.contains(e.relatedTarget)) { focused = false; sync(); }
   });
-  new ResizeObserver(() => { if (!rail.hidden && slots.length) measure(); }).observe(rail);
-  mobileComposite.addEventListener('change', () => {
-    for (const slot of slots) {
-      slot.li.style.removeProperty('opacity');
-      slot.card.style.removeProperty('opacity');
-      slot.opacity = -1;
-    }
-    if (!rail.hidden && !document.hidden && !stages.draw.hasAttribute('data-parked') && visible === 'draw') paint();
-  });
+  mobileComposite.addEventListener('change', render);
+  reduceMotion.addEventListener('change', syncOverflow);
   document.addEventListener('visibilitychange', sync);
-  reduceMotion.addEventListener('change', sync);
+
   return {
     sync, rehome,
+    resetHover() { hovered = false; focused = false; },
     pump(now) { if (raf === -1 && now !== due) frame(now); },
-    fade(value) {
-      if (Math.abs(alpha - value) < 1e-4) return;
-      alpha = value;
-      if (!rail.hidden && !document.hidden && visible === 'draw' && (!raf || (mobileComposite.matches && (gesture || navFrame || poolWheel.isMoving())))) paint();
-    },
     update(items) {
-      notes = items;
-      const wasHidden = rail.hidden;
-      rail.hidden = !notes.length;
-      if (wasHidden && !rail.hidden) layoutKnown = false;
-      stages.draw.toggleAttribute('data-has-notes', !rail.hidden);
-      if (!rail.hidden && !slots.length) allocate();
-      stride = notes.length === 1 ? 3 : notes.length === 2 ? 2 : 1;
-      sync();
+      rawNotes = Array.isArray(items) ? items : [];
+      render();
     },
   };
 })();
@@ -3040,7 +3138,6 @@ const poolWheel = (() => {
     liquidGlass.parkSurface?.(card.btn);
     card.li.removeAttribute('data-active');
     card.li.style.removeProperty('transform');
-    card.li.style.removeProperty('opacity');
     card.btn.style.removeProperty('opacity');
     card.transform = '';
     card.alpha = -1;
@@ -3098,19 +3195,11 @@ const poolWheel = (() => {
         card.focal = focal;
         card.btn.toggleAttribute('data-focal', focal);
       }
-      const compositeLi = mobileComposite.matches;
-      const q = compositeLi ? 100 : 1000;
       const fade = reduceMotion.matches ? 1 : edgeFade(x, halfVw);
-      const alpha = parked ? 1 : Math.round(clamp01(enterAlpha * fade) * q) / q;
+      const alpha = parked ? 1 : Math.round(clamp01(enterAlpha * fade) * 1000) / 1000;
       if (card.alpha !== alpha) {
         card.alpha = alpha;
-        if (compositeLi) {
-          if (card.btn.style.opacity) card.btn.style.removeProperty('opacity');
-          card.li.style.opacity = alpha;
-        } else {
-          if (card.li.style.opacity) card.li.style.removeProperty('opacity');
-          card.btn.style.opacity = alpha;
-        }
+        card.btn.style.opacity = alpha;
       }
       // 相邻中心距始终大于卡宽，层叠顺序无需随位置变化。
       const transform = `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0) scale(${scale.toFixed(4)})`;
@@ -3540,14 +3629,6 @@ const poolWheel = (() => {
     pendingFocusFromRetire = false;
     cancelDrag(true);
   });
-  mobileComposite.addEventListener('change', () => {
-    for (const card of cards.values()) {
-      card.li.style.removeProperty('opacity');
-      card.btn.style.removeProperty('opacity');
-      card.alpha = -1;
-    }
-    paint();
-  });
   addEventListener('resize', () => { if (window.innerWidth !== vw) layoutKnown = false; });
   new ResizeObserver(() => { measure(); layoutKnown = orderedCards.length > 0; paint(); }).observe(poolList);
 
@@ -3629,7 +3710,7 @@ function paintPanel() {
     quotaPanel.style.opacity = qAlpha;
     redeemPanel.style.opacity = rAlpha;
     publicPanel.style.opacity = pAlpha;
-    noteRail.fade(pAlpha);
+    notesPanel.style.opacity = pAlpha;
     drawLeft.style.transform = (pose.out > 0 || pose.shift)
       ? 'translate3d(' + (pose.out > 0 ? (-24 * pose.out).toFixed(2) : (pose.shift * .5).toFixed(2)) + 'px,0,0)'
       : '';
@@ -3705,9 +3786,11 @@ function parkDrawStage() {
   quotaPanel.style.removeProperty('opacity');
   redeemPanel.style.removeProperty('opacity');
   publicPanel.style.removeProperty('opacity');
+  notesPanel.style.removeProperty('opacity');
   resetSlots();
   poolWheel.resetParked();
-  noteRail.sync();
+  notesFeed.resetHover();
+  notesFeed.sync();
   if (!gesture && !navFrame) {
     liquidGlass.reset();
     cardWarmup.schedule();
@@ -3723,6 +3806,7 @@ function handOff() {
     quotaPanel.style.opacity = '0';
     redeemPanel.style.opacity = '0';
     publicPanel.style.opacity = '0';
+    notesPanel.style.opacity = '0';
     drawLeft.style.transform = 'translate3d(-24px,0,0)';
   } else {
     old.setAttribute('data-parked', '');
@@ -3747,11 +3831,12 @@ function handOff() {
     quotaPanel.style.removeProperty('opacity');
     redeemPanel.style.removeProperty('opacity');
     publicPanel.style.removeProperty('opacity');
+    notesPanel.style.removeProperty('opacity');
   }
   if (!reduceMotion.matches && !document.hidden && !wasRollingDraw) stage.classList.add('is-entering');
-  noteRail.sync();
+  if (visible !== 'draw') notesFeed.resetHover();
+  notesFeed.sync();
   if (visible === 'draw') {
-    noteRail.fade(1);
     poolWheel.enter(wasRollingDraw);
     if (!wasRollingDraw) fillSlots();
   }
@@ -3843,10 +3928,11 @@ function settle(name, dragged = false) {
       // 背景、品牌和滑块立即响应。左侧额度面板同步向左轻滑退场，等滚轮只剩两张再升起首页玻璃。
       if (leavingDraw) {
         const qt = exitMs > 0 ? clamp01(elapsed / Math.max(exitMs, 150)) : 1;
+        const pOut = (from.publicAlpha * (1 - qt)).toFixed(3);
         quotaPanel.style.opacity = (from.alpha * (1 - qt)).toFixed(3);
         redeemPanel.style.opacity = (from.redeemAlpha * (1 - qt)).toFixed(3);
-        publicPanel.style.opacity = (from.publicAlpha * (1 - qt)).toFixed(3);
-        noteRail.fade(from.publicAlpha * (1 - qt));
+        publicPanel.style.opacity = pOut;
+        notesPanel.style.opacity = pOut;
         drawLeft.style.transform = 'translate3d(' + (-mix(from.out * 24, 24, qt)).toFixed(2) + 'px,0,0)';
         if (!poolWheel.isExiting() || (elapsed >= exitMs && activeCards.size <= 2)) {
           handOff();
@@ -4099,7 +4185,13 @@ reduceMotion.addEventListener('change', stopNavigation);
 const liquidGlass = (() => {
   const SELECTOR = '.dock-track, .copy-panel, .draw-detail';
   const defs = $('#lg-svg-defs');
-  const canRefract = Boolean(defs) && ('chrome' in window) && !/Firefox/i.test(navigator.userAgent) && !isMobileDevice();
+  const ua = navigator.userAgent || '';
+  const isIOSWebKit = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1 && !('chrome' in window));
+  const isBlink = !isIOSWebKit && !/Firefox|FxiOS/i.test(ua) && (
+    'chrome' in window || /Chrome\/|Chromium\//i.test(ua) ||
+    Boolean(navigator.userAgentData?.brands?.some(b => /Chrom/i.test(b.brand)))
+  );
+  const canRefract = Boolean(defs) && isBlink;
   if (!canRefract) return { enabled: false, sync() {}, ensure() {}, prepareSurface: () => null, reset() {}, freeze() {}, async prepare() {}, animating: () => false };
   const frozen = () => gesture || navFrame || poolWheel.isMoving();
 
@@ -4373,7 +4465,8 @@ const liquidGlass = (() => {
 
   function createLens(cssW, cssH, cssR) {
     const hx = cssW * .5, hy = cssH * .5, minHalf = Math.min(hx, hy);
-    const dpi = cssW * cssH <= 16000 ? 2 : minHalf < 40 ? 1.5 : Math.min(1, 220 / Math.max(cssW, cssH));
+    const rawDpi = cssW * cssH <= 16000 ? 2 : minHalf < 40 ? 1.5 : Math.min(1, 220 / Math.max(cssW, cssH));
+    const dpi = isMobileDevice() ? Math.min(1, rawDpi) : rawDpi;
     const still = createGrid(cssW, cssH, cssR, dpi);
     const idle = still && bakeIdle(still, cssW, cssH, cssR);
     if (!idle) return null;
@@ -4434,7 +4527,7 @@ const liquidGlass = (() => {
   }
 
   function createSurface(el) {
-    const monoOnly = el.classList.contains('draw-card') || el.classList.contains('note-card');
+    const monoOnly = el.classList.contains('draw-card');
     const fid = `lg-f-${++uid}`;
     const filterEl = mkSvg('filter', { id: fid, filterUnits: 'userSpaceOnUse', 'color-interpolation-filters': 'sRGB', x: 0, y: 0, width: 100, height: 40 });
     const feImg = mkSvg('feImage', { x: 0, y: 0, width: 100, height: 40, preserveAspectRatio: 'none', result: 'raw_map' });
@@ -4490,7 +4583,7 @@ const liquidGlass = (() => {
       el.style.backdropFilter = bf;
       el.style.webkitBackdropFilter = bf;
       renderMap(lens.idle);
-      if (el.classList.contains('draw-card') || el === quotaPanel || el === redeemPanel || el === publicPanel) cardWarmup.invalidate(el);
+      if (el.classList.contains('draw-card') || el === quotaPanel || el === redeemPanel || el === publicPanel || el === notesPanel) cardWarmup.invalidate(el);
     }
 
     function setScale(node, scale) {
@@ -4804,7 +4897,7 @@ function showStill() {
   fx.hidden = true;
   if (navStep && navFrame === -1) navFrame = requestAnimationFrame(runNavFrame);
   poolWheel.rehome();
-  noteRail.rehome();
+  notesFeed.rehome();
   rehomeCounts();
   paintScene();
 }

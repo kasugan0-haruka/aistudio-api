@@ -18,6 +18,8 @@ def test_portal_quota_groups():
     logic = html[
         html.index("function formatRemainTtl") : html.index("function renderQuotaPanel")
     ]
+    short_start = html.index("const shortModelName =")
+    short_fn = html[short_start : html.index("const notesFeed =", short_start)]
     script = """
     const assert = require('node:assert/strict')
     const serverNowMs = () => 1000000
@@ -41,8 +43,17 @@ def test_portal_quota_groups():
       ['全模型通用','不限次数','永久'],['ge/'+c,'4 / 4','永久'],['empty','已用完','剩 3m'],
     ])
     assert.deepEqual(buckets.map(b=>b.pct),[70,100,100,100,100,0])
+    assert.equal(shortModelName('gemini-4-carbon'), 'carbon')
+    assert.equal(shortModelName('foo.bar/gemini-4-carbon'), 'carbon')
+    assert.equal(shortModelName('ge/gemini-4-neon-抗截断:xhigh'), 'neon')
+    assert.equal(shortModelName('gemini-4-hydrogen'), 'hydrogen')
+    assert.equal(shortModelName('gemini-helium'), 'helium')
+    assert.equal(shortModelName('gemini-4-argon'), 'argon')
+    assert.equal(shortModelName('gemini-3.1-pro-preview'), '3.1-pro')
+    assert.equal(shortModelName('gemini-3.8-flash'), '3.8-flash')
+    assert.equal(shortModelName('claude-opus-4-6-20250514'), 'opus-4-6')
     """
-    subprocess.run(["node", "-"], input=logic + script, encoding="utf8", check=True)
+    subprocess.run(["node", "-"], input=logic + "\n" + short_fn + script, encoding="utf8", check=True)
 
 
 @pytest.fixture
@@ -54,7 +65,9 @@ def portal():
             chrome = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
         if not chrome.exists():
             pytest.skip("Chromium required for portal rendering")
-        browser = pw.chromium.launch(executable_path=chrome, headless=True)
+        browser = pw.chromium.launch(
+            executable_path=chrome, headless=True, args=["--use-angle=d3d11"]
+        )
         page = browser.new_page(reduced_motion="reduce")
         page.set_default_timeout(4000)
         model = "gemini-4-carbon"
@@ -126,32 +139,83 @@ def test_portal_claim_expansion(portal):
     assert page.locator(".public-claim button:disabled").count() == 2
 
 
-def test_portal_note_rail(portal):
+def test_portal_notes_panel_and_mobile_glass(portal):
     page = portal
-    rail = page.locator("#note-rail")
-    assert rail.is_visible()
-    cards = rail.locator(".note-card")
-    assert cards.count() == 10
-    assert not rail.locator("b").count()
-    active = rail.locator(".note-card:not([data-offscreen])")
-    assert active.count() == 1 and "云" * 19 + "0" in active.inner_text()
-    assert active.evaluate(
-        "el => el.lastElementChild.scrollWidth <= el.lastElementChild.clientWidth"
-    )
-    for w, h in [(390, 844), (640, 360), (768, 1024), (3840, 2160)]:
+    assert page.locator("#note-rail").count() == 0
+    panel = page.locator("#notes-panel")
+    assert panel.is_visible()
+    assert not panel.locator("b").count()
+    items = panel.locator(".notes-group").first.locator(".note-item")
+    assert items.count() == 5
+    first_text = items.first.inner_text()
+    assert "<b>昵称</b>" in first_text
+    assert "carbon × 3" in first_text
+    assert "gemini-4-carbon" not in first_text
+    assert "云" * 19 + "0" in first_text
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    # Reduced-motion mode: overflow notes remain keyboard & scroll reachable, and double-prepend preserves scrollTop anchor
+    assert page.evaluate("""async () => {
+      const vp = document.getElementById('notes-viewport')
+      if (vp.tabIndex !== 0 || getComputedStyle(vp).overflowY !== 'auto' || vp.scrollHeight <= vp.clientHeight) return false
+      const items0 = vp.querySelector('.notes-group').children
+      vp.scrollTop = items0[1].offsetTop + 7
+      const targetId = items0[1].dataset.noteId
+      appStatus.public_pool.notes = [{id: 101, author: 'a1', model: 'gemini-4-carbon', amount: 1, content: '前插一'}, ...appStatus.public_pool.notes]
+      applyStatusPayload(appStatus)
+      appStatus.public_pool.notes = [{id: 102, author: 'a2', model: 'gemini-4-neon', amount: 2, content: '前插二'}, ...appStatus.public_pool.notes]
+      applyStatusPayload(appStatus)
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+      const match = [...vp.querySelector('.notes-group').children].find(el => el.dataset.noteId === targetId)
+      const ok = Boolean(match && Math.abs(vp.scrollTop - (match.offsetTop + 7)) <= 1)
+      appStatus.public_pool.notes = appStatus.public_pool.notes.slice(2)
+      vp.scrollTop = 0
+      applyStatusPayload(appStatus)
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+      return ok
+    }""")
+    # Aligned 1:1 with #public-panel, owns its own distinct connected SVG Liquid Glass filter, and uses 16px inset non-connected dividers
+    assert page.evaluate("""() => {
+      const pubEl = document.querySelector('#public-panel')
+      const pub = pubEl.getBoundingClientRect()
+      const notesEl = document.querySelector('#notes-panel')
+      const notes = notesEl.getBoundingClientRect()
+      const item = document.querySelector('#notes-panel .note-item + .note-item')
+      const ir = item.getBoundingClientRect()
+      const pubFid = ((getComputedStyle(pubEl).backdropFilter || '').match(/#(lg-f-\\d+)/) || [])[1]
+      const fid = ((getComputedStyle(notesEl).backdropFilter || '').match(/#(lg-f-\\d+)/) || [])[1]
+      return Math.abs(pub.left - notes.left) < 0.5 && Math.abs(pub.width - notes.width) < 0.5
+        && Math.abs((ir.left - notes.left) - 16) < 1 && Math.abs((notes.right - ir.right) - 16) < 1
+        && getComputedStyle(item).borderTopWidth === '1px'
+        && Boolean(pubFid && fid && fid !== pubFid && document.getElementById(pubFid)?.isConnected && document.getElementById(fid)?.isConnected)
+    }""")
+    # Mobile viewports: notes mechanism completely off + Liquid Glass refraction & specular rim restored
+    for w, h in [(390, 844), (640, 360), (768, 1024)]:
         page.set_viewport_size({"width": w, "height": h})
+        page.evaluate(
+            "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        )
+        assert panel.is_hidden()
         assert page.evaluate("""() => {
           const rect = s => document.querySelector(s).getBoundingClientRect()
-          const rail = rect('#note-rail'), dock = rect('.dock'), list = rect('#pool-list')
-          return rect('#draw-left').bottom <= list.top && list.bottom <= Math.min(rail.top, dock.top)
-            && (rail.bottom <= dock.top || dock.bottom <= rail.top) && rail.bottom <= innerHeight
+          const dock = rect('.dock'), list = rect('#pool-list')
+          const bf = getComputedStyle(document.querySelector('#quota-panel')).backdropFilter || ''
+          const rim = getComputedStyle(document.querySelector('#quota-panel'), '::before').content
+          return document.querySelector('#notes-track').childElementCount === 0
+            && rect('#draw-left').bottom <= list.top && list.bottom <= dock.top
+            && bf.includes('url(') && rim !== 'none'
         }""")
-    # 用可控帧时钟快进两轮以上，保持真实 DOM、ResizeObserver 和折射引擎。
+    # Desktop viewport: exact cycleHeight wrap continuity, ID-preserving note updates, zero SVG filter leaks, and home park pause
+    page.set_viewport_size({"width": 3840, "height": 2160})
+    page.evaluate(
+        "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    )
+    assert panel.is_visible()
     page.evaluate("""() => {
       const frames = new Map()
       let id = 0, t = performance.now()
       window.requestAnimationFrame = fn => { frames.set(++id, fn); return id }
       window.cancelAnimationFrame = token => frames.delete(token)
+      window.framePendingCount = () => frames.size
       window.advance = () => {
         const callbacks = Array.from(frames.values())
         frames.clear()
@@ -161,42 +225,165 @@ def test_portal_note_rail(portal):
     }""")
     page.emulate_media(reduced_motion="no-preference")
     page.wait_for_function(
-        "document.querySelectorAll('.note-card:not([data-offscreen])').length >= 8",
+        "document.querySelectorAll('#notes-track .notes-group').length === 2",
         polling=50,
     )
-    assert page.evaluate("""() => {
-      const nodes = [...document.querySelectorAll('#note-track li')]
+    assert page.evaluate("""async () => {
+      const track = document.getElementById('notes-track')
+      const groups = track.querySelectorAll('.notes-group')
+      const cycleH = groups[1].getBoundingClientRect().height
       const defs = document.getElementById('lg-svg-defs')
       const filters = [...defs.querySelectorAll('filter')]
       const observer = new MutationObserver(() => {})
       observer.observe(defs, {subtree:true, attributes:true, attributeFilter:['href']})
-      let previous = new Map(), crossings = 0
-      for(let i=0; i<1000; i++){
+      advance() // establish time baseline
+      let prevY = -new DOMMatrix(track.style.transform).m42, wraps = 0
+      for (let i = 0; i < 600; i++) {
         advance()
-        const current = new Map()
-        for(const n of nodes){
-          if (!n.hasAttribute('data-active')) continue
-          const {m41:x, m42:y} = new DOMMatrix(n.style.transform)
-          const last = previous.get(n)
-          if(y !== 0 || (last !== undefined && x >= last)) return false
-          if(last >= 0 && x < 0) crossings++
-          current.set(n, x)
-        }
-        previous = current
+        const y = -new DOMMatrix(track.style.transform).m42
+        const expected = (prevY + 1.5) % cycleH
+        const diff = Math.min(Math.abs(y - expected), Math.abs(y - expected + cycleH), Math.abs(y - expected - cycleH))
+        if (diff > 0.06) return false
+        if (y < prevY - 10) wraps++
+        prevY = y
       }
-      if (crossings < 20 || observer.takeRecords().length) return false
+      if (wraps < 2 || observer.takeRecords().length) return false
       observer.disconnect()
-      for(let i=0; i<30; i++){
+      // Prepending a new note preserves exact current note ID & intra-note pixel offset
+      const anchorBefore = (() => {
+        const curY = -new DOMMatrix(track.style.transform).m42
+        for (const el of track.querySelector('.notes-group').children) {
+          if (curY < el.offsetTop + el.offsetHeight) return { id: el.dataset.noteId, off: curY - el.offsetTop }
+        }
+        return null
+      })()
+      appStatus.public_pool.notes = [{id: 99, author: 'new', model: 'gemini-4-neon', amount: 1, content: '新寄语'}, ...appStatus.public_pool.notes]
+      applyStatusPayload(appStatus)
+      await new Promise(r => setTimeout(r, 40))
+      const anchorAfter = (() => {
+        const curY = -new DOMMatrix(track.style.transform).m42
+        for (const el of track.querySelector('.notes-group').children) {
+          if (curY < el.offsetTop + el.offsetHeight) return { id: el.dataset.noteId, off: curY - el.offsetTop }
+        }
+        return null
+      })()
+      if (!anchorBefore || !anchorAfter || anchorBefore.id !== anchorAfter.id || Math.abs(anchorBefore.off - anchorAfter.off) > 0.2) return false
+      // 30 rapid synchronous updates before ResizeObserver settles must preserve pendingResume (not reset to 0)
+      for (let i = 0; i < 30; i++) {
         appStatus.public_pool.notes.reverse()
         applyStatusPayload(appStatus)
       }
-      return filters.length >= 10 && filters.length === defs.querySelectorAll('filter').length
-        && filters.every(f => f.isConnected) && nodes.every(n => n.isConnected)
+      await new Promise(r => setTimeout(r, 40))
+      const afterBurstY = -new DOMMatrix(track.style.transform).m42
+      return afterBurstY > 0.5 && filters.length === defs.querySelectorAll('filter').length
+        && filters.every(f => f.isConnected)
     }""")
     page.evaluate(
         "document.querySelector('#tab-home').click(); for(let i=0;i<40;i++) advance()"
     )
-    assert not page.locator("#note-track li[data-active]").count()
+    assert page.evaluate("""() => {
+      const parked = document.querySelector('.draw-stage').hasAttribute('data-parked')
+      const y0 = -new DOMMatrix(document.getElementById('notes-track').style.transform).m42
+      for (let i = 0; i < 10; i++) advance()
+      const y1 = -new DOMMatrix(document.getElementById('notes-track').style.transform).m42
+      return parked && y0 === y1
+    }""")
     page.evaluate("appStatus.public_pool.notes = []; applyStatusPayload(appStatus)")
-    assert rail.is_hidden()
-    assert not page.locator(".draw-stage[data-has-notes]").count()
+    assert panel.is_hidden()
+
+
+def test_portal_cold_mobile_discord_glass_and_rain_webgl():
+    playwright = pytest.importorskip("playwright.sync_api")
+    portal_dir = PORTAL.parent
+    mime = {
+        ".html": "text/html; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".webp": "image/webp",
+        ".jpg": "image/jpeg",
+        ".woff2": "font/woff2",
+    }
+    with playwright.sync_playwright() as pw:
+        chrome = Path(pw.chromium.executable_path)
+        if not chrome.exists():
+            chrome = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+        if not chrome.exists():
+            pytest.skip("Chromium required for portal rendering")
+        browser = pw.chromium.launch(
+            executable_path=chrome, headless=True, args=["--use-angle=d3d11"]
+        )
+        ctx = browser.new_context(
+            viewport={"width": 390, "height": 844},
+            device_scale_factor=2,
+            is_mobile=True,
+            has_touch=True,
+            user_agent="Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36 Discord-Android/260015",
+        )
+        ctx.add_init_script("try { delete window.chrome; } catch {}")
+        page = ctx.new_page()
+        status = {
+            "verified": True,
+            "authenticated": True,
+            "pools": [{"id": "p1", "title": "测试池", "mode": "instant", "status": "open", "winner_count": 10, "remaining_slots": 5}],
+            "public_pool": {
+                "enabled": True,
+                "models": [{"model": "gemini-4-carbon", "remaining": 4}],
+                "claim_quota": {"remaining": 3, "limit": 10},
+                "donatable": [],
+                "notes": [{"id": 1, "author": "旅人", "model": "gemini-4-carbon", "amount": 2, "content": "手机端不渲染"}],
+            },
+            "active_keys": [{"source": "user", "allowed_models": ["gemini-4-carbon"], "quota_requests": 2}],
+        }
+
+        def handle(route):
+            url = route.request.url.split("?", 1)[0]
+            if url == "http://portal.test/claim":
+                route.fulfill(path=PORTAL, content_type=mime[".html"])
+            elif url.endswith("/claim/status"):
+                route.fulfill(json=status)
+            elif "/claim/" in url:
+                rel = url.split("/claim/", 1)[1]
+                fp = (portal_dir / rel).resolve()
+                if fp.is_file() and portal_dir.resolve() in fp.parents:
+                    route.fulfill(path=fp, content_type=mime.get(fp.suffix.lower(), "application/octet-stream"))
+                    return
+                route.abort()
+            else:
+                route.abort()
+
+        page.route("**/*", handle)
+        try:
+            page.goto("http://portal.test/claim")
+            page.wait_for_function(
+                "document.documentElement.classList.contains('ready') && Boolean(rain?.isLooping?.())",
+                timeout=6000,
+            )
+            page.locator("#tab-draw").click()
+            page.wait_for_function("document.querySelector('#quota-panel .qp-grant') !== null")
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            res = page.evaluate("""() => {
+              const qp = document.querySelector('#quota-panel')
+              const card = document.querySelector('.draw-card')
+              const li = card?.closest('li')
+              const fx = document.getElementById('fx')
+              return {
+                noWindowChrome: !('chrome' in window),
+                mobileUaAttr: document.documentElement.hasAttribute('data-mobile-ua'),
+                notesHidden: document.getElementById('notes-panel').hidden,
+                notesDisplay: getComputedStyle(document.getElementById('notes-panel')).display,
+                notesChildren: document.getElementById('notes-track').childElementCount,
+                qpFilter: getComputedStyle(qp).backdropFilter || '',
+                cardFilter: card ? (getComputedStyle(card).backdropFilter || '') : '',
+                liOpacity: li ? li.style.opacity : '',
+                rimContent: getComputedStyle(qp, '::before').content,
+                webglReady: Boolean(fx && !fx.hidden && fx.width > 0 && fx.height > 0),
+                rainLooping: Boolean(rain?.isLooping?.()),
+              }
+            }""")
+            assert res["noWindowChrome"] is True
+            assert res["mobileUaAttr"] is True
+            assert res["notesHidden"] is True and res["notesDisplay"] == "none" and res["notesChildren"] == 0
+            assert "url(" in res["qpFilter"] and "url(" in res["cardFilter"]
+            assert res["liOpacity"] == "" and res["rimContent"] != "none"
+            assert res["webglReady"] is True and res["rainLooping"] is True
+        finally:
+            browser.close()
