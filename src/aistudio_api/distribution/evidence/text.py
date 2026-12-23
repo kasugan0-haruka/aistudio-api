@@ -103,10 +103,19 @@ def messages(payload: dict) -> list[Message]:
 def skeleton(text: str) -> tuple[str, list[int]]:
     chars, offsets = [], []
     for i, ch in enumerate(text):
-        for part in unicodedata.normalize("NFKC", ch).casefold():
-            if part.isalnum():
-                chars.append(part)
+        code = ord(ch)
+        if 0x4E00 <= code <= 0x9FFF:
+            chars.append(ch)
+            offsets.append(i)
+        elif code < 128:
+            if ch.isalnum():
+                chars.append(ch.lower())
                 offsets.append(i)
+        else:
+            for part in unicodedata.normalize("NFKC", ch).casefold():
+                if part.isalnum():
+                    chars.append(part)
+                    offsets.append(i)
     return "".join(chars), offsets
 
 

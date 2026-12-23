@@ -187,7 +187,8 @@ def backfill(c: sqlite3.Connection) -> None:
             "ok", (meta.get("http_status") or 200) < 400 and not meta.get("deny_reason")
         )
         rows = t.messages(json.loads(zlib.decompress(body))) if body else []
-        output = zlib.decompress(out).decode() if out else ""
+        # Without the original input body we cannot prove an output 64-gram is novel.
+        output = zlib.decompress(out).decode() if (out and body) else ""
         ev = _evidence(c, uid, started, ok, rows, output, flags)
         meta["_evidence"] = ev
         c.execute(

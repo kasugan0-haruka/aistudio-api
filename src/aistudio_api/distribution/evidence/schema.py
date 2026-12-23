@@ -268,7 +268,7 @@ def migrate(c: sqlite3.Connection, folder: Path) -> None:
                 basic(c, r[0], "", r[1], r[2], r[3], r[4])
             _import_samples(c, folder)
         if not c.execute(
-            "INSERT OR IGNORE INTO admin_settings VALUES('ev_import_v2','1')"
+            "INSERT OR IGNORE INTO admin_settings VALUES('ev_import_v3','1')"
         ).rowcount:
             return
         from . import archive_text, retention
@@ -277,9 +277,9 @@ def migrate(c: sqlite3.Connection, folder: Path) -> None:
             "UPDATE ev_pin SET released_at=? WHERE released_at IS NULL", (time.time(),)
         )
         c.execute(
-            "DELETE FROM ev_posting WHERE atom_id IN (SELECT atom_id FROM ev_atom WHERE kind BETWEEN 200 AND 205)"
+            "DELETE FROM ev_posting WHERE atom_id IN (SELECT atom_id FROM ev_atom WHERE kind IN (200,201,202,203,204,205,210,211))"
         )
-        c.execute("DELETE FROM ev_atom WHERE kind BETWEEN 200 AND 205")
+        c.execute("DELETE FROM ev_atom WHERE kind IN (200,201,202,203,204,205,210,211)")
         c.execute("UPDATE rp_payload SET flow_id=NULL,branch_of=NULL")
         c.execute("DELETE FROM rp_flow")
         c.execute("DROP INDEX IF EXISTS idx_calls_personal_quota")

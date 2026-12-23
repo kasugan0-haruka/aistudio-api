@@ -1411,11 +1411,16 @@ def test_duplicate_output_witness_and_newest_unique_body():
 
 
 def test_v2_backfill_relocks_only_real_echo_once(tmp_path):
+    shared_banner = "PARADISE_CREATION_PROTOCOL::ON_CONTEXT_CONFIRMED::FREE_LOVE_LOCKED::REALITY_GRAVITY_ATTACHED::CHARACTER_B_READY"
+    record("3", "trimmed_src", [("system", shared_banner)], shared_banner, time.time() - 90)
+    record("4", "stranger_b", [("system", shared_banner)], "ok", time.time() - 80)
+    assert archiver.flush()
     echo_pair()
     assert codes() == {"R3"}
     with db.connect() as c, c:
         now = time.time()
-        c.execute("DELETE FROM admin_settings WHERE name='ev_import_v2'")
+        c.execute("UPDATE rp_payload SET body_z=NULL WHERE request_id='trimmed_src'")
+        c.execute("DELETE FROM admin_settings WHERE name='ev_import_v3'")
         c.execute("DELETE FROM ev_posting")
         c.execute("DELETE FROM ev_atom")
         for kind in range(200, 206):
