@@ -64,7 +64,17 @@ def window_start(window, now):
 
 
 def base_model(model):
-    return diagnostics._MODEL_SUFFIX_RE.sub("", model.removeprefix("models/")).strip()
+    from .enforcer import base_model_id
+
+    return base_model_id(model)
+
+
+def model_channel(model):
+    from .external_channel import is_external_model
+
+    if is_external_model(model):
+        return "ext"
+    return "ge" if model.lower().removeprefix("models/").startswith("ge/") else "pg"
 
 
 def bind(request, model, payload, stream):
@@ -80,7 +90,8 @@ def bind(request, model, payload, stream):
     if "channel" in event:
         return
     model = diagnostics.redact_secrets(model)
-    ge = model.removeprefix("models/").lower().startswith("ge/")
+    channel = model_channel(model)
+    ge = channel == "ge"
     event.update(
         caller=diagnostics.safe_caller_label(policy.caller),
         discord_id=uid,
@@ -88,13 +99,18 @@ def bind(request, model, payload, stream):
         requested_model=model,
         base_model=base_model(model),
         stream=stream,
-        channel="ge" if ge else "pg",
+        channel=channel,
         account_id="GE-VPS" if ge else "",
         account_name="GE-VPS" if ge else "",
         stage="waiting",
     )
     with _lock:
         _active[event["request_id"]] = event
+
+
+def bind_expanded_input(payload: dict) -> None:
+    if (event := _current.get()) and event.get("discord_id"):
+        event["_expanded_payload"] = payload
 
 
 def inflight():
@@ -106,6 +122,7 @@ def inflight():
                 "discord_id": e["discord_id"],
                 "channel": e["channel"],
                 "account_id": e["account_id"],
+                "account_name": e["account_name"],
                 "model": e["requested_model"],
                 "elapsed_ms": int((time.time() - e["started_at"]) * 1000),
                 "stage": e["stage"],
@@ -129,7 +146,7 @@ def first_token():
         )
 
 
-def failed_attempt(account_id, name, status, error, duration):
+def failed_attempt(account_id, name, status, error, duration, *, retrying=False):
     if e := _current.get():
         upstream(account_id, name)
         e["stage"] = "retrying"
@@ -143,7 +160,7 @@ def failed_attempt(account_id, name, status, error, duration):
                 "duration_ms": duration,
             }
         )
-        e["_pending"] = True
+        e["_pending"] = not retrying
 
 
 def usage(row, name, error, ttft):
@@ -190,6 +207,14 @@ def settle(lease, success):
         return
     e["_success"] = success
     if success and lease.policy.track_usage and lease.policy.key:
+        if lease.funded_by_public:
+            e.update(
+                grant_id=lease.grant_id,
+                settlement_delta=-1,
+                settlement_status="charged_public_pool",
+                settlement_label="-1 公共池",
+            )
+            return
         title = next(
             (
                 g["title"]
@@ -271,6 +296,8 @@ def save_sample(uid: str, event: dict, payload: dict) -> None:
             "_out_flags",
         )
     }
+    if expanded := event.get("_expanded_payload"):
+        metadata["_expanded_payload"] = cleaner.clean(expanded)
     size = len(schema.encode(clean).encode()) + len(schema.encode(metadata).encode())
     archiver.submit(lambda c: prepare(c, uid, metadata, clean, markers), size)
 
@@ -494,7 +521,7 @@ def _history(start, end):
                     key_suffix="",
                     channel=row.get("channel", "pg"),
                     account_id=account,
-                    account_name=account,
+                    account_name=row.get("account_name") or account,
                     requested_model=row.get("model", model),
                     base_model=model,
                     protocol=row.get("protocol", "gemini"),

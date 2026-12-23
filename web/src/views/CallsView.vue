@@ -117,7 +117,7 @@ const drawerPlayerId = ref<string | null>(null)
 
 interface CallsFilterState {
   window: CallsWindow
-  channel: '' | 'pg' | 'ge'
+  channel: '' | 'pg' | 'ge' | 'ext'
   model: string
   caller: string
   accountId: string
@@ -128,7 +128,7 @@ interface CallsFilterState {
 
 const filters = reactive<CallsFilterState>({
   window: (route.query.window as CallsWindow) || 'quota_day',
-  channel: (route.query.channel as '' | 'pg' | 'ge') || '',
+  channel: (route.query.channel as '' | 'pg' | 'ge' | 'ext') || '',
   model: String(route.query.model || ''),
   caller: String(route.query.caller || ''),
   accountId: String(route.query.account_id || ''),
@@ -333,6 +333,7 @@ function buildDesensitizedDiagCard(item: UnifiedCallItem): string {
   const hitAlias =
     item.channel === 'ge'
       ? 'GE-共享池 (:8800)'
+      : item.channel === 'ext' ? '外部捐赠'
       : privacyStore.resolveSafeAccountAlias(item.account_name, undefined, item.account_id)
 
   const attemptsChain =
@@ -342,6 +343,7 @@ function buildDesensitizedDiagCard(item: UnifiedCallItem): string {
             const alias =
               item.channel === 'ge'
                 ? 'GE'
+                : item.channel === 'ext' ? '外部捐赠'
                 : privacyStore.resolveSafeAccountAlias(a.account_name, undefined, a.account_id)
             return `${alias}[${a.http_status} · ${formatDurationMs(a.duration_ms)}]`
           })
@@ -656,29 +658,54 @@ async function loadLinkedFailureSlot(slotId: string) {
           v-model="filters.channel"
           class="px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:border-brand-500"
         >
-          <option value="">渠道: 全部 (PG+GE)</option>
-          <option value="pg">仅 PG 号池</option>
-          <option value="ge">仅 GE (:8800)</option>
+          <option value="">
+            全部渠道
+          </option>
+          <option value="pg">
+            仅 PG 号池
+          </option>
+          <option value="ge">
+            仅 GE (:8800)
+          </option>
+          <option value="ext">
+            仅外部捐赠
+          </option>
         </select>
 
         <select
           v-model="filters.status"
           class="px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:border-brand-500"
         >
-          <option value="">状态: 全部</option>
-          <option value="ok">成功 (ok)</option>
-          <option value="error">报错 (error)</option>
-          <option value="aborted">客户端断流 (499)</option>
-          <option value="rejected">准入拒绝 (401/403/429)</option>
+          <option value="">
+            状态: 全部
+          </option>
+          <option value="ok">
+            成功 (ok)
+          </option>
+          <option value="error">
+            报错 (error)
+          </option>
+          <option value="aborted">
+            客户端断流 (499)
+          </option>
+          <option value="rejected">
+            准入拒绝 (401/403/429)
+          </option>
         </select>
 
         <select
           v-model="filters.settlement"
           class="px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:border-brand-500"
         >
-          <option value="">结算: 全部</option>
-          <option value="charged">实扣额度 (-1)</option>
-          <option value="free">故障免扣 / 跳过 (0)</option>
+          <option value="">
+            结算: 全部
+          </option>
+          <option value="charged">
+            实扣额度 (-1)
+          </option>
+          <option value="free">
+            故障免扣 / 跳过 (0)
+          </option>
         </select>
 
         <div class="relative">
@@ -726,15 +753,33 @@ async function loadLinkedFailureSlot(slotId: string) {
         <table class="w-full text-left border-collapse text-xs">
           <thead>
             <tr class="bg-gray-50/85 border-b border-gray-100 text-[11px] font-semibold text-gray-500">
-              <th class="py-3 px-4">玩家昵称</th>
-              <th class="py-3 px-3 text-right">总请求</th>
-              <th class="py-3 px-3 text-right">成功</th>
-              <th class="py-3 px-3 text-right">报错/中断</th>
-              <th class="py-3 px-3 text-right">实扣额度</th>
-              <th class="py-3 px-3 text-right">免扣保护</th>
-              <th class="py-3 px-3 text-right">总 Tokens</th>
-              <th class="py-3 px-3">最近调用</th>
-              <th class="py-3 px-4 text-right">操作</th>
+              <th class="py-3 px-4">
+                玩家昵称
+              </th>
+              <th class="py-3 px-3 text-right">
+                总请求
+              </th>
+              <th class="py-3 px-3 text-right">
+                成功
+              </th>
+              <th class="py-3 px-3 text-right">
+                报错/中断
+              </th>
+              <th class="py-3 px-3 text-right">
+                实扣额度
+              </th>
+              <th class="py-3 px-3 text-right">
+                免扣保护
+              </th>
+              <th class="py-3 px-3 text-right">
+                总 Tokens
+              </th>
+              <th class="py-3 px-3">
+                最近调用
+              </th>
+              <th class="py-3 px-4 text-right">
+                操作
+              </th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-100 font-mono">
@@ -806,14 +851,30 @@ async function loadLinkedFailureSlot(slotId: string) {
           <thead>
             <tr class="bg-gray-50/85 border-b border-gray-100 text-[11px] font-semibold text-gray-500 whitespace-nowrap">
               <th class="py-3 px-3 w-7" />
-              <th class="py-3 px-3">时间 (UTC+8)</th>
-              <th class="py-3 px-3">玩家昵称</th>
-              <th class="py-3 px-3">渠道 · 命中号位</th>
-              <th class="py-3 px-3">请求模型变体</th>
-              <th class="py-3 px-3">HTTP / 状态</th>
-              <th class="py-3 px-3 text-right">首字 / 总耗时</th>
-              <th class="py-3 px-3 text-right">输入 / 思考 / 输出</th>
-              <th class="py-3 px-4 text-right">额度结算</th>
+              <th class="py-3 px-3">
+                时间 (UTC+8)
+              </th>
+              <th class="py-3 px-3">
+                玩家昵称
+              </th>
+              <th class="py-3 px-3">
+                渠道 · 命中号位
+              </th>
+              <th class="py-3 px-3">
+                请求模型变体
+              </th>
+              <th class="py-3 px-3">
+                HTTP / 状态
+              </th>
+              <th class="py-3 px-3 text-right">
+                首字 / 总耗时
+              </th>
+              <th class="py-3 px-3 text-right">
+                输入 / 思考 / 输出
+              </th>
+              <th class="py-3 px-4 text-right">
+                额度结算
+              </th>
             </tr>
           </thead>
 
@@ -892,10 +953,11 @@ async function loadLinkedFailureSlot(slotId: string) {
                       :class="
                         item.channel === 'ge'
                           ? 'bg-blue-50 text-blue-700 border border-blue-200/70'
-                          : 'bg-emerald-50 text-emerald-700 border border-emerald-200/70'
+                          : item.channel === 'ext' ? 'bg-violet-50 text-violet-700 border border-violet-200/70'
+                            : 'bg-emerald-50 text-emerald-700 border border-emerald-200/70'
                       "
                     >
-                      {{ item.channel }}
+                      {{ item.channel === 'ext' ? '外部捐赠' : item.channel }}
                     </span>
                     <span class="text-gray-800">
                       {{

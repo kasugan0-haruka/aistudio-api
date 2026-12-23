@@ -1,6 +1,12 @@
 import { request } from './client.ts'
 import type {
   AvailableModelsCatalog,
+  ClearNotes,
+  NoteStatus,
+  PublicNote,
+  PublicNoteInput,
+  PublicPool,
+  PublicPoolSettings,
   CallAdmissionPauseState,
   CalibrateCapacityPayload,
   CapacitySettingsPayload,
@@ -10,6 +16,9 @@ import type {
   CreateTokenPayload,
   DirectIssuancePayload,
   DirectIssuanceResponse,
+  ExternalCreate,
+  ExternalUpdate,
+  ExternalUpstream,
   FailureSlotDetail,
   FailureSlotsResponse,
   GeSyncResult,
@@ -57,7 +66,42 @@ function buildQueryString(params: Record<string, string | number | boolean | nul
   return qs ? `?${qs}` : ''
 }
 
+const notesUrl = '/api/distribution/public-pool/notes'
+const externalUrl = '/api/distribution/external-upstreams'
+
 export const distributionApi = {
+  listExternal: () => request<{ items: ExternalUpstream[] }>(externalUrl),
+  createExternal: (payload: ExternalCreate) =>
+    request<ExternalUpstream>(externalUrl, { method: 'POST', body: JSON.stringify(payload) }),
+  updateExternal: (id: string, payload: ExternalUpdate) =>
+    request<ExternalUpstream>(externalUrl + '/' + id, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteExternal: (id: string) => request<{ ok: boolean }>(externalUrl + '/' + id, { method: 'DELETE' }),
+  probeExternal: (id: string) =>
+    request<{ ok: boolean; http_status: number; duration_ms: number; error: string }>(
+      externalUrl + '/' + id + '/probe', { method: 'POST' }
+    ),
+
+  getPublicPool: () => request<PublicPool>('/api/distribution/public-pool'),
+  savePublicPool: (settings: PublicPoolSettings) => request<PublicPool>('/api/distribution/public-pool', {
+    method: 'PUT', body: JSON.stringify(settings),
+  }),
+  addPublicCredit: (model: string, amount: number, expires_at: string | null) =>
+    request<PublicPool>('/api/distribution/public-pool/add', {
+      method: 'POST', body: JSON.stringify({ model, amount, expires_at }),
+    }),
+  clearPublicCredit: (model: string) => request<PublicPool>('/api/distribution/public-pool/clear', {
+    method: 'POST', body: JSON.stringify({ model }),
+  }),
+  getPublicNotes: (q = '', status: NoteStatus = 'all') =>
+    request<{ items: PublicNote[] }>(notesUrl + buildQueryString({ q, status })),
+  addPublicNote: (note: PublicNoteInput) =>
+    request<PublicNote>(notesUrl, { method: 'POST', body: JSON.stringify(note) }),
+  editPublicNote: (id: number, note: Partial<PublicNoteInput>) =>
+    request<PublicNote>(notesUrl + '/' + id, { method: 'PUT', body: JSON.stringify(note) }),
+  deletePublicNote: (id: number) => request<{ deleted: number }>(notesUrl + '/' + id, { method: 'DELETE' }),
+  clearPublicNotes: (target: ClearNotes) =>
+    request<{ deleted: number }>(notesUrl + '/clear', { method: 'POST', body: JSON.stringify(target) }),
+
   // ─── Identity Groups ───
   async listGroups(): Promise<IdentityGroup[]> {
     const res = await request<{ items: IdentityGroup[] }>('/api/distribution/groups')

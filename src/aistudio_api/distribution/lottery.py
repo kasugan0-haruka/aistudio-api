@@ -29,6 +29,7 @@ from .store import (
     normalize_str_list,
     record_user_device_in_tx,
     record_user_ip_in_tx,
+    reward_models,
 )
 
 logger = get_logger("distribution.lottery")
@@ -210,6 +211,8 @@ def _row_to_pool(
         "allowed_models": _json_list(row["allowed_models_json"], ["*"]),
         "reward_total_requests": int(row["reward_total_requests"] or 0),
         "reward_model_quotas": _json_int_dict(row["reward_model_quotas_json"]),
+        "reward_quota_day": "reward_quota_day" in set(row.keys())
+        and bool(row["reward_quota_day"]),
         "reward_key_ttl_hours": (
             float(row["reward_key_ttl_hours"])
             if row["reward_key_ttl_hours"] is not None
@@ -264,6 +267,36 @@ def _pool_entry_counts(
     }
 
 
+def quota_day_end(effective: float) -> float:
+    """北京时间 16:00 即 UTC 08:00，边界本身属于新额度日。"""
+    return ((effective - 28800) // 86400 + 1) * 86400 + 28800
+
+
+def _reward_timing(payload, mode, draw, start, now, current=None):
+    current = current or {}
+    raw = payload.get("reward_key_ttl_hours", current.get("reward_key_ttl_hours"))
+    auto = payload.get(
+        "reward_quota_day",
+        raw is None
+        or (
+            "reward_key_ttl_hours" not in payload
+            and current.get("reward_quota_day", False)
+        ),
+    )
+    if not isinstance(auto, bool):
+        raise ValueError("reward_quota_day 必须为布尔值")
+    if auto:
+        effective = draw if mode == "scheduled" else max(start or now, now)
+        return (quota_day_end(effective) - effective) / 3600, True
+    try:
+        hours = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("reward_key_ttl_hours 必须是非负数") from exc
+    if not math.isfinite(hours) or hours < 0:
+        raise ValueError("reward_key_ttl_hours 必须是非负数")
+    return hours, False
+
+
 def _validate_reward(total, buckets):
     if (
         type(total) is not int
@@ -300,7 +333,11 @@ def _grant_winner_reward_in_tx(
     )
     personal_key = str(personal_tok["key"])
     ttl_hours = float(pool["reward_key_ttl_hours"])
-    expires_at = (now + ttl_hours * 3600.0) if ttl_hours > 0 else None
+    if pool.get("reward_quota_day"):
+        effective = pool["draw_at"] if pool["mode"] == "scheduled" else now
+        expires_at = quota_day_end(effective)
+    else:
+        expires_at = (now + ttl_hours * 3600.0) if ttl_hours > 0 else None
     grant_id = f"grant_{secrets.token_hex(8)}"
     conn.execute(
         """
@@ -367,21 +404,13 @@ def create_pool(
         if not (0.0 < win_probability <= 1.0):
             raise ValueError("win_probability 必须满足 0 < p <= 1")
 
-    raw_ttl = payload.get("reward_key_ttl_hours", 24.0)
-    if raw_ttl is None:
-        raw_ttl = 24.0
-    try:
-        ttl_hours = float(raw_ttl)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("reward_key_ttl_hours 必须是非负数") from exc
-    if not math.isfinite(ttl_hours) or ttl_hours < 0:
-        raise ValueError("reward_key_ttl_hours 不能为负数")
-
+    ttl_hours, quota_day = _reward_timing(payload, mode, draw_at, signup_start_at, now)
     allowed_role_ids = normalize_str_list(payload.get("allowed_role_ids"))
-    allowed_models = normalize_str_list(payload.get("allowed_models"), default=["*"])
+    allowed_models = normalize_str_list(payload.get("allowed_models", ["*"]))
     reward_total_requests, reward_model_quotas = _validate_reward(
         payload.get("reward_total_requests", 0), payload.get("reward_model_quotas", {})
     )
+    allowed_models = reward_models(allowed_models, reward_model_quotas)
     reward_rpm = max(0, int(payload.get("reward_rpm", 2)))
     reward_max_concurrency = max(0, int(payload.get("reward_max_concurrency", 2)))
 
@@ -398,9 +427,9 @@ def create_pool(
                 INSERT INTO lottery_pools (
                     id, title, description, mode, status, signup_start_at, draw_at,
                     winner_count, win_probability, allowed_role_ids_json, allowed_models_json,
-                    reward_total_requests, reward_model_quotas_json, reward_key_ttl_hours,
+                    reward_total_requests, reward_model_quotas_json, reward_key_ttl_hours, reward_quota_day,
                     reward_rpm, reward_max_concurrency, created_at, updated_at, drawn_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 """,
                 (
                     pool_id,
@@ -417,6 +446,7 @@ def create_pool(
                     reward_total_requests,
                     json.dumps(reward_model_quotas, ensure_ascii=False),
                     ttl_hours,
+                    quota_day,
                     reward_rpm,
                     reward_max_concurrency,
                     now,
@@ -509,22 +539,16 @@ def update_pool(
             else:
                 win_probability = current["win_probability"]
 
-            ttl_hours = (
-                float(payload["reward_key_ttl_hours"])
-                if "reward_key_ttl_hours" in payload
-                and payload["reward_key_ttl_hours"] is not None
-                else current["reward_key_ttl_hours"]
+            ttl_hours, quota_day = _reward_timing(
+                payload, mode, draw_at, signup_start_at, now, current
             )
-            if not math.isfinite(ttl_hours) or ttl_hours < 0:
-                raise ValueError("reward_key_ttl_hours 不能为负数")
-
             allowed_role_ids = (
                 normalize_str_list(payload["allowed_role_ids"])
                 if "allowed_role_ids" in payload
                 else current["allowed_role_ids"]
             )
             allowed_models = (
-                normalize_str_list(payload["allowed_models"], default=["*"])
+                normalize_str_list(payload["allowed_models"])
                 if "allowed_models" in payload
                 else current["allowed_models"]
             )
@@ -532,6 +556,7 @@ def update_pool(
                 payload.get("reward_total_requests", current["reward_total_requests"]),
                 payload.get("reward_model_quotas", current["reward_model_quotas"]),
             )
+            allowed_models = reward_models(allowed_models, reward_model_quotas)
             reward_rpm = (
                 max(0, int(payload["reward_rpm"]))
                 if "reward_rpm" in payload and payload["reward_rpm"] is not None
@@ -554,7 +579,7 @@ def update_pool(
                 UPDATE lottery_pools SET
                     title=?, description=?, mode=?, status=?, signup_start_at=?, draw_at=?,
                     winner_count=?, win_probability=?, allowed_role_ids_json=?, allowed_models_json=?,
-                    reward_total_requests=?, reward_model_quotas_json=?, reward_key_ttl_hours=?,
+                    reward_total_requests=?, reward_model_quotas_json=?, reward_key_ttl_hours=?, reward_quota_day=?,
                     reward_rpm=?, reward_max_concurrency=?, updated_at=?
                 WHERE id=?
                 """,
@@ -572,6 +597,7 @@ def update_pool(
                     reward_total_requests,
                     json.dumps(reward_model_quotas, ensure_ascii=False),
                     ttl_hours,
+                    quota_day,
                     reward_rpm,
                     reward_max_concurrency,
                     now,

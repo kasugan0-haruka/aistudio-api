@@ -18,6 +18,7 @@ from .store import (
     _ensure_user_personal_token_in_tx,
     distribution_store as db,
     record_user_ip_in_tx,
+    reward_models,
 )
 
 Amount = Annotated[int, Field(strict=True, ge=0, le=2147483647)]
@@ -27,9 +28,7 @@ OptionalTimestamp = Annotated[
 ]
 OptionalTtlHours = Annotated[
     Annotated[float, Field(ge=0, le=876000)] | None,
-    BeforeValidator(
-        lambda v: None if isinstance(v, str) and not v.strip() else v
-    ),
+    BeforeValidator(lambda v: None if isinstance(v, str) and not v.strip() else v),
 ]
 
 
@@ -44,12 +43,9 @@ class Reward(BaseModel):
     def finite(self):
         if not self.quota_requests and not any(self.model_quotas.values()):
             raise ValueError("活动包必须至少有一项正整数额度")
-        if (
-            not self.allowed_models
-            or not all(self.allowed_models)
-            or not all(self.model_quotas)
-        ):
+        if not all(self.model_quotas):
             raise ValueError("模型名不能为空")
+        self.allowed_models = reward_models(self.allowed_models, self.model_quotas)
         return self
 
 
@@ -71,6 +67,7 @@ class Campaign(Reward):
     title: str = "口令福利"
     code: str | None = None
     max_claims: Count
+    reward_quota_day: bool = False
     reward_ttl_hours: float = Field(24, ge=0, le=876000)
 
 
@@ -300,9 +297,11 @@ def batches(limit):
     now = time.time()
     items = {}
     with db.connect() as conn:
+        # 公共池共用一个来源标记，不能把所有人的历次申领展示为可整批撤回的单次发放。
         rows = conn.execute(
             """SELECT * FROM token_grants WHERE batch_id IN
-            (SELECT batch_id FROM token_grants GROUP BY batch_id ORDER BY MAX(created_at) DESC LIMIT ?)
+            (SELECT batch_id FROM token_grants WHERE source_type<>'public_pool'
+             GROUP BY batch_id ORDER BY MAX(created_at) DESC LIMIT ?)
             ORDER BY created_at DESC""",
             (limit,),
         )
@@ -495,7 +494,9 @@ def redeem(
             cid,
             "batch_" + cid,
             now,
-            now + ttl * 3600 if ttl else None,
+            lottery.quota_day_end(now)
+            if item.get("reward_quota_day")
+            else (now + ttl * 3600 if ttl else None),
         )
     ge_channel.sync_keys_to_ge()
     return {"ok": True, "grant_id": gid}

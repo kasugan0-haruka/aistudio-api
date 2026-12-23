@@ -41,6 +41,7 @@
   --ease-spring: linear(0, .006, .025 2.8%, .101 6.1%, .539 18.9%, .721 25.3%, .849 31.5%,
     .937 38.1%, .968 41.8%, .991 45.7%, 1.006 50.1%, 1.015 55%, 1.017 63.9%, 1.001 85.9%, 1);
   --stagger: 80ms;
+  --dock-bottom: max(64px, calc(env(safe-area-inset-bottom) + 54px));
 
   font-family: "MiSans", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", system-ui, sans-serif;
   color: var(--ink);
@@ -54,7 +55,7 @@
 html, body { margin: 0; min-height: 100%; overflow: hidden; }
 body { min-height: 100dvh; background: #0c0c18; }
 button { font: inherit; color: inherit; }
-:where(.copy-panel, .redeem-panel .cp-label, .rp-msg, .rp-btn, .draw-card, .quota-panel, .qp-action, .dock-track, .tab, .btn, .icon-btn) {
+:where(.copy-panel, .redeem-panel .cp-label, .rp-msg, .rp-btn, .public-panel, .draw-card, .quota-panel, .qp-action, .dock-track, .tab, .btn, .icon-btn) {
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
@@ -88,7 +89,7 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 .ready .hero-inner { opacity: 1; }
 .ready .hero-shade { opacity: .002; }
 @media (prefers-reduced-motion: no-preference) {
-  .hero-shade, .copy-panel, .redeem-panel, .draw-card, .quota-panel { will-change: opacity; }
+  .hero-shade, .copy-panel, .redeem-panel, .public-panel, .draw-card, .quota-panel { will-change: opacity; }
   .hero-inner, .dock-pill, .view { will-change: transform; }
   .hero-inner:has(#fx:not([hidden])) { will-change: auto; }
   .ready .hero-inner { animation: hero-in 1.3s var(--ease-hero) backwards; }
@@ -167,7 +168,7 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
   align-content: safe center;
 }
 .draw-stage {
-  --draw-bottom: calc(max(60px, env(safe-area-inset-bottom)) + 37.5px + clamp(16px, 2dvh, 24px));
+  --draw-bottom: calc(var(--dock-bottom) + 37.5px + clamp(16px, 2dvh, 24px));
   --card-h: 156px;
   padding: 0;
   display: block;
@@ -184,7 +185,7 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
 .view { inline-size: min(clamp(400px, 30vw, 540px), 100%); display: grid; gap: 10px; }
 /* 仅移动容器。透明度留给玻璃表面，避免父级截断 backdrop 取样。 */
 .ready .view .rise { opacity: 1; }
-body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .dock-track) { scale: 1; transition: none; }
+body[data-dragging] :is(.copy-panel, .redeem-panel, .public-panel, .draw-card, .quota-panel, .dock-track) { scale: 1; transition: none; }
 
 /* 分离上浮与透明度。中途接管时，仅撤下 glass-fade，纵向弹簧自然走完。 */
 .rise { opacity: 0; }
@@ -209,7 +210,7 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
 /* ================= 统一 Apple iOS 26 物理折射液态玻璃材质 ================= */
 /* 供底部切换条 (.dock-track)、接入胶囊 (.copy-panel)、个人额度面板 (.quota-panel)、奖池卡片 (.draw-card) 与详情弹窗 (.draw-detail) 共用：
    中心 0 模糊全透明 + 边缘曲面物理折射与微色散 + 0.85px 追光镜面高光细边 + 紧致无回弹鼠标折射流。 */
-:is(.dock-track, .copy-panel, .redeem-panel, .draw-card, .draw-detail, .quota-panel) {
+:is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .draw-detail, .quota-panel) {
   --mx: 28%; --my: 20%; --ang: 158deg; --glow: 0;
   --rim-hi: .62; --rim-lo: .36; --lg-tint: transparent; --lg-spot: 120px 56px;
   overflow: hidden;
@@ -224,7 +225,7 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
     0 8px 24px -8px rgb(4 4 14 / .46),
     0 1px 2px rgb(4 4 14 / .2);
 }
-:is(.dock-track, .copy-panel, .redeem-panel, .draw-card, .draw-detail, .quota-panel)::before {
+:is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .draw-detail, .quota-panel)::before {
   content: ""; position: absolute; inset: 0; border-radius: inherit; padding: .85px; pointer-events: none; z-index: 2;
   background: linear-gradient(var(--ang), rgb(255 255 255 / var(--rim-hi)) 0%, rgb(255 255 255 / .13) 38%, rgb(255 255 255 / .05) 62%, rgb(206 226 255 / var(--rim-lo)) 100%);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
@@ -414,30 +415,17 @@ body[data-dragging], body[data-dragging] * {
 .rp-input::selection { background: rgb(255 95 168 / .36); color: #fff; }
 .rp-input:disabled { opacity: .55; cursor: not-allowed; }
 .rp-btn {
-  flex: none;
-  block-size: 23px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: .85px solid rgb(255 144 198 / .44);
-  background: linear-gradient(155deg, rgb(255 95 168 / .34), rgb(255 95 168 / .18));
-  box-shadow: inset 0 .6px .4px rgb(255 255 255 / .34);
-  color: #fff;
-  font-size: 11px;
-  font-weight: 560;
-  line-height: 1;
-  letter-spacing: .08em;
-  text-indent: .08em;
-  white-space: nowrap;
-  cursor: pointer;
-  display: inline-grid;
-  place-items: center;
-  text-shadow: 0 1px 3px rgb(4 4 14 / .52);
+  flex: none; block-size: 23px; padding: 0 11px;
+  border: 0; background: none; box-shadow: none;
+  color: rgb(241 244 255 / .82); font-size: 12px; font-weight: 400;
+  line-height: 1; letter-spacing: .08em; white-space: nowrap; cursor: pointer;
   touch-action: manipulation;
-  transition: background-color .18s, border-color .18s, opacity .18s, scale .14s cubic-bezier(.22, 1, .36, 1);
+  transition: color .18s, text-shadow .18s, opacity .18s;
 }
-.rp-btn:active { scale: .95; }
-.rp-btn:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 2px; }
-.rp-btn:disabled { cursor: not-allowed; opacity: .52; border-color: rgb(255 255 255 / .16); background: rgb(255 255 255 / .08); }
+.rp-btn:not(:disabled):is(:hover, :focus-visible) {
+  color: #fff; text-shadow: 0 0 6px rgb(255 255 255 / .68), 0 0 14px rgb(207 226 255 / .42);
+}
+.rp-btn:disabled { cursor: not-allowed; opacity: .52; }
 .rp-btn[data-busy] { animation: breathe .9s ease-in-out infinite alternate; }
 @media (prefers-reduced-motion: reduce) {
   .copy-panel, .cp-icon, .cp-state, .rp-label, .rp-msg, .rp-btn { transition: none; }
@@ -473,21 +461,24 @@ body[data-dragging], body[data-dragging] * {
 .empty { display: grid; gap: 14px; padding-block: 6px; font-size: 14px; color: var(--ink-2); }
 
 /* ================= 开奖页左侧 · 极简个人额度面板与下挂核销胶囊栈 ================= */
-/* 父容器仅负责定位与拖拽平移，不设透明度或滤镜，确保上下两块液态玻璃独立折射采样。 */
+/* 父容器仅负责定位与拖拽平移，不设透明度或滤镜，确保三块液态玻璃独立折射采样。 */
 .draw-left {
   --copy-ink: #eef1ff;
   --copy-muted: rgb(224 231 255 / .68);
   position: absolute;
   inset-inline-start: max(22px, min(2.8vw, 52px), env(safe-area-inset-left));
-  inset-block-start: max(20px, 20dvh);
+  --stack-top: max(var(--stage-top, 16px), min(12dvh, 100dvh - 900px));
+  inset-block-start: var(--stack-top);
   inline-size: min(306px, calc(100vw - 44px));
-  max-block-size: calc(80dvh - var(--draw-bottom) - var(--card-h) - 20px);
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
-  pointer-events: none;
+  max-block-size: calc(100dvh - var(--draw-bottom) - var(--card-h) - var(--stack-top) - 24px);
+  display: flex; flex-direction: column; gap: 10px;
+  overflow-y: auto; scrollbar-width: none; overscroll-behavior: contain;
+  pointer-events: auto;
 }
+.draw-left::-webkit-scrollbar, .public-scroll::-webkit-scrollbar { display: none; }
+.draw-left > .redeem-panel { flex: none; }
 .quota-panel {
+  flex: none;
   --lg-tint: rgb(9 11 26 / .2);
   --lg-spot: 210px 140px;
   position: relative;
@@ -501,10 +492,13 @@ body[data-dragging], body[data-dragging] * {
   pointer-events: auto;
 }
 .quota-panel > * { position: relative; z-index: 1; min-inline-size: 0; }
-.draw-stage[inert] :is(.quota-panel, .redeem-panel) { pointer-events: none; }
+.draw-stage[inert] :is(.draw-left, .quota-panel, .redeem-panel, .public-panel) { pointer-events: none; }
 @media (prefers-reduced-motion: no-preference) {
   .ready .draw-stage.is-entering:not(.taken) .quota-panel {
     animation: quota-in .68s var(--ease-spring) 36ms backwards, glass-fade .6s var(--ease-hero) 36ms backwards;
+  }
+  .ready .draw-stage.is-entering:not(.taken) .public-panel {
+    animation: quota-in .68s var(--ease-spring) 128ms backwards, glass-fade .6s var(--ease-hero) 128ms backwards;
   }
   .ready .draw-stage.is-entering:not(.taken) .redeem-panel {
     animation: quota-in .68s var(--ease-spring) 84ms backwards, glass-fade .6s var(--ease-hero) 84ms backwards;
@@ -521,7 +515,7 @@ body[data-dragging], body[data-dragging] * {
 .qp-grants {
   list-style: none; margin: 0; padding: 0 0 4px;
   display: grid; gap: 12px;
-  max-block-size: 214px; overflow-y: auto; scrollbar-width: none;
+  max-block-size: clamp(64px, 100dvh - 726px, 214px); overflow-y: auto; scrollbar-width: none;
 }
 .qp-grants::-webkit-scrollbar { display: none; }
 .qp-grant { display: grid; gap: 6px; }
@@ -555,6 +549,62 @@ body[data-dragging], body[data-dragging] * {
 }
 .qp-action:active { scale: .97; }
 .qp-action:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 2px; }
+
+/* 公共池的表单和列表复用同一块镜片，滚动只发生在内部。 */
+.public-panel {
+  position: relative; flex: none; display: grid; grid-template-rows: auto minmax(0,1fr);
+  --lg-tint: rgb(9 11 26 / .24); --lg-spot: 210px 140px;
+  border-radius: 18px; color: var(--copy-ink); text-shadow: 0 1px 4px rgb(4 4 14 / .58);
+  padding: 12px 0 10px; gap: 5px; pointer-events: auto;
+  max-block-size: clamp(128px, 100dvh - 599px, 248px);
+}
+.public-head, .public-model, .public-submit { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.public-head { padding-inline: 16px; min-block-size: 22px; }
+.public-head strong { font-size: 14px; font-weight: 560; letter-spacing: .04em; }
+.public-panel button {
+  color: #ffbfdd; font-size: 12.5px; background: none; border: 0; padding: 3px 0 3px 9px; cursor: pointer;
+}
+.public-panel button:is(:hover, :focus-visible) { color: white; text-shadow: 0 0 9px #ff9bce; }
+.public-panel button:disabled { opacity: .55; }
+.public-scroll { min-block-size: 0; overflow-y: auto; scrollbar-width: none; padding-inline: 16px; }
+.public-item + .public-item { border-block-start: 1px solid rgb(242 247 255 / .20); }
+.public-panel .public-model {
+  inline-size: 100%; padding: 9px 0; text-align: start; border-radius: 9px; color: var(--copy-ink);
+  font-variant-numeric: tabular-nums; transition: background-color .18s, color .18s;
+}
+.public-model:is(:hover, :focus-visible, [aria-expanded=true]) { background-color: rgb(255 255 255 / .075); }
+.public-model span:first-child { overflow-wrap: anywhere; }
+.public-model span:last-child { flex: none; color: #deefff; }
+.public-claim { display: grid; grid-template-rows: 0fr; opacity: 0; }
+.public-model[aria-expanded=true] + .public-claim { grid-template-rows: 1fr; opacity: 1; }
+.public-claim > div { overflow: hidden; min-block-size: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.public-claim small { flex: 1 1 130px; line-height: 1.4; font-size: 11px; color: #deefff; margin-block: 8px; }
+.public-claim button { border-radius: 12px; padding: 5px 9px; margin-block: 5px 8px; background: rgb(255 155 206 / .13); }
+.public-claim button:disabled { cursor: not-allowed; opacity: .42; }
+@media (prefers-reduced-motion: no-preference) {
+  .public-claim { transition: grid-template-rows .24s var(--ease-hero), opacity .2s; }
+}
+.public-empty { font-size: 12px; line-height: 1.55; color: rgb(226 233 255 / .84); margin: 5px 0; }
+.public-form { display: grid; gap: 6px; }
+.public-form :is(input,select) {
+  min-width: 0; width: 100%; padding: 6px 8px; border-radius: 9px; border: 1px solid rgb(255 255 255 / .19);
+  color: #fff; font: inherit; font-size: 12px; background: rgb(5 6 15 / .26); color-scheme: dark;
+}
+.public-form option { background: #252636; }
+.public-form input::placeholder { color: var(--copy-muted); }
+.public-submit input { flex: 1; }
+.public-submit button { flex: none; }
+.public-msg { margin: 0; font-size: 11px; color: #ffd8ed; overflow-wrap: anywhere; }
+.public-msg:empty { display: none; }
+@media (max-width: 720px), (orientation: portrait) {
+  .public-form :is(input,select) { font-size: 16px; }
+  .public-panel { max-block-size: clamp(120px, 100dvh - 500px, 235px); }
+}
+@media (max-height: 740px) {
+  .draw-left > .quota-panel { padding-block: 10px; gap: 6px; }
+  .draw-left .qp-grants { max-block-size: 72px; }
+  .draw-left > .public-panel { padding-block: 8px; }
+}
 
 /* ================= 开奖入口（底部滑块上方 · 中密边疏非线性横向滚轮） ================= */
 #view-draw {
@@ -601,9 +651,31 @@ body[data-dragging], body[data-dragging] * {
   grid-template-rows: auto 1fr auto auto;
 }
 .pool-list[data-wheel-dragging] .draw-card { cursor: grabbing; }
-.draw-card[data-offscreen] {
+.draw-card[data-offscreen], .note-card[data-offscreen] {
   backdrop-filter: none !important; -webkit-backdrop-filter: none !important; will-change: auto;
   pointer-events: none; opacity: 0 !important;
+}
+/* 每个槽位尺寸相同，轨道不裁切玻璃的背景采样。 */
+.note-rail {
+  --note-w: clamp(276px, 16vw, 304px); --note-h: 44px;
+  position: absolute; inset-inline: 0; inset-block-end: max(10px, env(safe-area-inset-bottom));
+  block-size: var(--note-h); pointer-events: none; user-select: none;
+}
+.note-track { list-style: none; margin: 0; padding: 0; }
+.note-track > li {
+  position: absolute; inset-block-start: 0; inset-inline-start: 50%; margin-inline-start: calc(var(--note-w) * -.5);
+  inline-size: var(--note-w); block-size: var(--note-h); visibility: hidden;
+}
+.note-track > li[data-active] { visibility: inherit; will-change: transform; }
+.note-card {
+  --lg-tint: rgb(9 11 26 / .30); position: relative; inline-size: 100%; block-size: 100%;
+  border-radius: 14px; padding-inline: 12px; display: grid; align-content: center; gap: 1px;
+  grid-template-columns: minmax(0, 1fr); white-space: nowrap; text-shadow: 0 1px 4px #06081f;
+  font-size: 12.5px; line-height: 17px; color: white; letter-spacing: 0;
+}
+.note-card small { color: #ffdaef; font-size: 10.5px; line-height: 13px; overflow: hidden; text-overflow: ellipsis; }
+@media (prefers-reduced-motion: no-preference) {
+  .ready .draw-stage.is-entering:not(.taken) .note-card { animation: glass-fade .6s var(--ease-hero) 128ms backwards; }
 }
 .draw-card[data-focal] {
   --rim-hi: .78;
@@ -695,7 +767,7 @@ body[data-dragging], body[data-dragging] * {
 .won-key { font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace; font-size: 14px; padding: 12px 14px; border-radius: 10px; border: var(--hair); word-break: break-all; }
 
 /* ================= 底部切换条（Apple iOS 26 物理折射液态玻璃） ================= */
-.dock { --dock-pink: 255 122 180; position: fixed; z-index: 5; inset-inline: 0; inset-block-end: max(60px, env(safe-area-inset-bottom)); display: flex; justify-content: center; pointer-events: none; }
+.dock { --dock-pink: 255 122 180; position: fixed; z-index: 5; inset-inline: 0; inset-block-end: var(--dock-bottom); display: flex; justify-content: center; pointer-events: none; }
 .dock-track {
   --lg-spot: 180px 84px;
   position: relative; display: flex; align-items: center; gap: 15px; padding: 0 16.5px; pointer-events: auto;
@@ -731,11 +803,7 @@ body[data-dragging], body[data-dragging] * {
   .icon-btn:hover { color: var(--ink); background: rgb(255 255 255 / .08); }
   .copy-panel:hover { color: #fff; --rim-hi: .78; }
   .redeem-panel:hover { --rim-hi: .76; }
-  .rp-btn:not(:disabled):hover {
-    background: linear-gradient(155deg, rgb(255 95 168 / .48), rgb(255 95 168 / .28));
-    border-color: rgb(255 166 210 / .66);
-  }
-  .quota-panel:hover { --rim-hi: .76; }
+  .public-panel:hover, .quota-panel:hover { --rim-hi: .76; }
   .qp-action:hover { background: rgb(255 95 168 / .32); border-color: rgb(255 156 204 / .62); }
   .btn:hover { opacity: .9; }
   .btn.line:hover { background: rgb(255 255 255 / .06); opacity: 1; }
@@ -765,11 +833,16 @@ body[data-dragging], body[data-dragging] * {
     --draw-bottom: var(--panel-bottom);
     --card-h: 148px;
   }
+  .note-rail {
+    --note-h: 38px;
+    inset-block-end: calc(var(--dock-bottom) + var(--dock-height) + 8px);
+  }
+  .draw-stage[data-has-notes] { --draw-bottom: calc(var(--panel-bottom) + 46px); }
   .draw-left {
     inset-inline-start: max(16px, env(safe-area-inset-left));
     inset-block-start: var(--stage-top);
     inline-size: min(296px, calc(100vw - max(32px, env(safe-area-inset-left) + env(safe-area-inset-right))));
-    max-block-size: calc(100dvh - var(--panel-bottom) - var(--card-h) - var(--stage-top) - 16px);
+    max-block-size: calc(100dvh - var(--draw-bottom) - var(--card-h) - var(--stage-top) - 16px);
     gap: 8px;
   }
   .quota-panel {
@@ -804,7 +877,6 @@ body[data-dragging], body[data-dragging] * {
   .rp-input { font-size: 16px; line-height: 24px; }
   .rp-input::placeholder { font-size: 12.5px; }
   .rp-btn { block-size: 27px; padding: 0 12px; font-size: 12px; }
-  .dock { inset-block-end: var(--dock-bottom); }
   .dock-track { gap: 10px; padding: 0 11px; --lg-spot: 120px 56px; }
   .tab { inline-size: 62.08px; block-size: var(--dock-height); padding: 6px 14px 7px; font-size: 12px; }
   .dock-pill {
@@ -834,8 +906,8 @@ body[data-dragging], body[data-dragging] * {
 @media (max-width: 1024px), (pointer: coarse), (hover: none) {
   .stage { overflow-y: hidden; }
   :where(.screens, .screens *, .dock-track, .dock-track *) { touch-action: pinch-zoom; }
-  :where(.qp-grants, .qp-grants *, .draw-detail, .draw-detail *) { touch-action: pan-y pinch-zoom; }
-  :where(.rp-input, .rp-btn) { touch-action: manipulation; }
+  :where(.qp-grants, .qp-grants *, .public-scroll, .public-scroll *, .draw-detail, .draw-detail *) { touch-action: pan-y pinch-zoom; }
+  :where(.rp-input, .rp-btn, .public-panel button, .public-form :is(input, select)) { touch-action: manipulation; }
   :is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .draw-detail, .quota-panel)::before {
     content: none;
   }
@@ -863,7 +935,7 @@ body[data-dragging], body[data-dragging] * {
       inset 0 .7px 0 rgb(255 255 255 / .36),
       0 10px 24px -8px rgb(4 4 14 / .5);
   }
-  :is(.draw-card[data-focal], .copy-panel[data-copied], .redeem-panel:focus-within, .redeem-panel[data-ok], .redeem-panel[data-err], .dock-track:active, .copy-panel:active, .draw-card:active) {
+  :is(.draw-card[data-focal], .copy-panel[data-copied], .redeem-panel:focus-within, .public-panel:focus-within, .redeem-panel[data-ok], .redeem-panel[data-err], .dock-track:active, .copy-panel:active, .draw-card:active) {
     --mob-rim: .34;
   }
 }
@@ -936,12 +1008,43 @@ body[data-dragging], body[data-dragging] * {
           <button class="rp-btn" id="redeem-btn" type="submit">兑换</button>
         </div>
       </form>
+      <aside class="public-panel" id="public-panel" aria-labelledby="public-title">
+        <div class="public-head">
+          <strong id="public-title">公共池</strong>
+          <button type="button" id="public-toggle" aria-controls="public-form" aria-expanded="false" hidden>捐赠</button>
+        </div>
+        <div class="public-scroll" id="public-scroll">
+          <p class="public-msg" id="public-msg" role="status"></p>
+          <div id="public-list"></div>
+          <template id="public-row">
+            <div class="public-item">
+              <button type="button" class="public-model" aria-expanded="false"><span></span><span></span></button>
+              <div class="public-claim" inert><div>
+                <small></small>
+                <button type="button" value="1">领 1 次</button>
+                <button type="button" value="3">领 3 次</button>
+              </div></div>
+            </div>
+          </template>
+          <form id="public-form" class="public-form" autocomplete="off" hidden>
+            <select id="public-model" aria-label="捐赠模型和可捐次数" required></select>
+            <input id="public-note" type="text" aria-label="捐赠留言" placeholder="选填留言 · 最多 20 字，保留 24 小时">
+            <div class="public-submit">
+              <input id="public-amount" type="number" inputmode="numeric" aria-label="捐赠次数" min="1" step="1" value="1" required>
+              <button id="public-submit" type="submit">确认捐赠</button>
+            </div>
+          </form>
+        </div>
+      </aside>
     </div>
     <section class="view" id="view-draw" role="tabpanel" aria-labelledby="tab-draw" aria-roledescription="carousel">
       <!-- 底部滑块上方多奖池非线性横向滚轮，卡片由脚本按 /claim/status 返回的奖池渲染 -->
       <ul class="pool-list" id="pool-list" aria-label="奖池横向滚轮"></ul>
       <p class="sr-only" id="wheel-status" role="status" aria-live="polite"></p>
     </section>
+    <div class="note-rail" id="note-rail" aria-label="社区捐赠寄语" hidden>
+      <ul class="note-track" id="note-track"></ul>
+    </div>
   </div>
 </main>
 
@@ -1051,7 +1154,7 @@ function formatRewardSummary(pool) {
     && pool.reward_key_ttl_hours !== ''
     && Number(pool.reward_key_ttl_hours) === 0;
   const ttlHours = hasZeroTtl ? 0 : (Number(pool.reward_key_ttl_hours) || 24);
-  const ttlText = ttlHours === 0
+  const ttlText = pool.reward_quota_day ? '本额度日结束时到期' : ttlHours === 0
     ? '永久有效'
     : `有效 ${Number.isInteger(ttlHours) ? `${ttlHours}h` : `${ttlHours.toFixed(1)}h`}`;
   return `奖励：${modelText} · ${quotaText} · ${ttlText}`;
@@ -1339,6 +1442,140 @@ redeemForm.addEventListener('submit', async e => {
 });
 
 // ================= 开奖页左侧：极简个人额度分项列表 =================
+const publicPanel = $('#public-panel'), publicList = $('#public-list'), publicForm = $('#public-form');
+const publicToggle = $('#public-toggle'), publicModel = $('#public-model'), publicAmount = $('#public-amount');
+const publicNote = $('#public-note'), publicMsg = $('#public-msg'), publicSubmit = $('#public-submit');
+let poolSignature = '', expandedModel = '', poolBusy = false;
+
+function showDonation(open) {
+  publicList.hidden = open;
+  publicForm.hidden = !open;
+  publicToggle.setAttribute('aria-expanded', String(open));
+  setText(publicToggle, open ? '取消' : '捐赠');
+  setText(publicMsg, '');
+  $('#public-scroll').scrollTop = 0;
+}
+function updateDonationLimit() {
+  const choice = appStatus.public_pool?.donatable.find(item => item.model === publicModel.value);
+  publicAmount.max = String(choice?.max || 0);
+}
+function renderPublicPool() {
+  const pool = appStatus.public_pool;
+  if (!pool) return;
+  const signature = JSON.stringify([pool.enabled, pool.donatable, pool.models.map(item => item.model)]);
+  if (signature !== poolSignature) {
+    poolSignature = signature;
+    const canDonate = pool.enabled && pool.donatable.length > 0;
+    publicToggle.hidden = !canDonate;
+    if (!canDonate && !publicForm.hidden) showDonation(false);
+    const selected = publicModel.value;
+    publicModel.replaceChildren(...pool.donatable.map(item =>
+      new Option(item.model + ' · 可捐 ' + item.max + ' 次', item.model)));
+    if (pool.donatable.some(item => item.model === selected)) publicModel.value = selected;
+    updateDonationLimit();
+    publicList.replaceChildren();
+    if (!pool.enabled || !pool.models.length) {
+      const empty = document.createElement('p');
+      empty.className = 'public-empty';
+      empty.textContent = pool.enabled ? '暂无共享额度，欢迎捐赠。' : '公共池暂时关闭。';
+      publicList.append(empty);
+    } else {
+      for (const { model } of pool.models) {
+        const row = $('#public-row').content.firstElementChild.cloneNode(true);
+        row.dataset.model = model;
+        $('.public-model span', row).textContent = model;
+        publicList.append(row);
+      }
+    }
+  }
+  if (!pool.enabled) return;
+  const quota = pool.claim_quota;
+  const unverified = statusLoaded && (!appStatus.authenticated || !appStatus.verified);
+  const unlimited = appStatus.active_keys.some(k => k.source === 'user' && k.unlimited_quota);
+  const reason = unlimited ? '专属密钥已是常驻畅享额度，无需领取' : appStatus.key_disabled ? '当前专属密钥已停用' : '';
+  pool.models.forEach((item, i) => {
+    const row = publicList.children[i], open = item.model === expandedModel;
+    const toggle = $('.public-model', row), box = $('.public-claim', row);
+    toggle.setAttribute('aria-expanded', String(open));
+    box.inert = !open;
+    setText(toggle.lastElementChild, '余 ' + item.remaining + ' 次');
+    setText($('small', box), reason || (unverified ? '验证身份后可领 · 10 分钟限领 10 次' : `10 分钟内还可领 ${quota.remaining} / ${quota.limit} 次`));
+    for (const btn of box.querySelectorAll('button')) {
+      btn.disabled = poolBusy || !!reason || Math.min(item.remaining, unverified ? quota.limit : quota.remaining) < Number(btn.value);
+    }
+  });
+}
+
+async function submitPublicPool(url, payload, donation = false) {
+  if (poolBusy) return;
+  poolBusy = publicSubmit.disabled = publicToggle.disabled = true;
+  renderPublicPool();
+  setText(publicMsg, donation ? '正在捐赠…' : '正在领取…');
+  try {
+    const resp = await fetch(url, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (resp.status === 401) { location.href = '/claim/login'; return; }
+    if (!resp.ok) {
+      setText(publicMsg, typeof data.detail === 'string' ? data.detail : '请刷新后核对额度');
+      void refreshStatus();
+      return;
+    }
+    if (donation) {
+      publicForm.reset();
+      showDonation(false);
+    }
+    applyStatusPayload(data.status);
+    setText(publicMsg, donation ? '已捐赠，谢谢你的分享！' : `已领取 ${payload.model} × ${payload.amount}，已充入专属密钥`);
+  } catch {
+    setText(publicMsg, '未能确认结果，请刷新核对额度');
+  } finally {
+    poolBusy = publicSubmit.disabled = publicToggle.disabled = false;
+    renderPublicPool();
+    $('#public-scroll').scrollTop = 0;
+  }
+}
+
+publicList.addEventListener('click', e => {
+  const button = e.target.closest('button');
+  if (!button || poolBusy) return;
+  const row = button.closest('.public-item'), model = row.dataset.model;
+  if (button.classList.contains('public-model')) {
+    expandedModel = expandedModel === model ? '' : model;
+    setText(publicMsg, '');
+    renderPublicPool();
+    if (expandedModel && reduceMotion.matches) row.scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  if (!appStatus.authenticated || !appStatus.verified) {
+    if (appStatus.oauth_configured) location.href = '/claim/login';
+    else setText(publicMsg, 'Discord 认证暂未开放');
+    return;
+  }
+  void submitPublicPool('/claim/public-pool/claim', { model, amount: Number(button.value) });
+});
+publicList.addEventListener('transitionend', e => {
+  if (e.propertyName === 'grid-template-rows' && !e.target.inert) {
+    e.target.parentElement.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+});
+publicToggle.addEventListener('click', () => showDonation(publicForm.hidden));
+publicModel.addEventListener('change', updateDonationLimit);
+publicForm.addEventListener('submit', e => {
+  e.preventDefault();
+  const note = publicNote.value.trim();
+  if (Array.from(note).length > 20) {
+    setText(publicMsg, '留言最多 20 字');
+    return;
+  }
+  void submitPublicPool('/claim/public-pool/donate', {
+    model: publicModel.value, amount: Number(publicAmount.value), note,
+  }, true);
+});
+
 const quotaPanel = $('#quota-panel');
 const qpUser = $('#qp-user'), qpNote = $('#qp-note'), qpGrants = $('#qp-grants'), qpAction = $('#qp-action');
 let quotaBarFills = [];
@@ -1357,100 +1594,66 @@ function formatRemainTtl(expiresAtSec, nowSec) {
   return `剩 ${Math.ceil(diffSec / 86400)}d`;
 }
 
+function baseModelId(raw) {
+  return String(raw).trim().toLowerCase().replace(/^models\//, '')
+    .replace(/[(（]不支持工具调用[)）]$/, '').trim()
+    .replace(/(?:-(?:流式|假流式|抗截断|stream|fake|nt)|[:-](?:none|minimal|low|medium|high|xhigh))+$/, '');
+}
+
 function collectQuotaBuckets() {
   const nowSec = serverNowMs() / 1000;
   const u = appStatus.user || {};
   const displayName = String(u.display_name || u.username || '已验证成员').trim();
-  const activeKeys = Array.isArray(appStatus.active_keys) ? appStatus.active_keys : [];
-  const buckets = [];
-  const seenGrants = new Set();
+  const groups = new Map(), seenGrants = new Set();
 
-  for (const tok of activeKeys) {
-    if (!tok || typeof tok !== 'object') continue;
-    const baseUnlimited = Boolean(tok.unlimited_quota);
-    const baseQuota = Math.max(0, Number(tok.quota_requests) || 0);
-    const baseUsed = Math.max(0, Number(tok.used_requests) || 0);
-    const baseMq = tok.model_quotas && typeof tok.model_quotas === 'object' ? Object.entries(tok.model_quotas) : [];
-
-    if (baseUnlimited) {
-      buckets.push({
-        title: tok.source === 'user' ? '专属密钥常驻畅享' : (tok.pool_title || tok.name || '独立畅享密钥'),
-        remText: '不限次数',
-        ttlText: formatRemainTtl(tok.expires_at, nowSec),
-        pct: 100,
-        exhausted: false,
-      });
-    } else if (baseQuota > 0) {
-      const rem = Math.max(0, baseQuota - baseUsed);
-      buckets.push({
-        title: tok.source === 'user' ? '专属密钥基础额度' : (tok.pool_title || tok.name || '奖池密钥额度'),
-        remText: rem > 0 ? `${rem} / ${baseQuota}` : '已用完',
-        ttlText: formatRemainTtl(tok.expires_at, nowSec),
-        pct: Math.max(0, Math.min(100, (rem / baseQuota) * 100)),
-        exhausted: rem <= 0,
-      });
-    } else if (baseMq.length) {
-      let mTot = 0, mRem = 0;
-      for (const [pat, lim] of baseMq) {
-        const cap = Math.max(0, Number(lim) || 0);
-        const used = Math.max(0, Number(tok.used_model_quotas?.[pat]) || 0);
-        mTot += cap;
-        mRem += Math.max(0, cap - used);
-      }
-      buckets.push({
-        title: `分模型 (${baseMq.map(([k]) => k).slice(0, 2).join(', ')})`,
-        remText: mRem > 0 ? `${mRem} / ${mTot}` : '已用完',
-        ttlText: formatRemainTtl(tok.expires_at, nowSec),
-        pct: mTot > 0 ? Math.max(0, Math.min(100, (mRem / mTot) * 100)) : 0,
-        exhausted: mRem <= 0,
-      });
+  function add(item, patterns, total, used, unlimited = false) {
+    const models = [...new Set((patterns || []).map(baseModelId).filter(Boolean))].sort();
+    const key = !models.length || models.includes('*') ? '*' : models.join(' / ');
+    if (!groups.has(key)) {
+      const title = key === '*' ? '全模型通用' : models.length > 2
+        ? models.slice(0, 2).join(', ') + ' 等 ' + models.length + ' 项' : key;
+      groups.set(key, { title, rem: 0, tot: 0, unlimited: false, first: Infinity, last: 0, permanent: false });
     }
-
-    for (const g of (Array.isArray(tok.active_grants) ? tok.active_grants : [])) {
-      if (!g || (g.id && seenGrants.has(g.id))) continue;
-      if (g.id) seenGrants.add(g.id);
-      const gQuota = Math.max(0, Number(g.quota_requests) || 0);
-      const gUsed = Math.max(0, Number(g.used_requests) || 0);
-      const gMq = g.model_quotas && typeof g.model_quotas === 'object' ? Object.entries(g.model_quotas) : [];
-      const exhausted = Boolean(g.is_exhausted);
-
-      if (gQuota <= 0 && !gMq.length) {
-        buckets.push({
-          title: String(g.title || '限时畅享奖励'),
-          remText: exhausted ? '已失效' : '不限次数',
-          ttlText: formatRemainTtl(g.expires_at, nowSec),
-          pct: exhausted ? 0 : 100,
-          exhausted,
-        });
-      } else if (gQuota > 0) {
-        const rem = exhausted ? 0 : Math.max(0, gQuota - gUsed);
-        buckets.push({
-          title: String(g.title || (g.source_type === 'pool' ? '奖池中签额度' : '社区额度补给')),
-          remText: rem > 0 ? `${rem} / ${gQuota}` : '已用完',
-          ttlText: formatRemainTtl(g.expires_at, nowSec),
-          pct: Math.max(0, Math.min(100, (rem / gQuota) * 100)),
-          exhausted: rem <= 0,
-        });
-      } else {
-        let mTot = 0, mRem = 0;
-        for (const [pat, lim] of gMq) {
-          const cap = Math.max(0, Number(lim) || 0);
-          const used = Math.max(0, Number(g.used_model_quotas?.[pat]) || 0);
-          mTot += cap;
-          mRem += exhausted ? 0 : Math.max(0, cap - used);
-        }
-        const label = gMq.map(([k]) => k).slice(0, 2).join(', ');
-        buckets.push({
-          title: g.title ? `${g.title} · ${label}` : label,
-          remText: mRem > 0 ? `${mRem} / ${mTot}` : '已用完',
-          ttlText: formatRemainTtl(g.expires_at, nowSec),
-          pct: mTot > 0 ? Math.max(0, Math.min(100, (mRem / mTot) * 100)) : 0,
-          exhausted: mRem <= 0,
-        });
-      }
+    const b = groups.get(key);
+    const exp = item.expires_at || Infinity;
+    const rem = item.is_exhausted ? 0 : Math.max(0, total - (used || 0));
+    b.rem += rem;
+    b.tot += total;
+    b.last = Math.max(b.last, exp);
+    if (rem || unlimited) {
+      b.unlimited ||= unlimited;
+      b.permanent ||= exp === Infinity;
+      b.first = Math.min(b.first, exp);
     }
   }
 
+  function collect(item) {
+    if (item.expires_at && item.expires_at <= nowSec) return;
+    const quotas = Object.entries(item.model_quotas || {});
+    if (quotas.length) {
+      for (const [pat, lim] of quotas) add(item, [pat], lim, item.used_model_quotas?.[pat]);
+    } else if (item.unlimited_quota || item.quota_requests > 0) {
+      add(item, item.allowed_models, item.quota_requests || 0, item.used_requests, !!item.unlimited_quota);
+    }
+  }
+  for (const tok of appStatus.active_keys || []) {
+    collect(tok);
+    for (const g of tok.active_grants || []) {
+      if (seenGrants.has(g.id)) continue;
+      seenGrants.add(g.id);
+      collect(g);
+    }
+  }
+
+  const buckets = Array.from(groups.values(), b => {
+    const exhausted = !b.unlimited && !b.rem;
+    return {
+      title: b.title, exhausted,
+      remText: b.unlimited ? '不限次数' : b.rem ? `${b.rem} / ${b.tot}` : '已用完',
+      pct: b.unlimited ? 100 : b.tot ? b.rem / b.tot * 100 : 0,
+      ttlText: formatRemainTtl(exhausted ? b.last : b.permanent ? null : b.first, nowSec),
+    };
+  });
   buckets.sort((a, b) => Number(a.exhausted) - Number(b.exhausted));
   return { displayName, buckets };
 }
@@ -1471,7 +1674,7 @@ function renderQuotaPanel() {
   if (!appStatus.authenticated || !appStatus.verified) {
     setText(qpUser, appStatus.needs_reverify ? '身份组待重新验证' : '尚未连接 Discord');
     qpNote.hidden = false;
-    setText(qpNote, '验证身份后即可在此查看各份中签额度与剩余时间。');
+    setText(qpNote, '验证身份后即可查看各模型额度与剩余时间。');
     qpGrants.hidden = true;
     qpGrants.replaceChildren();
     qpAction.hidden = false;
@@ -1507,7 +1710,7 @@ function renderQuotaPanel() {
       row.className = 'qp-grant-row';
       const title = document.createElement('span');
       title.className = 'qp-grant-title';
-      title.textContent = b.title;
+      title.textContent = title.title = b.title;
       const meta = document.createElement('span');
       meta.className = 'qp-grant-meta';
       const rem = document.createElement('span');
@@ -2148,6 +2351,7 @@ drawBtn.addEventListener('click', async () => {
 // ================= 状态拉取与定时倒计时触发 =================
 function applyStatusPayload(data) {
   if (!data || typeof data !== 'object') return;
+  if (data.server_now < appStatus.server_now) return;
   if (Number.isFinite(data.server_now)) {
     clockOffsetMs = data.server_now * 1000 - Date.now();
   }
@@ -2308,12 +2512,13 @@ function cancelNav() {
   navFrame = 0;
 }
 
-// 单时钟：切页与开奖滚轮在同一回调里按同一 now 写完 DOM，rain.js 随后用这一帧的相机画 WebGL。
+// 单时钟：切页、开奖滚轮与寄语轨道在同一回调里按同一 now 写完 DOM，rain.js 随后用这一帧的相机画 WebGL。
 function runBeforeRainFrame(now) {
   frameNow = now;
   try {
     runNav(now);
     poolWheel.pump(now);
+    noteRail.pump(now);
     if (countFrame === -1 && now !== countDue) stepCounts(now);
   } finally {
     frameNow = -1;
@@ -2341,8 +2546,11 @@ function flushQuota() {
   if (!quotaPending) return;
   quotaPending = false;
   renderQuotaPanel();
+  renderPublicPool();
+  noteRail.update(appStatus.public_pool?.notes || []);
   liquidGlass.ensure(quotaPanel);
   liquidGlass.ensure(redeemPanel);
+  liquidGlass.ensure(publicPanel);
 }
 
 function flushPools() {
@@ -2351,7 +2559,7 @@ function flushPools() {
   renderPoolList();
 }
 let pan = -6.6, tilt = -3.6, zoom = .28;
-const pose = { out: 0, shift: 0, alpha: 1, keyAlpha: 1, redeemAlpha: 1, hero: 0, shade: 0, mark: 0, pill: 0 };
+const pose = { out: 0, shift: 0, alpha: 1, keyAlpha: 1, redeemAlpha: 1, publicAlpha: 1, hero: 0, shade: 0, mark: 0, pill: 0 };
 
 // 首页驻留时只预热开场会露面的卡片，每次一张，先等位移贴图后台解码完成再脉冲上屏，切页或手势接管立即暂停。
 const cardWarmup = (() => {
@@ -2375,6 +2583,7 @@ const cardWarmup = (() => {
   function nextCandidate() {
     if (quotaPanel.isConnected && !warmed.has(quotaPanel)) return quotaPanel;
     if (redeemPanel.isConnected && !warmed.has(redeemPanel)) return redeemPanel;
+    if (publicPanel.isConnected && !warmed.has(publicPanel)) return publicPanel;
     for (const { btn: el } of activeCards) {
       if (el.isConnected && !warmed.has(el)) return el;
     }
@@ -2461,6 +2670,168 @@ const cardWarmup = (() => {
 // 1. 空间密度：中心 (u = 0) 导数 dX/du 最小，首张卡片停在底部滑块正上方中央，中心邻近保持约 41px 舒展呼吸间距，向两侧渐次拉开至稀疏；
 // 2. 速度梯度：滚动时屏幕速度 |dX/dt| = (dX/du) * |ds/dt|，越靠近两侧边缘的卡片滑动速度自然越快，滑入中心时柔和减速驻留；
 // 3. 入场编舞：切入开奖页时所有卡片从画面右侧视口外按 68ms 梯次依次滑入，采用快起柔收的现代混合弹簧曲线轻盈落位，中途随时可滚轮或拖拽无缝接管。
+// 两条轨道共用同一条单调水平曲线，中心慢、边缘快。
+function wheelX(u, w) {
+  const u2 = u * u;
+  const su = Math.sqrt(u2 + .16) - .4;
+  return w * u * (1.095 + .058 * su + .0095 * u2);
+}
+
+function edgeFade(x, halfVw) {
+  return 1 - .58 * clamp01((Math.abs(x) - halfVw * .72) / Math.max(120, halfVw * .32));
+}
+
+const noteRail = (() => {
+  const rail = $('#note-rail'), track = $('#note-track'), slots = [];
+  let notes = [], pos = 0, stride = 1, raf = 0, last = 0, lastNoteNow = -1, due = -1, alpha = 1;
+  let noteW = 0, halfVw = 0, layoutKnown = false, lastVw = window.innerWidth || 0;
+
+  function runNoteFrame(now) {
+    const prev = frameNow;
+    frameNow = now;
+    try { frame(now); } finally { frameNow = prev; }
+  }
+  function schedule() {
+    if (raf) return;
+    if (rain?.isLooping?.()) {
+      raf = -1;
+      due = frameNow;
+    } else {
+      raf = requestAnimationFrame(runNoteFrame);
+    }
+  }
+  function unschedule() {
+    if (raf > 0) cancelAnimationFrame(raf);
+    raf = 0;
+  }
+  function rehome() {
+    if (raf === -1) raf = requestAnimationFrame(runNoteFrame);
+  }
+  function measure() {
+    if (!slots.length) return;
+    const w = slots[0].li.offsetWidth;
+    const rw = rail.offsetWidth;
+    if (w > 40 && rw > 40) {
+      noteW = w;
+      halfVw = rw / 2;
+      layoutKnown = true;
+    } else {
+      const cssW = parseFloat(getComputedStyle(rail).getPropertyValue('--note-w'));
+      if (cssW > 40) noteW = cssW;
+      halfVw = (window.innerWidth || document.documentElement.clientWidth || 1440) / 2;
+    }
+  }
+
+  // 只在第一次收到寄语时分配。整圈滚过后复用原槽位、SVG filter 和同尺寸静态镜片。
+  function allocate() {
+    for (let i = 0; i < 10; i++) {
+      const li = document.createElement('li'), card = document.createElement('div');
+      const by = document.createElement('small'), text = document.createElement('span');
+      card.className = 'note-card';
+      card.setAttribute('data-offscreen', '');
+      card.append(by, text);
+      li.append(card);
+      track.append(li);
+      slots.push({ li, card, by, text, active: false, entry: null });
+      liquidGlass.ensure(card);
+    }
+    layoutKnown = false;
+  }
+
+  function show(slot, active) {
+    if (active === slot.active) return;
+    slot.active = active;
+    slot.li.toggleAttribute('data-active', active);
+    slot.card.toggleAttribute('data-offscreen', !active);
+  }
+
+  function paint() {
+    const still = reduceMotion.matches;
+    const first = Math.floor(pos / stride) - slots.length / 2 + 1;
+    for (let i = first; i < first + slots.length; i++) {
+      const slot = slots[(i % slots.length + slots.length) % slots.length];
+      const u = i * stride - pos;
+      const x = wheelX(u, noteW);
+      const scale = 1 - .085 * Math.tanh(.28 * u * u);
+      const active = still ? i === 0 : Math.abs(x) <= halfVw + noteW * .5 * scale + 12;
+      show(slot, active);
+      if (!active) continue;
+      const entry = notes[(i % notes.length + notes.length) % notes.length];
+      if (slot.entry !== entry) {
+        slot.entry = entry;
+        const tag = entry.model ? ' · ' + entry.model + (entry.amount ? ' × ' + entry.amount : '') : '';
+        setText(slot.by, entry.author + tag);
+        setText(slot.text, entry.content);
+      }
+      slot.li.style.transform = `translate3d(${x}px, 0, 0) scale(${scale})`;
+      const opacity = Math.round(alpha * edgeFade(x, halfVw) * 1000) / 1000;
+      if (slot.opacity !== opacity) {
+        slot.opacity = opacity;
+        slot.card.style.opacity = opacity;
+      }
+    }
+  }
+
+  function frame(now) {
+    raf = 0;
+    if (now === lastNoteNow) {
+      schedule();
+      return;
+    }
+    lastNoteNow = now;
+    const dt = last ? Math.min(.12, Math.max(0, (now - last) / 1000)) : 0;
+    last = now;
+    pos += .22 * dt;
+    paint();
+    schedule();
+  }
+
+  function sync() {
+    const paused = rail.hidden || document.hidden || stages.draw.hasAttribute('data-parked') || visible !== 'draw';
+    if (paused || reduceMotion.matches) {
+      unschedule();
+      last = 0;
+      lastNoteNow = -1;
+    }
+    if (paused) {
+      for (const slot of slots) show(slot, false);
+      return;
+    }
+    if (!layoutKnown || !noteW || !halfVw) measure();
+    if (reduceMotion.matches) pos = 0;
+    paint();
+    if (!raf && !reduceMotion.matches) schedule();
+  }
+  addEventListener('resize', () => {
+    if (window.innerWidth !== lastVw) {
+      lastVw = window.innerWidth;
+      layoutKnown = false;
+    }
+    sync();
+  });
+  new ResizeObserver(() => { if (!rail.hidden && slots.length) measure(); }).observe(rail);
+  document.addEventListener('visibilitychange', sync);
+  reduceMotion.addEventListener('change', sync);
+  return {
+    sync, rehome,
+    pump(now) { if (raf === -1 && now !== due) frame(now); },
+    fade(value) {
+      alpha = value;
+      if (!raf && !rail.hidden && !document.hidden && visible === 'draw') paint();
+    },
+    update(items) {
+      notes = items;
+      const wasHidden = rail.hidden;
+      rail.hidden = !notes.length;
+      if (wasHidden && !rail.hidden) layoutKnown = false;
+      stages.draw.toggleAttribute('data-has-notes', !rail.hidden);
+      if (!rail.hidden && !slots.length) allocate();
+      stride = notes.length === 1 ? 3 : notes.length === 2 ? 2 : 1;
+      sync();
+    },
+  };
+})();
+
 const poolWheel = (() => {
   const statusEl = $('#wheel-status');
   let pos = 0, target = 0, vel = 0, wheelRaw = 0;
@@ -2534,12 +2905,7 @@ const poolWheel = (() => {
     }
   }
 
-  // 非线性位置映射 X(u) 与导数 dX/du（单调奇函数，在 u=0 处 C^∞ 光滑）
-  function wheelX(u, w = cardW) {
-    const u2 = u * u;
-    const su = Math.sqrt(u2 + .16) - .4;
-    return w * u * (1.095 + .058 * su + .0095 * u2);
-  }
+  // 水平映射的导数，用于反解指针位置。
   function wheelDx(u, w = cardW) {
     const u2 = u * u;
     const root = Math.sqrt(u2 + .16);
@@ -2612,7 +2978,7 @@ const poolWheel = (() => {
 
   // 单调轨道可反解可见槽位。只给阴影留 24px，整张卡片离开后撤掉合成提示。
   const limit = () => vw * .5 + cardW * .5 + 24;
-  const inOpeningView = i => wheelX(i) <= limit();
+  const inOpeningView = i => wheelX(i, cardW) <= limit();
 
   function retire(card) {
     if (!activeCards.delete(card)) return;
@@ -2645,7 +3011,7 @@ const poolWheel = (() => {
     for (let i = first; i <= last; i++) {
       const card = orderedCards[i];
       const u = i - pos;
-      let x = wheelX(u);
+      let x = wheelX(u, cardW);
       let y = Math.min(16, 2.1 * u * u);
       let scale = 1 - .108 * Math.tanh(.3 * u * u);
       let enterAlpha = 1;
@@ -2675,9 +3041,8 @@ const poolWheel = (() => {
         card.focal = focal;
         card.btn.toggleAttribute('data-focal', focal);
       }
-      const edgeFade = reduceMotion.matches ? 1
-        : 1 - .58 * clamp01((Math.abs(x) - halfVw * .72) / Math.max(120, halfVw * .32));
-      const alpha = parked ? 1 : Math.round(clamp01(enterAlpha * edgeFade) * 1000) / 1000;
+      const fade = reduceMotion.matches ? 1 : edgeFade(x, halfVw);
+      const alpha = parked ? 1 : Math.round(clamp01(enterAlpha * fade) * 1000) / 1000;
       if (card.alpha !== alpha) {
         card.alpha = alpha;
         card.btn.style.opacity = alpha;
@@ -2908,6 +3273,7 @@ const poolWheel = (() => {
 
   // 滚轮与触控板双指滑动：在开奖页任意位置滚动均可顺滑驱动横向滚轮
   addEventListener('wheel', e => {
+    if (e.target.closest?.('.draw-left')) return;
     if (visible !== 'draw' || stages.draw.inert || detail.open || gesture?.axis === 'x' || e.ctrlKey) return;
     const grantScroller = e.target.closest?.('.qp-grants');
     if (grantScroller && grantScroller.scrollHeight > grantScroller.clientHeight && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) return;
@@ -2974,7 +3340,7 @@ const poolWheel = (() => {
       if (entering) drag.holdAt = lastNow || enterAt;
       drag.startPos = pos;
       drag.startU = drag.grabbed ? drag.grabbed.index - pos : invWheelX(drag.startX - vw * .5);
-      drag.anchorX = wheelX(drag.startU);
+      drag.anchorX = wheelX(drag.startU, cardW);
       vel = 0;
       poolList.setAttribute('data-wheel-dragging', '');
       document.body.setAttribute('data-dragging', '');
@@ -3129,8 +3495,11 @@ function paintPanel() {
     drawView.style.transform = pose.out > 0 ? 'none' : 'translate3d(' + pose.shift + 'px,0,0)';
     const qAlpha = clamp01(pose.alpha * (1 - pose.out * .35));
     const rAlpha = clamp01(pose.redeemAlpha * (1 - pose.out * .35));
+    const pAlpha = clamp01(pose.publicAlpha * (1 - pose.out * .35));
     quotaPanel.style.opacity = qAlpha;
     redeemPanel.style.opacity = rAlpha;
+    publicPanel.style.opacity = pAlpha;
+    noteRail.fade(pAlpha);
     drawLeft.style.transform = (pose.out > 0 || pose.shift)
       ? 'translate3d(' + (pose.out > 0 ? (-24 * pose.out).toFixed(2) : (pose.shift * .5).toFixed(2)) + 'px,0,0)'
       : '';
@@ -3191,6 +3560,7 @@ function takeOver() {
   } else {
     pose.alpha = Number(getComputedStyle(quotaPanel).opacity);
     pose.redeemAlpha = Number(getComputedStyle(redeemPanel).opacity);
+    pose.publicAlpha = Number(getComputedStyle(publicPanel).opacity);
   }
   stage.classList.add('taken');
   paintPanel();
@@ -3204,8 +3574,10 @@ function parkDrawStage() {
   drawLeft.style.removeProperty('transform');
   quotaPanel.style.removeProperty('opacity');
   redeemPanel.style.removeProperty('opacity');
+  publicPanel.style.removeProperty('opacity');
   resetSlots();
   poolWheel.resetParked();
+  noteRail.sync();
   if (!gesture && !navFrame) {
     liquidGlass.reset();
     cardWarmup.schedule();
@@ -3220,6 +3592,7 @@ function handOff() {
   if (leavingDraw) {
     quotaPanel.style.opacity = '0';
     redeemPanel.style.opacity = '0';
+    publicPanel.style.opacity = '0';
     drawLeft.style.transform = 'translate3d(-24px,0,0)';
   } else {
     old.setAttribute('data-parked', '');
@@ -3230,7 +3603,7 @@ function handOff() {
   }
   // 重置只发生在交接后。开奖滚轮若正在沿轨道滑出右侧，则在后台继续滑完再停放。
   pose.out = pose.shift = 0;
-  pose.alpha = pose.keyAlpha = pose.redeemAlpha = 1;
+  pose.alpha = pose.keyAlpha = pose.redeemAlpha = pose.publicAlpha = 1;
   visible = current;
   const stage = stages[visible];
   const wasRollingDraw = visible === 'draw' && !stage.hasAttribute('data-parked');
@@ -3243,9 +3616,12 @@ function handOff() {
     drawLeft.style.removeProperty('transform');
     quotaPanel.style.removeProperty('opacity');
     redeemPanel.style.removeProperty('opacity');
+    publicPanel.style.removeProperty('opacity');
   }
   if (!reduceMotion.matches && !document.hidden && !wasRollingDraw) stage.classList.add('is-entering');
+  noteRail.sync();
   if (visible === 'draw') {
+    noteRail.fade(1);
     poolWheel.enter(wasRollingDraw);
     if (!wasRollingDraw) fillSlots();
   }
@@ -3262,7 +3638,7 @@ function finishSwitch() {
     handOff();
   } else {
     pose.out = pose.shift = 0;
-    pose.alpha = pose.keyAlpha = pose.redeemAlpha = 1;
+    pose.alpha = pose.keyAlpha = pose.redeemAlpha = pose.publicAlpha = 1;
     if (visible === 'draw') poolWheel.cancelScrub();
     paintPanel();
     stages[visible].inert = false;
@@ -3292,8 +3668,10 @@ function settle(name, dragged = false) {
   if (visible === 'draw' && poolWheel.isExiting() && quotaPanel.style.opacity !== '') {
     const liveQ = Number(quotaPanel.style.opacity);
     const liveR = Number(redeemPanel.style.opacity);
+    const liveP = Number(publicPanel.style.opacity);
     if (Number.isFinite(liveQ)) from.alpha = liveQ;
     if (Number.isFinite(liveR)) from.redeemAlpha = liveR;
+    if (Number.isFinite(liveP)) from.publicAlpha = liveP;
     const m = drawLeft.style.transform.match(/translate3d\(([-\d.]+)px/);
     if (m) from.out = clamp01(-Number(m[1]) / 24);
   }
@@ -3337,6 +3715,8 @@ function settle(name, dragged = false) {
         const qt = exitMs > 0 ? clamp01(elapsed / Math.max(exitMs, 150)) : 1;
         quotaPanel.style.opacity = (from.alpha * (1 - qt)).toFixed(3);
         redeemPanel.style.opacity = (from.redeemAlpha * (1 - qt)).toFixed(3);
+        publicPanel.style.opacity = (from.publicAlpha * (1 - qt)).toFixed(3);
+        noteRail.fade(from.publicAlpha * (1 - qt));
         drawLeft.style.transform = 'translate3d(' + (-mix(from.out * 24, 24, qt)).toFixed(2) + 'px,0,0)';
         if (!poolWheel.isExiting() || (elapsed >= exitMs && activeCards.size <= 2)) {
           handOff();
@@ -3350,6 +3730,7 @@ function settle(name, dragged = false) {
         pose.alpha = from.alpha * (1 - t);
         pose.keyAlpha = from.keyAlpha * (1 - t);
         pose.redeemAlpha = from.redeemAlpha * (1 - t);
+        pose.publicAlpha = from.publicAlpha * (1 - t);
         paintPanel();
       }
     } else if (!leaving) {
@@ -3358,6 +3739,7 @@ function settle(name, dragged = false) {
       pose.alpha = clamp01(mix(from.alpha, 1, bounce));
       pose.keyAlpha = clamp01(mix(from.keyAlpha, 1, bounce));
       pose.redeemAlpha = clamp01(mix(from.redeemAlpha, 1, bounce));
+      pose.publicAlpha = clamp01(mix(from.publicAlpha, 1, bounce));
       paintPanel();
     }
     if (elapsed < endMs || visible !== current) {
@@ -3400,7 +3782,7 @@ document.addEventListener('click', e => { const g = e.target.closest('[data-goto
 function beginGesture(e) {
   dragClick = null;
   if (gesture && e.pointerId !== gesture.id) { cancelGesture(); return; }
-  if (visible === 'draw' && e.target.closest('.pool-list')) return;
+  if (visible === 'draw' && e.target.closest('.pool-list, .draw-left')) return;
   const surface = e.target.closest('.screens, .dock-track');
   if (!surface || detail.open || !e.isPrimary || e.button !== 0 || e.buttons !== 1 ||
       e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
@@ -3440,6 +3822,7 @@ function dragPosition(g, x) {
   pose.alpha = mix(from.alpha, forward ? 0 : 1, t);
   pose.keyAlpha = mix(from.keyAlpha, forward ? 0 : 1, t);
   pose.redeemAlpha = mix(from.redeemAlpha, forward ? 0 : 1, t);
+  pose.publicAlpha = mix(from.publicAlpha, forward ? 0 : 1, t);
   pose.mark = mix(from.mark, end, t);
   pose.shade = mix(from.shade, end, t);
   pose.hero = mix(from.hero, end, t);
@@ -3969,7 +4352,7 @@ const liquidGlass = (() => {
       // 窗口连续缩放时，只留最近几种尺寸，仍在用的镜片由各表面持有。
       lenses.delete(key);
       lenses.set(key, lens);
-      if (lenses.size > 8) lenses.delete(lenses.keys().next().value);
+      if (lenses.size > 16) lenses.delete(lenses.keys().next().value);
       cssW = nw; cssH = nh; cssR = nr;
       installIdleMap(lens.idle.strips);
       for (const n of [filterEl, feImg]) { n.setAttribute('width', cssW); n.setAttribute('height', cssH); }
@@ -3977,7 +4360,7 @@ const liquidGlass = (() => {
       el.style.backdropFilter = bf;
       el.style.webkitBackdropFilter = bf;
       renderMap(lens.idle);
-      if (el.classList.contains('draw-card') || el === quotaPanel || el === redeemPanel) cardWarmup.invalidate(el);
+      if (el.classList.contains('draw-card') || el === quotaPanel || el === redeemPanel || el === publicPanel) cardWarmup.invalidate(el);
     }
 
     function setScale(node, scale) {
@@ -4291,6 +4674,7 @@ function showStill() {
   fx.hidden = true;
   if (navStep && navFrame === -1) navFrame = requestAnimationFrame(runNavFrame);
   poolWheel.rehome();
+  noteRail.rehome();
   rehomeCounts();
   paintScene();
 }

@@ -39,7 +39,13 @@ from aistudio_api.application.media_operations import (
 )
 from aistudio_api.application.model_catalog import resolve_generation_target
 from aistudio_api.application.structured_antitrunc import validate_request
-from aistudio_api.distribution import call_journal, diagnostics, enforcer, ge_channel
+from aistudio_api.distribution import (
+    call_journal,
+    diagnostics,
+    enforcer,
+    external_channel,
+    ge_channel,
+)
 from aistudio_api.domain.errors import RequestError
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -70,6 +76,19 @@ async def _resolve_client_with_overrides(
     return await get_generation_client(cli) if generation else cli
 
 
+def _require_native_model(model: str) -> None:
+    external = external_channel.is_external_model(model)
+    if external or ge_channel.is_ge_model(model):
+        label = "外部接入模型" if external else "ge/* 模型"
+        raise HTTPException(
+            400,
+            detail={
+                "message": f"{label}仅支持 OpenAI /v1/chat/completions 接口",
+                "type": "invalid_request_error",
+            },
+        )
+
+
 async def _generation_client(
     request: Request,
     model_path: str,
@@ -82,14 +101,7 @@ async def _generation_client(
             request.url.path.endswith(":streamGenerateContent"),
         )
     enforcer.check_model_allowed(request, model_path)
-    if ge_channel.is_ge_model(model_path):
-        raise HTTPException(
-            400,
-            detail={
-                "message": "ge/* 模型仅支持 OpenAI /v1/chat/completions 接口",
-                "type": "invalid_request_error",
-            },
-        )
+    _require_native_model(model_path)
     # Check compatibility fields before the native schema discards unknown keys.
     if resolve_generation_target(model_path).channel_mode == "anti_truncation":
         try:
@@ -104,7 +116,12 @@ def _expand_cached_request(
     req: GeminiGenerateContentRequest,
 ) -> tuple[GeminiGenerateContentRequest, int | None]:
     try:
-        return cached_content_store.expand_into_request(req)
+        expanded, tokens = cached_content_store.expand_into_request(req)
+        if req.cachedContent or tokens is not None:
+            call_journal.bind_expanded_input(
+                expanded.model_dump(mode="json", by_alias=True, exclude_none=True)
+            )
+        return expanded, tokens
     except LookupError as exc:
         raise HTTPException(
             404, detail={"message": str(exc), "type": "not_found"}
@@ -293,6 +310,7 @@ async def count_tokens(
     req: GeminiCountTokensRequest,
 ):
     enforcer.check_model_allowed(request, model_path)
+    _require_native_model(model_path)
     client = await _resolve_client_with_overrides(request, generation=False)
     logger.debug("收到 countTokens 请求: model=%s", model_path)
     cached_tokens: int | None = None
@@ -331,6 +349,7 @@ async def create_decision(
     request: Request,
     req: GeminiCreateDecisionRequest,
 ):
+    _require_native_model(req.model)
     lease = enforcer.acquire_token_lease(request, req.model)
     try:
         client = await _resolve_client_with_overrides(request, generation=False)
@@ -355,6 +374,7 @@ async def create_interaction(
     raw_model = str(
         body.get("model") or body.get("agent") or "gemini-3.7-flash"
     ).strip()
+    _require_native_model(raw_model)
     lease = enforcer.acquire_token_lease(request, raw_model)
     try:
         client = await _resolve_client_with_overrides(request, generation=False)
@@ -414,12 +434,12 @@ async def create_interaction(
                     yield item
                 completed_cleanly = not saw_error
             finally:
-                del guard
                 try:
                     with CancelScope(shield=True):
                         await result.aclose()
                 finally:
                     lease.settle(success=bool(saw_output and completed_cleanly))
+                del guard
 
         return RequestStreamingResponse(
             _iter_interaction(),
@@ -479,6 +499,7 @@ async def create_cached_content(
             400, detail={"message": "model is required", "type": "bad_request"}
         )
     enforcer.check_model_allowed(request, model)
+    _require_native_model(model)
     client = await _resolve_client_with_overrides(request, generation=False)
     raw_contents = body.get("contents")
     contents_list: list[dict[str, object]] = (
@@ -597,6 +618,7 @@ async def predict_imagen(
     model_path: str,
     body: dict[str, object],
 ):
+    _require_native_model(model_path)
     lease = enforcer.acquire_token_lease(request, model_path)
     try:
         client = await _resolve_client_with_overrides(request, generation=False)
@@ -623,6 +645,7 @@ async def predict_long_running(
     body: dict[str, object],
     request: Request,
 ):
+    _require_native_model(model_path)
     lease = enforcer.acquire_token_lease(request, model_path)
     try:
         client = await _resolve_client_with_overrides(request, generation=False)

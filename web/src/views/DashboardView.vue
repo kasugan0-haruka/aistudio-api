@@ -106,7 +106,7 @@ const maxHourlyTotal = computed(() => {
   const list = overview.value?.hourly_series || []
   let max = 1
   for (const pt of list) {
-    const sum = (pt.pg_ok || 0) + (pt.ge_ok || 0) + (pt.errors || 0)
+    const sum = (pt.pg_ok || 0) + (pt.ge_ok || 0) + (pt.ext_ok || 0) + (pt.errors || 0)
     if (sum > max) max = sum
   }
   return max
@@ -117,7 +117,8 @@ function barSegments(pt: OverviewHourlyPoint) {
   const pgH = Math.max(0, ((pt.pg_ok || 0) / max) * 100)
   const geH = Math.max(0, ((pt.ge_ok || 0) / max) * 100)
   const errH = Math.max(0, ((pt.errors || 0) / max) * 100)
-  return { pgH, geH, errH }
+  const extH = Math.max(0, ((pt.ext_ok || 0) / max) * 100)
+  return { pgH, geH, extH, errH }
 }
 
 // 重点模型算力余量（前 6 个重点 PG 模型 + GE 共享池）
@@ -186,7 +187,7 @@ function openPlayerInspect(playerId: string | null | undefined) {
       <StatCard
         label="玩家总请求"
         :value="(kpis?.total_requests ?? 0).toLocaleString()"
-        :sub-value="`PG ${kpis?.pg_requests ?? 0} · GE ${kpis?.ge_requests ?? 0}`"
+        :sub-value="`PG ${kpis?.pg_requests ?? 0} · GE ${kpis?.ge_requests ?? 0} · 外部 ${kpis?.ext_requests ?? 0}`"
         color="default"
       >
         <template #icon>
@@ -234,7 +235,7 @@ function openPlayerInspect(playerId: string | null | undefined) {
         <StatCard
           label="当前实时在途"
           :value="kpis?.inflight_total ?? capacityStore.inflightTotal"
-          :sub-value="`PG ${capacityStore.snapshot?.pg_inflight ?? 0} · GE ${capacityStore.snapshot?.ge_inflight ?? 0}`"
+          :sub-value="`PG ${capacityStore.snapshot?.pg_inflight ?? 0} · GE ${capacityStore.snapshot?.ge_inflight ?? 0} · 外部 ${capacityStore.snapshot?.ext_inflight ?? 0}`"
           :color="(kpis?.inflight_total ?? capacityStore.inflightTotal) > 0 ? 'green' : 'default'"
         >
           <template #icon>
@@ -358,6 +359,9 @@ function openPlayerInspect(playerId: string | null | undefined) {
                 <span class="w-2.5 h-2.5 rounded-xs bg-blue-500" /> GE 成功
               </span>
               <span class="inline-flex items-center gap-1">
+                <span class="w-2.5 h-2.5 rounded-xs bg-violet-500" /> 外部成功
+              </span>
+              <span class="inline-flex items-center gap-1">
                 <span class="w-2.5 h-2.5 rounded-xs bg-rose-400" /> 报错
               </span>
             </div>
@@ -379,13 +383,18 @@ function openPlayerInspect(playerId: string | null | undefined) {
                 v-for="pt in overview.hourly_series"
                 :key="pt.hour_ts"
                 class="flex-1 min-w-[14px] h-full flex flex-col justify-end items-center group relative"
-                :title="`${pt.label} · PG成功 ${pt.pg_ok} · GE成功 ${pt.ge_ok} · 报错 ${pt.errors}`"
+                :title="`${pt.label} · PG成功 ${pt.pg_ok} · GE成功 ${pt.ge_ok} · 外部成功 ${pt.ext_ok || 0} · 报错 ${pt.errors}`"
               >
                 <div class="w-full max-w-[22px] h-full flex flex-col justify-end rounded-t overflow-hidden">
                   <div
                     v-if="pt.errors > 0"
                     class="w-full bg-rose-400 transition-all"
                     :style="{ height: `${barSegments(pt).errH}%` }"
+                  />
+                  <div
+                    v-if="pt.ext_ok > 0"
+                    class="w-full bg-violet-500 transition-all"
+                    :style="{ height: `${barSegments(pt).extH}%` }"
                   />
                   <div
                     v-if="pt.ge_ok > 0"
@@ -563,12 +572,24 @@ function openPlayerInspect(playerId: string | null | undefined) {
         <table class="w-full text-left border-collapse text-xs">
           <thead>
             <tr class="bg-gray-50/80 border-b border-gray-100 text-[11px] font-semibold text-gray-500">
-              <th class="py-2.5 px-4">时间</th>
-              <th class="py-2.5 px-3">玩家</th>
-              <th class="py-2.5 px-3">渠道 · 号位</th>
-              <th class="py-2.5 px-3">请求模型</th>
-              <th class="py-2.5 px-3">HTTP / 错误摘要</th>
-              <th class="py-2.5 px-4 text-right">额度结算</th>
+              <th class="py-2.5 px-4">
+                时间
+              </th>
+              <th class="py-2.5 px-3">
+                玩家
+              </th>
+              <th class="py-2.5 px-3">
+                渠道 · 号位
+              </th>
+              <th class="py-2.5 px-3">
+                请求模型
+              </th>
+              <th class="py-2.5 px-3">
+                HTTP / 错误摘要
+              </th>
+              <th class="py-2.5 px-4 text-right">
+                额度结算
+              </th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-100 font-mono">

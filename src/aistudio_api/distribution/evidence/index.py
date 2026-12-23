@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import zlib
 from collections import defaultdict
 
@@ -54,26 +55,13 @@ class Index:
         proxies = {
             json.loads(r[0])
             for r in c.execute(
-                "SELECT raw_value FROM ev_atom WHERE kind=?", (snapshots.PROXY_EXIT,)
+                "SELECT raw_value FROM ev_atom WHERE kind=? AND owner_count>0",
+                (snapshots.PROXY_EXIT,),
             )
         }
         hosts: dict[str, str] = {}
-        denials: dict[str, float] = {}
-        self.facts = rules.Facts(masks, counts, proxies, hosts, denials)
-        candidate_kinds = [
-            s.KINDS[name]
-            for name in ("cookie_did", "storage_did", "etag_did", *network.DIRECT)
-        ]
-        candidate_kinds.extend(
-            [
-                snapshots.CORE,
-                text.MESSAGE,
-                text.PARAGRAPH,
-                text.SHORT,
-                text.PAIR,
-                text.TRIPLE,
-            ]
-        )
+        self.facts = rules.Facts(masks, counts, proxies, hosts)
+        text_players: set[int] = set()
         owners: dict[int, list[int]] = defaultdict(list)
         if focus is not None and gateways:
             for other, raw in c.execute(
@@ -91,13 +79,14 @@ class Index:
             )
             signed = [s.KINDS[k] for k in ("cookie_did", "storage_did", "etag_did")]
             for aid, sid in c.execute(
-                f"""SELECT a.atom_id,p.subject_id FROM ev_atom a
-                JOIN ev_posting p USING(atom_id)
-                WHERE a.kind IN (SELECT value FROM json_each(?)) AND
-                (owner_count BETWEEN 2 AND 5 OR (kind IN (?,?,?) AND owner_count BETWEEN 6 AND 64)) {where}""",
+                f"""SELECT a.atom_id,p.subject_id FROM ev_atom a JOIN ev_posting p USING(atom_id)
+                WHERE ((kind IN (?,?,?) AND owner_count BETWEEN 2 AND 256)
+                OR (kind IN (?,?) AND owner_count BETWEEN 2 AND 16)
+                OR (kind=? AND owner_count BETWEEN 2 AND 8)) {where}""",
                 (
-                    s.encode(candidate_kinds),
                     *signed,
+                    *(s.KINDS[k] for k in network.DIRECT),
+                    snapshots.CORE,
                     *(() if focus is None else (focus,)),
                 ),
             ):
@@ -110,22 +99,58 @@ class Index:
                     for other in owners[aid]:
                         self.pairs.add((min(other, sid), max(other, sid)))
                     owners[aid].append(sid)
+            # Start with receiver postings globally. With a focus, look up both
+            # directions through the subject and (kind,digest) indexes.
+            directions = [(text.ECHO_MATCH, text.OUTPUT_ANCHOR)]
+            if focus is not None:
+                directions.append((text.OUTPUT_ANCHOR, text.ECHO_MATCH))
+            for mine, other in directions:
+                origin = "a" if mine == text.OUTPUT_ANCHOR else "b"
+                for x, y in c.execute(
+                    f"""SELECT DISTINCT p.subject_id,q.subject_id FROM ev_posting p
+                    JOIN ev_atom a ON a.atom_id=p.atom_id
+                    JOIN ev_atom b ON b.digest=a.digest AND b.kind=?
+                    JOIN ev_posting q ON q.atom_id=b.atom_id
+                    WHERE a.kind=? AND {origin}.owner_count BETWEEN 1 AND 2
+                    AND p.subject_id<>q.subject_id {"AND p.subject_id=?" if focus is not None else ""}""",
+                    (other, mine, *(() if focus is None else (focus,))),
+                ):
+                    if pool is not None and (
+                        self.players[x].uid not in pool
+                        or self.players[y].uid not in pool
+                    ):
+                        continue
+                    self.pairs.add((min(x, y), max(x, y)))
+                    text_players.update((x, y))
             needed = {i for pair in self.pairs for i in pair}
             if focus is not None and gateways:
                 needed.add(focus)
         else:
             needed = {self.by_uid[u].sid for u in selected if u in self.by_uid}
+            text_players = needed
         if not needed:
             return
         args = (s.encode(sorted(needed)),)
-        denials.update(
-            c.execute(
-                """SELECT request_id,started_at FROM call_events
-            WHERE discord_id IN (SELECT account_uid FROM ev_subject WHERE subject_id IN (SELECT value FROM json_each(?)))
-            AND json_extract(event_json,'$.deny_reason')='personal_quota' AND json_extract(event_json,'$.http_status')=429""",
-                args,
-            )
-        )
+        # Count a font once per account even across different installed-font lists.
+        if c.execute(
+            """SELECT 1 FROM ev_posting JOIN ev_atom USING(atom_id)
+            WHERE subject_id IN (SELECT value FROM json_each(?)) AND kind=?
+            AND owner_count BETWEEN 2 AND 8 LIMIT 1""",
+            (*args, snapshots.CORE),
+        ).fetchone():
+            fonts: dict[str, set[int]] = defaultdict(set)
+            for sid, raw in c.execute(
+                """SELECT subject_id,raw_value FROM ev_posting JOIN ev_atom USING(atom_id)
+                WHERE kind=?""",
+                (s.KINDS["fonts"],),
+            ):
+                for font in (
+                    snapshots.names({"fonts": json.loads(raw)}, "fonts")
+                    - snapshots.DEFAULT_FONTS
+                ):
+                    fonts[font].add(sid)
+            for font, users in fonts.items():
+                counts[s.KINDS["fonts"], s.digest(s.encode(font)).hex()] = len(users)
         for r in c.execute(
             "SELECT * FROM ev_snapshot WHERE subject_id IN (SELECT value FROM json_each(?)) ORDER BY last_at DESC,snapshot_id DESC",
             args,
@@ -183,26 +208,29 @@ class Index:
                     "last_at": r["last_at"],
                     "times": s.times(r["hour_ring"]),
                 }
-            if r["out_first_at"] is not None and kind == text.PARAGRAPH:
+            if kind == text.OUTPUT_ANCHOR:
                 player.generated[h] = r["out_first_at"]
-            if r["flags"] & s.MULTI_FLOW and kind in (text.MESSAGE, text.SHORT):
-                player.private.add(h)
-        for r in c.execute(
-            """SELECT request_id,subject_id,flow_id,created_at,meta_json
-            FROM rp_payload WHERE subject_id IN (SELECT value FROM json_each(?)) ORDER BY created_at,rowid""",
-            args,
+            elif kind == text.ECHO_MATCH:
+                player.received.add(h)
+        if not text_players:
+            return
+        now = time.time()
+        for request, sid, end, raw_meta, has_body, has_output in c.execute(
+            """SELECT request_id,subject_id,created_at,meta_json,body_z IS NOT NULL,
+            out_z IS NOT NULL AND (created_at>=? OR EXISTS (
+                SELECT 1 FROM ev_pin WHERE (request_a=p.request_id OR request_b=p.request_id)
+                AND released_at IS NULL AND expires_at>?))
+            FROM rp_payload p WHERE subject_id IN (SELECT value FROM json_each(?))
+            AND (body_z IS NOT NULL OR out_z IS NOT NULL) ORDER BY created_at DESC,rowid DESC""",
+            (now - 30 * s.DAY, now, s.encode(sorted(text_players))),
         ):
-            meta = json.loads(r[4])
-            if ev := meta.get("_evidence"):
-                player = self.players[r[1]]
-                ev.update(
-                    id=r[0],
-                    at=ev.get("started", r[3]),
-                    end=r[3],
-                    flow=r[2],
-                    growth=set(ev["grown"]) - player.private,
-                )
-                self.players[r[1]].turns.append(ev)
+            ev = json.loads(raw_meta)["_evidence"]
+            if not has_body:
+                ev["in_hits"] = []
+            if not has_output:
+                ev["out_anchors"] = []
+            ev.update(id=request, at=ev["started"], end=end)
+            self.players[sid].turns.append(ev)
 
     def evaluate(self, pair: tuple[int, int]) -> list[dict]:
         return rules.evaluate(self.players[pair[0]], self.players[pair[1]], self.facts)

@@ -19,6 +19,7 @@ import Button from '@/components/ui/Button.vue'
 import Badge from '@/components/ui/Badge.vue'
 import DualQuotaBar from '@/components/channels/DualQuotaBar.vue'
 import CalibrateQuotaModal from '@/components/channels/CalibrateQuotaModal.vue'
+import ExternalUpstreamsPanel from '@/components/channels/ExternalUpstreamsPanel.vue'
 import AccountTable from '@/components/accounts/AccountTable.vue'
 import AccountPresetsRibbon from '@/components/accounts/AccountPresetsRibbon.vue'
 import AccountGroupTabs from '@/components/accounts/AccountGroupTabs.vue'
@@ -286,7 +287,10 @@ function openCalibrateModal(acc: CapacityAccountBreakdown) {
             </div>
             <p class="text-xs text-gray-500 mt-0.5">
               美国太平洋时间每日零点重置（北京时间夏季 15:00、冬季 16:00）。回答与跳过均计入配额。
-              <span v-if="geStatus?.stale" class="text-amber-700">当前为网关流水估算。</span>
+              <span
+                v-if="geStatus?.stale"
+                class="text-amber-700"
+              >当前为网关流水估算。</span>
             </p>
           </div>
         </div>
@@ -329,6 +333,8 @@ function openCalibrateModal(acc: CapacityAccountBreakdown) {
         />
       </div>
     </section>
+
+    <ExternalUpstreamsPanel @changed="capacityStore.fetchCapacity()" />
 
     <!-- 2. PG 号池：焦点模型切换条 + 单号「请求次数 + Token 双维配额进度条」面板 -->
     <section

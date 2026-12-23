@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
+import { rewardModels } from '@/utils/distributionModels.ts'
 import { distributionApi } from '@/api/distribution.ts'
 import type {
   IssuancePreviewPayload,
@@ -28,12 +29,13 @@ const errorMsg = ref<string | null>(null)
 let debounceTimer: ReturnType<typeof setTimeout> | undefined
 let reqSeq = 0
 
+const hasModels = computed(() => rewardModels(props.payload.allowed_models, props.payload.model_quotas).length > 0)
 const hasValidInputs = computed(() => {
   const p = props.payload
   const hasQuota =
     (p.quota_requests && p.quota_requests > 0) ||
     Object.values(p.model_quotas || {}).some((v) => Number(v) > 0)
-  return Boolean(p.allowed_models?.length && p.recipient_count >= 1 && hasQuota)
+  return Boolean(hasModels.value && p.recipient_count >= 1 && hasQuota)
 })
 
 async function runPreview() {
@@ -65,6 +67,13 @@ watch(
   () => props.payload,
   () => {
     clearTimeout(debounceTimer)
+    reqSeq++
+    loading.value = false
+    if (!hasValidInputs.value) {
+      preview.value = null
+      errorMsg.value = null
+      return
+    }
     debounceTimer = setTimeout(() => {
       void runPreview()
     }, 300)
@@ -123,10 +132,13 @@ defineExpose({ refresh: runPreview })
       class="py-8 px-4 rounded-xl bg-gray-50 border border-dashed border-gray-200 text-center space-y-1.5"
     >
       <div class="text-xs font-semibold text-gray-600">
-        等待填写有效发放份额
+        {{ hasModels ? '等待填写有效发放份额' : '请先选择开放模型以预演容量影响' }}
       </div>
-      <p class="text-[11px] text-gray-400 leading-relaxed">
-        请在左侧选择目标模型、填写发放人数/库存（≥ 1）及每份正整数额度（严禁 0 值无限包），右侧将即时推演安全余量与掉号容错缓冲。
+      <p
+        v-if="hasModels"
+        class="text-[11px] text-gray-400 leading-relaxed"
+      >
+        请填写发放人数或库存，以及每份可用次数。
       </p>
     </div>
 
@@ -253,7 +265,7 @@ defineExpose({ refresh: runPreview })
                 'bg-rose-100 text-rose-800': t.verdict === 'red',
               }"
             >
-              占等效容量 {{ Math.round((t.full_utilization_ratio || 0) * 100) }}%
+              {{ t.unlimited ? '未设预算上限' : '占等效容量 ' + Math.round((t.full_utilization_ratio || 0) * 100) + '%' }}
             </span>
           </div>
 
@@ -264,12 +276,15 @@ defineExpose({ refresh: runPreview })
               + 存量 <strong>{{ t.existing_outstanding }}</strong>
             </span>
             <span>
-              = 总承诺 <strong class="text-gray-900">{{ t.projected_outstanding }}</strong> / {{ t.effective_remaining }} 次
+              = 总承诺 <strong class="text-gray-900">{{ t.projected_outstanding }}</strong> / {{ t.unlimited ? '不限' : t.effective_remaining + ' 次' }}
             </span>
           </div>
 
           <!-- Stacked Progress Bar with Safe Capacity Marker -->
-          <div class="space-y-1">
+          <div
+            v-if="!t.unlimited"
+            class="space-y-1"
+          >
             <div class="relative h-2.5 w-full bg-gray-200/80 rounded-full overflow-hidden flex">
               <!-- Existing Outstanding -->
               <div
@@ -303,7 +318,10 @@ defineExpose({ refresh: runPreview })
           </div>
 
           <!-- Actionable Headroom & N-1 Account Fault Tolerance -->
-          <div class="pt-1 border-t border-gray-200/60 space-y-1.5 text-xs">
+          <div
+            v-if="!t.unlimited"
+            class="pt-1 border-t border-gray-200/60 space-y-1.5 text-xs"
+          >
             <div class="flex items-center justify-between gap-2">
               <span class="text-gray-600">发完仍可安全再发</span>
               <span
@@ -322,6 +340,7 @@ defineExpose({ refresh: runPreview })
             </div>
 
             <div
+              v-if="t.channel === 'pg'"
               class="flex items-center gap-1.5 text-[11px] px-2.5 py-1.5 rounded-lg"
               :class="
                 t.n_minus_1_account_margin >= 0

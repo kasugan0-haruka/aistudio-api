@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { baseModels } from '@/utils/distributionModels.ts'
 import { computed, ref } from 'vue'
 import type { AvailableModelsCatalog } from '@/types/distribution.ts'
 import { Check, Plus, Sparkles, X } from 'lucide-vue-next'
@@ -21,9 +22,14 @@ const emit = defineEmits<{
 
 const customPatternInput = ref('')
 
-const isAllModels = computed(() => {
-  return !props.modelValue.length || props.modelValue.includes('*')
-})
+const isAllModels = computed(() => props.modelValue.includes('*'))
+const channels = computed(() => [
+  { name: 'PG 号池模型', models: baseModels(props.catalog?.pg_models), empty: '暂无已探测 PG 模型，可使用上方通配符' },
+  { name: 'GE 通道模型', models: baseModels(props.catalog?.ge_models), empty: '同机 GE 暂无返回模型，可点选 ge/*' },
+  ...(props.catalog?.external_models?.length
+    ? [{ name: '外部捐赠模型', models: baseModels(props.catalog.external_models), empty: '' }]
+    : []),
+])
 
 const customList = computed(() => {
   return props.modelValue.filter((m) => m !== '*' && m.trim() !== '')
@@ -38,17 +44,7 @@ const quickPatterns = [
 ]
 
 function setMode(all: boolean) {
-  if (all) {
-    emit('update:modelValue', ['*'])
-  } else {
-    const existing = customList.value
-    if (existing.length > 0) {
-      emit('update:modelValue', [...existing])
-    } else {
-      const firstPg = props.catalog?.pg_models?.[0]?.id
-      emit('update:modelValue', firstPg ? [firstPg] : ['gemini-*'])
-    }
-  }
+  emit('update:modelValue', all ? ['*'] : [...customList.value])
 }
 
 function toggleItem(id: string) {
@@ -92,20 +88,13 @@ function handleCustomKeydown(e: KeyboardEvent) {
   }
 }
 
-function selectAllChannel(channel: 'pg' | 'ge') {
+function selectChannel(items: { id: string }[], selected: boolean) {
   const set = new Set(customList.value)
-  const items = channel === 'pg' ? props.catalog?.pg_models || [] : props.catalog?.ge_models || []
-  for (const item of items) {
-    set.add(item.bare_id || item.id)
+  for (const { id } of items) {
+    if (selected) set.add(id)
+    else set.delete(id)
   }
   emit('update:modelValue', Array.from(set))
-}
-
-function clearChannel(channel: 'pg' | 'ge') {
-  const items = channel === 'pg' ? props.catalog?.pg_models || [] : props.catalog?.ge_models || []
-  const channelSet = new Set(items.flatMap((i) => [i.id, i.bare_id || i.id]))
-  const next = customList.value.filter((x) => !channelSet.has(x))
-  emit('update:modelValue', next)
 }
 </script>
 
@@ -144,7 +133,7 @@ function clearChannel(channel: 'pg' | 'ge') {
       class="px-3.5 py-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200/70 text-xs text-emerald-800 flex items-center gap-2"
     >
       <Sparkles class="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-      <span>当前允许访问全部可用 PG 号池模型与同机 GE 通道模型（<code>*</code>）。</span>
+      <span>当前允许访问全部可用模型，包括外部捐赠模型（<code>*</code>）。</span>
     </div>
 
     <!-- Custom Whitelist Panel -->
@@ -234,26 +223,28 @@ function clearChannel(channel: 'pg' | 'ge') {
         请至少勾选或添加 1 项允许的模型规则
       </div>
 
-      <!-- Grouped Model Checkboxes (PG vs GE) -->
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-        <!-- PG Models -->
-        <div class="bg-white border border-gray-200/80 rounded-xl p-2.5 flex flex-col">
+        <div
+          v-for="group in channels"
+          :key="group.name"
+          class="bg-white border border-gray-200/80 rounded-xl p-2.5 flex flex-col"
+        >
           <div class="flex items-center justify-between pb-2 mb-2 border-b border-gray-100">
             <span class="text-xs font-semibold text-gray-800">
-              PG 号池模型 ({{ catalog?.pg_models?.length || 0 }})
+              {{ group.name }} ({{ group.models.length }})
             </span>
             <div class="flex items-center gap-2 text-[11px]">
               <button
                 type="button"
                 class="text-brand-600 hover:underline cursor-pointer"
-                @click="selectAllChannel('pg')"
+                @click="selectChannel(group.models, true)"
               >
                 全选
               </button>
               <button
                 type="button"
                 class="text-gray-400 hover:text-gray-600 cursor-pointer"
-                @click="clearChannel('pg')"
+                @click="selectChannel(group.models, false)"
               >
                 清空
               </button>
@@ -267,17 +258,17 @@ function clearChannel(channel: 'pg' | 'ge') {
             加载模型目录中…
           </div>
           <div
-            v-else-if="!catalog?.pg_models?.length"
+            v-else-if="!group.models.length"
             class="text-xs text-gray-400 py-3 text-center"
           >
-            暂无已探测 PG 模型，可使用上方通配符
+            {{ group.empty }}
           </div>
           <div
             v-else
             class="max-h-40 overflow-y-auto space-y-1 pr-1"
           >
             <label
-              v-for="m in catalog.pg_models"
+              v-for="m in group.models"
               :key="m.id"
               class="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-gray-50 text-xs cursor-pointer select-none"
             >
@@ -291,67 +282,6 @@ function clearChannel(channel: 'pg' | 'ge') {
                 class="font-mono text-gray-800 truncate"
                 :title="m.id"
               >{{ m.id }}</span>
-            </label>
-          </div>
-        </div>
-
-        <!-- GE Models -->
-        <div class="bg-white border border-gray-200/80 rounded-xl p-2.5 flex flex-col">
-          <div class="flex items-center justify-between pb-2 mb-2 border-b border-gray-100">
-            <span class="text-xs font-semibold text-blue-800">
-              GE 通道模型 ({{ catalog?.ge_models?.length || 0 }})
-            </span>
-            <div class="flex items-center gap-2 text-[11px]">
-              <button
-                type="button"
-                class="text-blue-600 hover:underline cursor-pointer"
-                @click="selectAllChannel('ge')"
-              >
-                全选
-              </button>
-              <button
-                type="button"
-                class="text-gray-400 hover:text-gray-600 cursor-pointer"
-                @click="clearChannel('ge')"
-              >
-                清空
-              </button>
-            </div>
-          </div>
-
-          <div
-            v-if="loading"
-            class="text-xs text-gray-400 py-3 text-center"
-          >
-            加载模型目录中…
-          </div>
-          <div
-            v-else-if="!catalog?.ge_models?.length"
-            class="text-xs text-gray-400 py-3 text-center"
-          >
-            同机 GE (:8800) 暂无返回模型，可点选 <code>ge/*</code>
-          </div>
-          <div
-            v-else
-            class="max-h-40 overflow-y-auto space-y-1 pr-1"
-          >
-            <label
-              v-for="m in catalog.ge_models"
-              :key="m.id"
-              class="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-blue-50/40 text-xs cursor-pointer select-none"
-            >
-              <input
-                type="checkbox"
-                class="rounded text-blue-600 focus:ring-blue-500 accent-blue-600"
-                :checked="customList.includes(m.bare_id || m.id) || customList.includes(m.id)"
-                @change="toggleItem(m.bare_id || m.id)"
-              >
-              <span
-                class="font-mono text-gray-800 truncate"
-                :title="m.display_name"
-              >
-                {{ m.bare_id || m.id }}
-              </span>
             </label>
           </div>
         </div>

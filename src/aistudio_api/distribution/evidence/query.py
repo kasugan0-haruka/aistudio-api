@@ -40,6 +40,15 @@ def peers(index: Index) -> dict[str, dict[str, list[dict]]]:
             else "public_overlap"
         )
         review = index.reviews.get(pair)
+        last_hit = max((max(h.get("window") or [0]) for h in hits), default=0)
+        pending = bool(hits) and (
+            not review
+            or not review["verdict"]
+            or (
+                review["verdict"] == "false_positive"
+                and last_hit > review["updated_at"]
+            )
+        )
         shared = sorted(index.shared.get(pair, ()))
         for owner, other in (pair, pair[::-1]):
             player = index.players[other]
@@ -54,7 +63,7 @@ def peers(index: Index) -> dict[str, dict[str, list[dict]]]:
                     "rules": hits,
                     "shared_gateways": shared,
                     "review": review,
-                    "pending_review": bool(hits) and not (review and review["verdict"]),
+                    "pending_review": pending,
                 }
             )
     return result
@@ -173,8 +182,8 @@ def slots(c: sqlite3.Connection, sid: int) -> list[dict]:
     rows = []
     for r in c.execute(
         """SELECT p.request_id,p.flow_id,p.branch_of,p.meta_json,p.body_z IS NOT NULL AS has_body,
-        p.out_z IS NOT NULL AND (p.created_at>=? OR p.request_id IN (SELECT value FROM json_each(?))) AS has_output,f.state,p.out_flags FROM rp_payload p
-        LEFT JOIN rp_flow f USING(flow_id) WHERE p.subject_id=? ORDER BY created_at DESC,p.rowid DESC""",
+        p.out_z IS NOT NULL AND (p.created_at>=? OR p.request_id IN (SELECT value FROM json_each(?))) AS has_output,NULL AS state,p.out_flags FROM rp_payload p
+        WHERE p.subject_id=? ORDER BY created_at DESC,p.rowid DESC""",
         (now - 30 * s.DAY, s.encode(list(pins)), sid),
     ):
         if not r["has_body"] and not r["has_output"] and r["request_id"] not in pins:

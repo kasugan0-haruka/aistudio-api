@@ -2,8 +2,11 @@
 
 import json
 import re
+import shutil
+import subprocess
 import time
 import zlib
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -69,7 +72,9 @@ def test_legacy_import_and_live_counts(tmp_path):
         assert path.exists()
 
 
-def record(uid, request, messages, output="", at=None, status=200, denial=None):
+def record(
+    uid, request, messages, output="", at=None, status=200, denial=None, flags=0
+):
     at = at or time.time()
     event = {
         "request_id": request,
@@ -82,6 +87,7 @@ def record(uid, request, messages, output="", at=None, status=200, denial=None):
         "http_status": status,
         "deny_reason": denial,
         "_out_text": output,
+        "_out_flags": flags,
     }
     if status == 429:
         call_journal.persist(
@@ -92,54 +98,248 @@ def record(uid, request, messages, output="", at=None, status=200, denial=None):
     )
 
 
-def test_windows_and_growth():
-    opening = [
-        ("system", "三万字设定" * 6000),
-        ("assistant", "开场白" * 40),
-        ("user", "摸摸林汐"),
-    ]
-    record("1", "a", opening, "早安阿澈")
-    record("1", "b", [*opening, ("assistant", "早安阿澈"), ("user", "继续")])
-    assert archiver.flush()
-    with schema.read_only() as c:
-        assert c.execute("SELECT turn_count FROM rp_flow").fetchone()[0] == 2
-        assert (
-            c.execute("SELECT count(*) FROM ev_posting WHERE flags&2").fetchone()[0]
-            >= 2
+def passage(n=1000, seed=0):
+    # Distinct, deterministic 64-grams, including astral code points and NFKC expansions.
+    return "".join(chr(0x4E00 + seed + i) for i in range(n))
+
+
+PARA = passage(400) + "🌙ﬁ①" + passage(500, 600)
+POST = ("system", "[Post-History Instructions]")
+
+
+def test_windows_and_unicode_offsets():
+    assert ev_text.skeleton("🙂ﬁ①ßＡ!") == ("fi1ssa", [1, 1, 2, 3, 3, 4])
+    assert (
+        ev_text.skeleton("<think>Ａ</think>" + chr(96) * 3 + "py")[0] == "thinkathinkpy"
+    )
+    assert (ev_text.K, ev_text.W) == (64, 192)
+    assert list(ev_text.winnow("a" * 63)) == []
+    assert list(ev_text.winnow("a" * 64)) == [(0, schema.digest("a" * 64))]
+    assert [i for i, _ in ev_text.winnow("a" * 256)] == [191, 192]
+    shared = passage(255)
+    assert {k for _, k in ev_text.winnow("z" * 99 + shared)} & {
+        k for _, k in ev_text.winnow(shared + "a" * 98)
+    }
+
+
+def test_tool_code_points_agree_with_viewer():
+    row = {
+        "role": "assistant",
+        "content": [
+            "🌕",
+            {"is_thought": True, "text": "hidden"},
+            "",
+            [{"text": "正文"}],
+        ],
+        "tool_calls": [
+            {
+                "function": {
+                    "arguments": json.dumps(
+                        {"2": ["乙", None], "10": "甲", "😀": "丁", "\ue000": "丙"}
+                    )
+                }
+            }
+        ],
+        "function_call": {"arguments": "plain"},
+        "parts": [{"functionResponse": {"response": {"z": [1, "末"], "a": "初"}}}],
+        "functionCall": {"args": {"v": "ﬁ"}},
+        "function_response": {"output": {"v": PARA}},
+    }
+    payload = {"messages": [row]}
+    prefix = "🌕\n正文\n初\n末\n甲\n乙\n丙\n丁\nﬁ\nplain\n"
+    assert ev_text._content(row) == prefix + PARA
+    now = time.time() - 20
+    record("1", "a", [], PARA, now)
+    record("2", "b", [("assistant", row)], at=now + 1)
+    result = alignment.compare_payloads("1", "2", "a", "b")
+    (interval,) = result["intervals"]
+    assert interval["right"] == [[0, len(prefix), len(prefix + PARA)]]
+    if shutil.which("node"):
+        js = """
+            import { message } from './web/src/components/players/rpText.ts'
+            import { readFileSync } from 'node:fs'
+            const {body, start, end} = JSON.parse(readFileSync(0, 'utf8'))
+            const {text} = message({request_payload: body}, 0)
+            console.log(JSON.stringify([text, Array.from(text).slice(start, end).join('')]))
+        """
+        _, start, end = interval["right"][0]
+        viewer = subprocess.run(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e", js],
+            cwd=Path(__file__).resolve().parents[2],
+            input=schema.encode(
+                {"body": result["right"]["request_payload"], "start": start, "end": end}
+            ),
+            encoding="utf8",
+            capture_output=True,
+            check=True,
         )
-        assert c.execute("SELECT length(msg_digests) FROM rp_flow").fetchone()[0] == 40
-    assert len(call_journal.samples("1")) == 2
+        assert json.loads(viewer.stdout) == [prefix + PARA, PARA]
 
 
-def test_gateway_echo_cools_without_releasing_proof():
-    text = "天色渐暗，林汐握着背包带站在站台前，最后一班列车正缓缓驶来。远处隐约传来小贩的吆喝声，雨点落满长椅。"
-    t = time.time() - 100
-    record("1", "a", [("user", "摸摸林汐")], text, t)
-    for n in range(2, 4):
+def feed(delivered, frame, stream=True, channel="pg"):
+    raw = json.dumps(frame, ensure_ascii=False).encode()
+    delivered.accept(
+        b"data: " + raw + b"\n\n" if stream else raw,
+        stream,
+        {"stream": stream, "channel": channel},
+    )
+
+
+def test_soliumbra_tool_stream_and_many_receivers():
+    now = time.time() - 100
+    opening = [("user", passage(33)), ("assistant", passage(59))]
+    for i in range(1, 7):
+        record(str(i), f"preset{i}", opening, at=now + i)
+    assert not query.summaries("")[0]
+    stream = capture.Delivered()
+    args = json.dumps({"reply": PARA})
+    for offset in range(0, len(args), 77):
+        tool = {
+            "index": 0,
+            "function": {
+                "name": "soliumbra_reply",
+                "arguments": args[offset : offset + 77],
+            },
+        }
+        feed(stream, {"choices": [{"index": 0, "delta": {"tool_calls": [tool]}}]})
+    assert stream.text == PARA
+    record("1", "source", opening, stream.text, now + 10)
+    wrapped = "【光影 🌖】\n" + PARA + "\n【存档】"
+    for n in range(2, 22):
         record(
             str(n),
             str(n),
-            [
-                ("user", "摸 摸，林汐！"),
-                ("assistant", text.replace("，", " ")),
-                ("user", "继续"),
-            ],
-            at=t + n,
-        )
-    peers = query.subject_detail("1")["evidence_peers"]
-    assert len(peers["strong"]) == 2
-    assert "R3" in peers["strong"][0]["rule_codes"]
-    for n in range(4, 7):
-        record(
-            str(n),
-            str(n),
-            [("user", "摸摸林汐"), ("assistant", text), ("user", "继续")],
-            at=t + n,
+            [*opening, ("tool", wrapped), ("user", "继续")],
+            at=now + 10 + n,
         )
     detail = query.subject_detail("1")
-    assert not detail["evidence_peers"]["strong"]
-    assert not detail["evidence_peers"]["suspected"]
-    assert detail["rp_slots"][0]["pins"]
+    assert len(detail["evidence_peers"]["strong"]) == 20
+    assert len(detail["rp_slots"][0]["pins"]) == 20
+    assert query.subject_detail("21")["evidence_peers"]["strong"][0]["rule_codes"] == [
+        "R3"
+    ]
+    assert query.summaries("")[0]["1"]["strong_peer_count"] == 20
+    with schema.read_only() as c:
+        assert dict(
+            c.execute("SELECT kind,max(owner_count) FROM ev_atom GROUP BY kind")
+        ) == {210: 1, 211: 20}
+    result = alignment.compare_payloads("1", "2", "source", "2")
+    (row,) = result["intervals"]
+    assert row["classification"] == "gateway_echo" and row["kind"] == 210
+    assert row["left"] == [[-2, 0, len(PARA)]]
+    assert row["right"] == [[2, wrapped.index(PARA), wrapped.index(PARA) + len(PARA)]]
+    assert {"left": -2, "right": 2, "classification": "gateway_echo"} in result[
+        "alignment"
+    ]
+    assert result["alignment"][0]["classification"] == "static_overlap"
+
+
+def test_konata_toggle_is_never_an_echo():
+    preset = [("user", "泉此方" * 11), ("assistant", "确认操作" * 14), ("user", "继续")]
+    for uid in ("1", "2", "3", "4"):
+        for i in range(5):
+            history = [("system", PARA), ("user", f"旅行{uid}{i}")]
+            record(uid, f"{uid}:{i}", history + (preset if i % 2 else []), "短回复")
+    assert not query.summaries("")[0]
+    with schema.read_only() as c:
+        assert not c.execute("SELECT 1 FROM ev_posting").fetchone()
+        assert not c.execute("SELECT 1 FROM rp_flow").fetchone()
+
+
+def test_capture_parallel_tools_snapshots_and_truncation(monkeypatch):
+    d = capture.Delivered()
+    for a, b, c in [('{"a":"光', '{"b":["并', '{"c":"乙'), ('影"}', '行"]}', '号"}')]:
+        feed(
+            d,
+            {
+                "choices": [
+                    {
+                        "index": 1,
+                        "delta": {
+                            "tool_calls": [{"index": 0, "function": {"arguments": c}}]
+                        },
+                    },
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 1, "function": {"arguments": b}},
+                                {"index": 0, "function": {"arguments": a}},
+                            ]
+                        },
+                    },
+                ]
+            },
+        )
+    assert d.text == "光影\n并行\n乙号"
+    full = capture.Delivered()
+    feed(
+        full,
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": [
+                            {"text": "公开"},
+                            {"thought": True, "text": "隐藏"},
+                        ],
+                        "function_call": {"name": "old", "arguments": '{"x":"原文"}'},
+                    }
+                }
+            ]
+        },
+        stream=False,
+    )
+    assert full.text == "公开\n原文"
+    native = capture.Delivered()
+    for _ in range(2):
+        feed(
+            native,
+            {
+                "candidates": [
+                    {
+                        "index": 0,
+                        "content": {
+                            "parts": [
+                                {"text": "a"},
+                                {"isThought": True, "text": "x"},
+                                {
+                                    "functionCall": {
+                                        "args": {"text": ["甲", "乙"]},
+                                        "id": "secret",
+                                    }
+                                },
+                                {"function_call": {"arguments": {"result": "丙"}}},
+                            ]
+                        },
+                    },
+                    {"index": 1, "content": {"parts": [{"text": "b"}]}},
+                ]
+            },
+        )
+    assert native.text == "aa\n甲\n乙\n丙\nbb"
+    ge = capture.Delivered()
+    for part in ["可见[upstream", " error]错误"]:
+        feed(ge, {"choices": [{"delta": {"content": part}}]}, channel="ge")
+    assert ge.flags == 2 and ge.text == "可见"
+    monkeypatch.setattr(capture, "LIMIT", 30)
+    clipped = capture.Delivered()
+    feed(
+        clipped,
+        {
+            "choices": [
+                {
+                    "message": {
+                        "function_call": {
+                            "arguments": '{"key":"a\\nb","more":"' + "z" * 50 + '"}',
+                        }
+                    }
+                }
+            ]
+        },
+        stream=False,
+    )
+    assert clipped.flags == 1 and clipped.text.startswith("a\nb\nzzz")
 
 
 API = "/api/distribution/evidence"
@@ -227,8 +427,8 @@ def test_shared_card_examples_worldbook_and_self_generated_status():
         assert (
             conn.execute(
                 """SELECT count(*) FROM ev_posting JOIN ev_atom USING(atom_id)
-          WHERE kind=? AND owner_count=2 AND out_first_at IS NOT NULL AND digest=?""",
-                (ev_text.PARAGRAPH, schema.digest(status)),
+          WHERE kind=? AND owner_count=2 AND out_first_at IS NOT NULL""",
+                (ev_text.OUTPUT_ANCHOR,),
             ).fetchone()[0]
             == 2
         )
@@ -342,7 +542,7 @@ def test_environment_rules(env, gap, expected):
 @pytest.mark.parametrize(
     ("reason", "expected"),
     [
-        ("personal_quota", {"M4"}),
+        ("personal_quota", set()),
         ("group_quota", set()),
         ("upstream", set()),
         (None, set()),
@@ -356,66 +556,46 @@ def test_handoff_after_429(reason, expected):
     assert codes() == expected
 
 
-def growth():
+def echo_pair():
     now = time.time() - 300
-    initial = [("user", "推开窗子")]
-    chain = [
-        *initial,
-        ("assistant", "天亮了"),
-        ("user", "摸摸林汐"),
-        ("assistant", "早安阿澈"),
-    ]
-    record("1", "start", initial, at=now)
-    record("1", "grown", [*chain, ("user", "给我杯水")], at=now + 5)
-    record("2", "resume", [*chain, ("user", "去厨房")], at=now + 10)
+    record("1", "source", [("user", "推开窗子")], PARA, now)
+    record("2", "resume", [("tool", PARA), ("user", "给我杯水")], at=now + 5)
 
 
-async def test_growth_pin_release_and_rolled_output_alignment():
-    growth()
-    assert codes() == {"R3"}
-    detail = query.subject_detail("1")
-    proof = next(slot for slot in detail["rp_slots"] if slot["request_id"] == "grown")
-    pin = proof["pins"][0]["pin_id"]
-    output = "车站大钟已经敲过午夜十二点我拿着票走向站台尽头只有路灯还亮着四周安静得能听到鞋跟敲打地面的声音"
-    record("1", "old", [("user", "时钟指向几点")], output)
+async def test_pin_release_and_rolled_output_alignment():
+    now = time.time() - 300
+    record("1", "old", [("user", "时钟指向几点")], PARA, now)
     for n in range(15):
-        record("1", f"new-{n}", [("user", f"新故事第{n}章")])
+        record("1", f"new-{n}", [("user", f"新故事第{n}章")], at=now + n + 1)
+    record(
+        "2",
+        "echo",
+        [("user", "车站呢"), ("tool", PARA), ("user", "还有人吗")],
+        at=now + 20,
+    )
     async with client() as c:
         c.headers.update(ADMIN)
         result = (await c.get(API + "/subjects/1")).json()
-        assert any(
-            s["request_id"] == "grown"
-            and s["has_body"]
-            and s["pins"][0]["pin_id"] == pin
-            for s in result["rp_slots"]
-        )
-        assert len(result["rp_slots"]) <= 12
-        assert any(
-            s["request_id"] == "old" and s["has_output"] and not s["has_body"]
-            for s in result["rp_slots"]
-        )
-        selected = {**PAIR, "left_request_id": "grown", "right_request_id": "resume"}
-        aligned = (await c.post(API + "/compare/payloads", json=selected)).json()
-        assert any(
-            row["classification"] == "dynamic_growth" for row in aligned["alignment"]
-        )
-        record(
-            "2",
-            "echo",
-            [("user", "车站呢"), ("assistant", output), ("user", "还有人吗")],
-        )
-        selected.update(left_request_id="old", right_request_id="echo")
+        slots = result["rp_slots"]
+        assert len(slots) == 11
+        assert slots[-1]["has_output"] and not slots[-1]["has_body"]
+        pin = slots[-1]["pins"][0]["pin_id"]
+        selected = {**PAIR, "left_request_id": "old", "right_request_id": "echo"}
         one = (await c.post(API + "/compare/payloads", json=selected)).json()
         assert (
-            one["left"]["request_payload"] is None and one["left"]["out_text"] == output
+            one["left"]["request_payload"] is None and one["left"]["out_text"] == PARA
         )
-        assert any(row["classification"] == "gateway_echo" for row in one["intervals"])
+        assert {"left": -2, "right": 1, "classification": "gateway_echo"} in one[
+            "alignment"
+        ]
+        reverse = alignment.compare_payloads("2", "1", "echo", "old")
+        assert {"left": 1, "right": -2, "classification": "gateway_echo"} in reverse[
+            "alignment"
+        ]
         release = API + f"/pins/{pin}/release"
         assert (await c.post(release)).json()["pin_id"] == pin
         assert (await c.post(release)).status_code == 404
-        assert not any(
-            s["request_id"] == "grown" for s in query.subject_detail("1")["rp_slots"]
-        )
+        assert not query.subject_detail("1")["rp_slots"][-1]["pins"]
 
 
 async def test_probe_contract_and_binding(monkeypatch):
@@ -511,6 +691,14 @@ async def test_probe_contract_and_binding(monkeypatch):
             "primary_key",
             "key_disabled",
             "pools",
+            "public_pool",
+        }
+        assert set(status.json()["public_pool"]) == {
+            "enabled",
+            "models",
+            "donatable",
+            "claim_quota",
+            "notes",
         }
         assert all(
             s not in status.text for s in ("verified-ua", "8.8.8.8", storage, "did_")
@@ -660,7 +848,7 @@ async def test_pending_binds_on_callback(monkeypatch):
 
 async def test_reviewed_players_can_claim_join_draw_redeem_and_call(monkeypatch):
     monkeypatch.setattr(model_discovery, "get_models", AsyncMock(return_value=[]))
-    growth()
+    echo_pair()
     for uid in ("1", "2"):
         snapshots.submit(
             uid, {**HOME, **desktop(), **PERSONAL, "cookie_did": "did_" + "1" * 24}
@@ -731,33 +919,91 @@ async def test_reviewed_players_can_claim_join_draw_redeem_and_call(monkeypatch)
         assert "pool_evidence_peers" not in (await c.get("/claim/status")).text
 
 
-POST = ("system", "[Post-History Instructions]")
-PARA = "林汐把那张泛黄的车票夹进书里，转过头去看雨幕深处那盏路灯。最后一班列车从空空荡荡的站台缓慢驶过。"
-
-
-@pytest.mark.parametrize(
-    ("reply", "question", "expected"),
-    [("嗯。", "走吧！", set()), ("摸摸林汐", "早安阿澈", {"R3"})],
-)
-def test_post_history_growth_threshold(reply, question, expected):
-    now = time.time() - 60
-    initial = [("assistant", "微风"), ("user", "等我")]
-    chain = [
-        *initial,
-        ("assistant", reply),
-        ("developer", "旁白"),
-        ("user", question),
-        POST,
-    ]
-    record("1", "first", [*initial, POST], at=now)
-    record("1", "new", chain, at=now + 1)
-    record("2", "resume", chain, at=now + 2)
-    assert codes() == expected
+def test_tail_limits_and_nonoverlap_on_both_sides():
+    now = time.time() - 100
+    # Every successive window chooses another rightmost minimum.
+    record("1", "long", [], "甲" * 600, now)
+    record("1", "recent", [], passage(64), now + 1)
+    record(
+        "2", "read", [("tool", "甲" * 64)] + [("user", passage(64))] * 2048, at=now + 2
+    )
+    assert codes() == {"M3"}
     with schema.read_only() as c:
-        assert not c.execute(
-            "SELECT 1 FROM ev_posting JOIN ev_atom USING(atom_id) WHERE kind=?",
-            (ev_text.WINDOW,),
-        ).fetchone()
+        rows = {
+            req: json.loads(raw)["_evidence"]
+            for req, raw in c.execute("SELECT request_id,meta_json FROM rp_payload")
+        }
+        anchors = rows["long"]["out_anchors"]
+        assert len(anchors) == 128 and anchors[-1][1:] == [536, 600]
+        assert rows["read"]["in_hits"] == [
+            [schema.digest(passage(64)).hex(), 2048, 0, 64]
+        ]
+    record("2", "repeat", [("assistant", "甲" * 600)], at=now + 3)
+    assert codes() == {"M3"}
+    assert alignment.compare_payloads("1", "2", "long", "repeat")["intervals"][0][
+        "right"
+    ] == [[0, 0, 600]]
+
+
+def test_full_input_exclusion_and_message_boundaries():
+    now = time.time() - 10
+    x, y, pivot = passage(350), passage(350, 900), passage(85, 600)
+    reordered = x + pivot + y
+    # All grams, including the join, occur in one of these messages.
+    template = [("system", pivot + y), ("developer", x + pivot)]
+    record("1", "copy", template, reordered, now)
+    record("1", "fragment", template, x[37:101], now + 1)
+    record("2", "repeat", [("assistant", reordered), ("tool", x[37:101])], at=now + 2)
+    assert not codes()
+    with schema.read_only() as c:
+        assert not c.execute("SELECT 1 FROM ev_atom WHERE kind IN (210,211)").fetchone()
+    record("1", "split", [("user", x[:32]), ("tool", x[32:64])], x[:64], now + 3)
+    record("2", "reuse", [("system", x[:64])], at=now + 4)
+    assert codes() == {"M3"}
+
+
+def test_expanded_cache_deducted_but_never_archived(monkeypatch):
+    from aistudio_api.api import routes_gemini
+
+    now = time.time() - 10
+    event = dict(
+        request_id="cached",
+        discord_id="1",
+        started_at=now,
+        finished_at=now + 1,
+        http_status=200,
+        requested_model="gemini",
+        protocol="gemini",
+        channel="pg",
+        stream=True,
+        _out_text=PARA,
+    )
+    original = {
+        "cachedContent": "cachedContents/abc",
+        "contents": [{"parts": [{"text": "继续"}]}],
+    }
+    obj = MagicMock()
+    obj.model_dump.return_value = {
+        "system_instruction": {"parts": [{"text": PARA}]},
+        "contents": original["contents"],
+    }
+    monkeypatch.setattr(
+        routes_gemini.cached_content_store,
+        "expand_into_request",
+        lambda req: (obj, 123),
+    )
+    token = call_journal._current.set(event)
+    try:
+        routes_gemini._expand_cached_request(
+            MagicMock(cachedContent="cachedContents/abc")
+        )
+    finally:
+        call_journal._current.reset(token)
+    call_journal.save_sample("1", event, original)
+    assert call_journal.samples("1")[0]["request_payload"] == original
+    with schema.read_only() as c:
+        raw = c.execute("SELECT meta_json FROM rp_payload").fetchone()[0]
+        assert PARA not in raw and not json.loads(raw)["_evidence"]["out_anchors"]
 
 
 def test_post_history_echo_and_repeated_alignment():
@@ -773,38 +1019,29 @@ def test_post_history_echo_and_repeated_alignment():
     assert codes() == {"R3"}
     result = alignment.compare_payloads("1", "2", "source", "echo")
     matches = [r for r in result["intervals"] if r["classification"] == "gateway_echo"]
-    assert {v[0] for r in matches for v in r["right"]} == {1, 3}
+    assert {v[0] for r in matches for v in r["right"]} == {1, 2, 3}
     assert all(v[0] == -2 for r in matches for v in r["left"])
 
 
 @pytest.mark.parametrize(
-    ("role", "delta", "template"),
-    [("user", 5, False), ("assistant", -5, False), ("assistant", 5, True)],
+    "status,denied,delta,flags",
+    [(500, None, 5, 0), (200, "blocked", 5, 0), (200, None, -5, 0), (200, None, 5, 2)],
 )
-def test_echo_requires_new_output_and_later_assistant(role, delta, template):
+def test_failed_and_out_of_order_outputs(status, denied, delta, flags):
     now = time.time() - 60
-    status = "人物状态当前区域中央车站天气小雨好感度保持不变" * 3
-    record(
-        "1",
-        "out",
-        [("system", status if template else "旁白"), ("user", "出发")],
-        status,
-        now,
-    )
-    record("2", "in", [(role, status), ("user", "下一站")], at=now + delta)
+    record("1", "a", [], PARA, now, status, denied, flags)
+    record("2", "b", [("assistant", PARA)], at=now + delta)
     assert not codes()
-    result = alignment.compare_payloads("1", "2", "out", "in")
-    assert result["intervals"] and all(
-        r["classification"] == "static_overlap" for r in result["intervals"]
-    )
+    with schema.read_only() as c:
+        assert not c.execute("SELECT 1 FROM ev_atom WHERE kind=211").fetchone()
 
 
 def test_two_echoes_must_use_same_reply():
     now = time.time() - 60
-    other = "码头上的乘客正沿着石阶排队等候渡船" * 4
-    record("1", "one", [("user", "东")], PARA, now)
-    record("1", "two", [("user", "西")], other, now + 1)
-    record("2", "both", [("assistant", PARA + "\n" + other)], at=now + 2)
+    one, two = passage(64), passage(64, 100)
+    record("1", "one", [("user", "东")], one, now)
+    record("1", "two", [("user", "西")], two, now + 1)
+    record("2", "both", [("assistant", one), ("user", two)], at=now + 2)
     assert codes() == {"M3"}
 
 
@@ -863,12 +1100,7 @@ def test_static_card_does_not_upgrade_unverified_home(verified):
             fields.pop("gateway_ip")
         snapshots.submit(uid, fields)
         record(uid, uid, [("assistant", "踏上旅程"), ("user", "迎向晨曦")])
-    hits = {r["rule_code"]: r for r in query.compare("1", "2")["summary"]["rules"]}
-    assert hits["M1"]["verified_direct"] is verified
-    assert hits["M3"]["reason"] == "static_overlap"
-    assert ("R2" in hits) is verified
-    if verified:
-        assert [item["k"] for item in hits["R2"]["component_details"]] == [2, 2]
+    assert codes() == ({"M1"} if verified else set())
 
 
 def test_failed_relay_and_internal_journal_privacy():
@@ -908,13 +1140,13 @@ def test_five_signed_owners_and_old_device(kind):
     )
 
 
-def test_pin_protects_both_outputs_after_125_and_age_limit():
+def test_pin_protects_both_outputs_after_155_and_age_limit():
     now = time.time() - 600
     user = ("user", "那张车票呢")
     record("1", "origin", [user, POST], PARA, now)
     record("2", "receiver", [user, ("assistant", PARA), POST], "保存这段回复", now + 1)
     assert codes() == {"R3"}
-    for i in range(125):
+    for i in range(155):
         record("1", f"later{i}", [("user", f"其他故事{i}")], "普通回复", now + 2 + i)
     assert archiver.flush(10)
     with db.connect() as c, c:
@@ -923,7 +1155,7 @@ def test_pin_protects_both_outputs_after_125_and_age_limit():
             c.execute(
                 "SELECT count(*) FROM rp_payload WHERE out_z IS NOT NULL"
             ).fetchone()[0]
-            == 122
+            == 152
         )
         c.execute(
             "UPDATE rp_payload SET created_at=created_at-? WHERE request_id IN ('origin','receiver')",
@@ -1025,43 +1257,212 @@ def test_capture_big_sse_and_split_array(monkeypatch):
     assert array.text == "有效有效"
 
 
-def test_multiflow_preset_and_separate_growth_turns():
-    now = time.time() - 90
-    opening = [("user", "推门")]
-    answer = ("assistant", "林汐起身迎接阿澈")
-    command = ("user", "打开晚餐食谱看看")
-    record("1", "first", opening, at=now)
-    record("1", "answer", [*opening, answer], at=now + 1)
-    record("1", "command", [*opening, answer, command], at=now + 2)
-    record("2", "other", [answer, command], at=now + 3)
-    assert "R3" not in codes()
-    assert not query.subject_detail("1")["evidence_peers"]["public_overlap"]
-
-
-def test_multiflow_presets_do_not_count_as_growth_or_relay():
-    now = time.time() - 90
-    opening = [("user", f"车站入口{i}") for i in range(12)]
-    preset = [("assistant", "自动打印状态信息"), ("user", "请继续介绍人物状态")]
-    record("1", "one", opening, at=now)
-    record("1", "two", [*opening, *preset], at=now + 1)
-    record(
-        "1",
-        "third",
-        [*[("user", f"餐厅前台{i}") for i in range(12)], *preset],
-        at=now + 2,
-        status=429,
-        denial="personal_quota",
-    )
-    record("2", "follow", preset, at=now + 3)
-    assert not codes()
-    with schema.read_only() as c:
-        assert (
+def test_ring_preserves_previous_evening_and_limits_bursts():
+    now = time.time() - 2 * schema.DAY
+    for uid, times in (("1", [0, 40000, 100000]), ("2", [15000, 40060, 140000])):
+        for offset in times:
+            snapshots.submit(uid, HOME, at=now + offset)
+    assert codes() == {"M1"}
+    with db.connect() as c, c:
+        sid = schema.subject(c, "x", now)
+        for i in range(80):
+            schema.observe(c, sid, 0, '"x"', now + 300 * i)
+        for j in range(1, 100):
+            schema.observe(c, sid, 0, '"x"', now + 300 * 79 + j)
+        stamps = schema.times(
             c.execute(
-                "SELECT count(*) FROM ev_posting JOIN ev_atom USING(atom_id) WHERE kind=? AND flags & ?",
-                (ev_text.SHORT, schema.MULTI_FLOW),
+                "SELECT hour_ring FROM ev_posting WHERE subject_id=?", (sid,)
             ).fetchone()[0]
-            >= 2
         )
+        assert len(stamps) == 64 and stamps[0] == now + 16 * 300
+        assert stamps[-1] == now + 79 * 300 + 99
+
+
+@pytest.mark.parametrize("gap,expected", [(7200, {"M1"}), (7201, set())])
+def test_verified_fixed_window(gap, expected):
+    now = time.time()
+    snapshots.submit("1", HOME, at=now - gap)
+    snapshots.submit("2", HOME, at=now)
+    assert codes() == expected
+
+
+def test_seven_day_intersection_and_older_signed_observations():
+    now = time.time()
+    for uid in ("1", "2"):
+        snapshots.submit(uid, HOME, at=now - 8 * schema.DAY)
+        snapshots.submit(uid, {"etag_did": "same"}, at=now)
+    assert codes() == {"M1", "M3"}
+    snapshots.submit("1", HOME, at=now - 7 * schema.DAY)
+    snapshots.submit("2", HOME, at=now - 7 * schema.DAY)
+    assert codes() == {"M1", "M3", "R2"}
+    assert network.classify({}, "2a09:bac4:1234::1") == "cloud"
+    assert network.classify(HOME, HOME["cn_direct_ip"], "edge.hetzner.com") == "cloud"
+
+
+def test_office_fonts_and_dock_do_not_vote():
+    for uid in ("1", "2"):
+        snapshots.submit(
+            uid,
+            {
+                **desktop(),
+                "fonts": [
+                    "YouYuan",
+                    "LiSu",
+                    "FZShuTi",
+                    "STCaiyun",
+                    "MiSans",
+                    "Noto Sans CJK SC",
+                ],
+                "extensions": PERSONAL["extensions"],
+                "avail_left": 240,
+                "avail_width": 1680,
+            },
+        )
+    assert not codes()
+    for uid in ("1", "2"):
+        snapshots.submit(uid, {**desktop(), "fonts": [f"custom {n}" for n in range(6)]})
+    assert codes() == {"M2"}
+
+
+@pytest.mark.parametrize(
+    "verdict,held", [("", False), ("confirmed_alt", True), ("shared_context", True)]
+)
+def test_third_producer_cools_and_stale_pins_release(verdict, held):
+    echo_pair()
+    assert codes() == {"R3"}
+    if verdict:
+        query.review("1", "2", verdict, "")
+    for uid in ("3", "4"):
+        record(uid, uid, [], PARA)
+    assert not codes()
+    with db.connect() as c:
+        sid = c.execute(
+            "SELECT subject_id FROM ev_subject WHERE account_uid='1'"
+        ).fetchone()[0]
+        retention.maintain(c, sid)
+        assert (
+            bool(c.execute("SELECT 1 FROM ev_pin WHERE released_at IS NULL").fetchone())
+            is held
+        )
+
+
+def test_pinned_receiver_survives_duplicate_rolling_out():
+    echo_pair()
+    assert codes() == {"R3"}
+    now = time.time() - 60
+    record("2", "again", [("tool", PARA)], at=now)
+    for i in range(12):
+        record("2", str(i), [("user", str(i))], at=now + i + 1)
+    assert codes() == {"R3"}
+    assert query.compare("1", "2")["recommendations"] == [
+        {"1": "source", "2": "resume"}
+    ]
+
+
+def test_fifo_drops_postings_and_expired_pin_references():
+    echo_pair()
+    assert codes() == {"R3"}
+    with db.connect() as c, c:
+        now = time.time()
+        c.execute("UPDATE ev_pin SET expires_at=?", (now - 1,))
+        c.execute(
+            "UPDATE rp_payload SET created_at=?,body_z=NULL", (now - 31 * schema.DAY,)
+        )
+        for sid in (1, 2):
+            retention.trim(c, sid, now)
+        assert not c.execute("SELECT 1 FROM rp_payload").fetchone()
+        assert not c.execute("SELECT 1 FROM ev_posting").fetchone()
+        assert not c.execute("SELECT 1 FROM ev_atom WHERE owner_count<>0").fetchone()
+        assert tuple(
+            c.execute("SELECT request_a,request_b FROM ev_pin").fetchone()
+        ) == (None, None)
+        assert not c.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_duplicate_output_witness_and_newest_unique_body():
+    now = time.time() - 100
+    for i in range(12):
+        record("1", f"a{i}", [("user", str(i))], PARA if i == 0 else "", now + i)
+    record("1", "again", [("user", "11")], PARA, now + 12)
+    assert archiver.flush()
+    with db.connect() as c, c:
+        bodies = {
+            r[0]
+            for r in c.execute(
+                "SELECT request_id FROM rp_payload WHERE body_z IS NOT NULL"
+            )
+        }
+        assert bodies == {"again", *(f"a{i}" for i in range(2, 11))}
+        assert {
+            r[0] for r in c.execute("SELECT witness_request_id FROM ev_posting")
+        } == {"a0"}
+        c.execute("UPDATE rp_payload SET out_z=NULL WHERE request_id='a0'")
+    record("1", "repaired", [], PARA, now + 13)
+    assert archiver.flush()
+    with schema.read_only() as c:
+        for witness, first, loc in c.execute(
+            "SELECT witness_request_id,out_first_at,locator_json FROM ev_posting"
+        ):
+            assert (
+                witness == "repaired"
+                and first == now + 0.01
+                and json.loads(loc)[0] == -2
+            )
+
+
+def test_v2_backfill_relocks_only_real_echo_once(tmp_path):
+    shared_banner = "PARADISE_CREATION_PROTOCOL::ON_CONTEXT_CONFIRMED::FREE_LOVE_LOCKED::REALITY_GRAVITY_ATTACHED::CHARACTER_B_READY"
+    record("3", "trimmed_src", [("system", shared_banner)], shared_banner, time.time() - 90)
+    record("4", "stranger_b", [("system", shared_banner)], "ok", time.time() - 80)
+    assert archiver.flush()
+    echo_pair()
+    assert codes() == {"R3"}
+    with db.connect() as c, c:
+        now = time.time()
+        c.execute("UPDATE rp_payload SET body_z=NULL WHERE request_id='trimmed_src'")
+        c.execute("DELETE FROM admin_settings WHERE name='ev_import_v3'")
+        c.execute("DELETE FROM ev_posting")
+        c.execute("DELETE FROM ev_atom")
+        for kind in range(200, 206):
+            schema.observe(c, 1, kind, '"old"', now)
+        c.execute("UPDATE ev_pin SET rule_code='M3',proof_json='{}'")
+        c.execute("""INSERT INTO rp_flow(flow_id,subject_id,first_req,last_req,first_at,last_at,msg_digests,chunk_hashes)
+                     VALUES(1,1,'source','source',1,1,X'',X'')""")
+        c.execute("""UPDATE rp_payload SET flow_id=1,branch_of='source',
+            meta_json=json_set(meta_json, '$.captured_at', 0, '$._evidence',
+              json_object('started',json_extract(meta_json,'$._evidence.started'),'ok',json('true'),'tail',json('[]')))""")
+        started = {
+            req: json.loads(raw)["_evidence"]["started"]
+            for req, raw in c.execute("SELECT request_id,meta_json FROM rp_payload")
+        }
+        schema.migrate(c, tmp_path)
+        assert not c.execute("SELECT 1 FROM rp_flow").fetchone()
+        assert not c.execute(
+            "SELECT 1 FROM rp_payload WHERE flow_id IS NOT NULL OR branch_of IS NOT NULL"
+        ).fetchone()
+        assert {r[0] for r in c.execute("SELECT DISTINCT kind FROM ev_atom")} == {
+            210,
+            211,
+        }
+        for req, meta in c.execute("SELECT request_id,meta_json FROM rp_payload"):
+            ev = json.loads(meta)["_evidence"]
+            assert set(ev) == {"started", "ok", "out_anchors", "in_hits"}
+            assert ev["started"] == started[req]
+
+        def state():
+            return [
+                tuple(r)
+                for r in c.execute(
+                    "SELECT pin_id,rule_code,released_at FROM ev_pin ORDER BY pin_id"
+                )
+            ]
+
+        pins = state()
+        assert len(pins) == 2 and pins[0][2] and pins[1][1:] == ("R3", None)
+        schema.migrate(c, tmp_path)
+        assert pins == state()
+        assert not c.execute("SELECT 1 FROM ev_posting WHERE hits<>1").fetchone()
+    assert codes() == {"R3"}
 
 
 def test_fixed_red_slots_cannot_be_evicted_and_orange_upgrades():
@@ -1113,7 +1514,7 @@ def test_body_limit_and_clean_text_before_queue(monkeypatch):
         ev_text._content(
             [{"isThought": True, "text": "thought"}, {"text": None, "content": "正文"}]
         )
-        == "\n正文"
+        == "正文"
     )
     assert (
         ev_text.skeleton("好感度 < 50\n正文剧情\n体力 > 80")[0]
@@ -1144,3 +1545,8 @@ def test_gateway_deduplication_and_review_cache():
     entries: list[dict] = [{"discord_id": i} for i in ("1", "2")]
     query.pool_peers(entries)
     assert entries[0]["pool_evidence_peers"][0]["review"]["verdict"] == "false_positive"
+
+    assert query.summaries("")[0]["1"]["strong_peer_count"] == 2
+    for uid in ("1", "2"):
+        snapshots.submit(uid, {"cookie_did": "signed"}, at=time.time() + int(uid))
+    assert query.summaries("")[0]["1"]["pending_review_count"] == 2

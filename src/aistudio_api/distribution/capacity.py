@@ -25,7 +25,14 @@ from aistudio_api.infrastructure.config import (
     yaml_store,
 )
 
-from . import call_journal as journal, ge_channel, issuance, lottery
+from . import (
+    call_journal as journal,
+    external_channel,
+    ge_channel,
+    issuance,
+    lottery,
+    public_pool,
+)
 from .store import distribution_store as db
 
 MODELS = (
@@ -350,6 +357,7 @@ def supply(accounts, samples):
 
 
 def _obligations(now, exclude):
+    yield from public_pool.obligations(now)
     groups = {g["id"]: g for g in db.list_groups()}
     for token in db.list_unified_tokens():
         group = groups.get(token["group_id"], {})
@@ -385,7 +393,7 @@ def _obligations(now, exclude):
 
 def _is_multi_family_grant(reward) -> bool:
     matched = 0
-    for candidate in (*MODELS, "ge/*"):
+    for candidate in (*MODELS, "ge/*", *db.external_upstreams):
         if candidate == "gemini-4-argon":
             continue
         if issuance.exposure(reward, candidate) > 0:
@@ -399,6 +407,7 @@ def liabilities(model, rows, rewards):
     amounts = {
         "granted_unspent": 0,
         "permanent_unspent": 0,
+        "public_pool_unspent": 0,
         "shared_max_exposure": 0,
         "pending_lottery": 0,
         "pending_redeem": 0,
@@ -408,7 +417,7 @@ def liabilities(model, rows, rewards):
         if not amount:
             continue
         if (
-            kind.endswith("_unspent")
+            kind in ("permanent_unspent", "granted_unspent")
             and r["quota_requests"]
             and _is_multi_family_grant(r)
         ):
@@ -441,6 +450,43 @@ def evaluate(effective, reserve, total, expected):
     }
 
 
+def _external_supply(slots, samples):
+    # Manual budgets have no daily reset. Convert each donor's tighter limit
+    # separately so a spare token balance cannot fund a different slot.
+    result = supply([], samples)
+    healthy = [slot for slot in slots if slot["status"] == "ok"]
+    result.update(
+        accounts_total=len(slots),
+        accounts_healthy=len(healthy),
+        accounts_offline=len(slots) - len(healthy),
+        request_limit_total=sum(s["max_requests"] for s in slots),
+        token_limit_total=sum(s["max_tokens"] for s in slots),
+        unlimited_requests=any(not s["max_requests"] for s in healthy),
+        unlimited=any(not s["max_requests"] and not s["max_tokens"] for s in healthy),
+    )
+    for slot in healthy:
+        remaining = max(
+            0, slot["max_requests"] - slot["used_requests"] - slot["inflight"]
+        )
+        tokens = max(0, slot["max_tokens"] - slot["used_tokens"])
+        result["remaining_requests_raw"] += remaining
+        result["remaining_tokens_raw"] += tokens
+        # A finite preview sentinel for an unbounded donor, never a dispatch limit.
+        calls = remaining if slot["max_requests"] else 10**10
+        if slot["max_tokens"]:
+            per_call = samples["p75_tokens_per_call"] or (
+                max(1, math.ceil(slot["used_tokens"] / slot["used_requests"]))
+                if slot["used_requests"] and slot["used_tokens"]
+                else 1024
+            )
+            token_calls = tokens // per_call
+            if token_calls < calls:
+                result["bottleneck"] = "tokens"
+            calls = min(calls, token_calls)
+        result["effective_remaining"] += calls
+    return result
+
+
 def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
     now = time.time()
     start = journal.window_start("quota_day", now)
@@ -465,9 +511,23 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
     ge = ge_state([r for r in events if r["channel"] == "ge"], now)
     models = []
     attention = set()
-    for model in (*MODELS, "ge/*"):
+    external = {}
+    for slot in external_channel.slots():
+        external.setdefault(slot["model_id"], []).append(slot)
+    shared_models = {
+        r["allowed_models"][0]
+        for kind, r, _ in rewards
+        if kind == "public_pool_unspent"
+        and not r["allowed_models"][0].startswith("ge/")
+    }
+    for model in (
+        *MODELS,
+        *sorted(shared_models.difference(MODELS, external)),
+        "ge/*",
+        *external,
+    ):
         is_ge = model == "ge/*"
-        channel = "ge" if is_ge else "pg"
+        channel = "ge" if is_ge else "ext" if model in external else "pg"
         rows = [
             e
             for e in events
@@ -475,7 +535,10 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
         ]
         samples = _samples(rows)
         accounts = []
-        if is_ge:
+        if channel == "ext":
+            name = f"外部捐赠 · {model}"
+            s = _external_supply(external[model], samples)
+        elif is_ge:
             name = "GE 企业共享池"
             s = supply([], samples)
             left = ge["remaining_today"]
@@ -510,7 +573,7 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
                     accounts.append(account)
                     if not account["healthy"]:
                         attention.add(aid)
-            if not accounts:
+            if not accounts and model not in shared_models:
                 continue
             s = supply(accounts, samples)
         debt = liabilities(model, rows, rewards)
@@ -535,11 +598,13 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
         sum(r["channel"] == "pg" for r in journal.inflight()),
         sum(r.get("inflight", 0) for r in stats.values()),
     )
+    ext = external_channel.ext_inflight_count()
     return {
         "as_of": now,
         "k503": k503,
         "reserve_ratio": reserve_ratio,
-        "inflight_total": pg + ge["inflight"],
+        "inflight_total": pg + ge["inflight"] + ext,
+        "ext_inflight": ext,
         "pg_inflight": pg,
         "ge_inflight": ge["inflight"],
         "pg_reset": dict(
@@ -628,7 +693,9 @@ def preview(state, req):
         if not per:
             continue
         channel = m["channel"]
-        if channel not in fractions:
+        if channel == "ext":
+            fractions[channel] = 1
+        elif channel not in fractions:
             boundary = snap["ge_status"] if channel == "ge" else reset
             fraction = min(1, max(0, boundary["next_reset_at"] - start) / (end - start))
             fractions[channel] = fraction
@@ -656,6 +723,8 @@ def preview(state, req):
         targets.append(
             {
                 "model": m["model"],
+                "channel": channel,
+                "unlimited": s.get("unlimited", False),
                 "display_name": m["display_name"],
                 "effective_remaining": cap,
                 "safe_capacity": ev["safe_capacity"],

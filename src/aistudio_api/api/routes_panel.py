@@ -182,7 +182,7 @@ def update_calls_pause(req: CallAdmissionPausePayload):
 @router.get("/calls")
 def calls(
     window: Window | Literal["all"] = "quota_day",
-    channel: Literal["", "pg", "ge"] = "",
+    channel: Literal["", "pg", "ge", "ext"] = "",
     model: str = "",
     caller: str = "",
     account_id: str = "",
@@ -245,6 +245,7 @@ def overview(window: Window = "quota_day", state=Depends(get_runtime_state)):
                 "label": datetime.fromtimestamp(ts, journal.BJT).strftime("%H:%M"),
                 "pg_ok": 0,
                 "ge_ok": 0,
+                "ext_ok": 0,
                 "errors": 0,
             },
         )
@@ -342,7 +343,6 @@ def overview(window: Window = "quota_day", state=Depends(get_runtime_state)):
         f"PG {len(online_accounts)}/{len(all_accounts)} 号在线 · "
         f"{carbon_note} · GE 今日剩余 {ge['remaining_today']}/{ge['quota_daily']} 次"
     )
-    pg = sum(r["channel"] == "pg" for r in rows)
     kpis = {
         "total_requests": count,
         "success_requests": count - errors,
@@ -352,8 +352,9 @@ def overview(window: Window = "quota_day", state=Depends(get_runtime_state)):
         "charged_quota_total": sum(-r["settlement_delta"] for r in rows),
         "free_fault_total": sum(r["settlement_status"] == "free_fault" for r in rows),
         "inflight_total": snap["inflight_total"],
-        "pg_requests": pg,
-        "ge_requests": count - pg,
+        "pg_requests": sum(r["channel"] == "pg" for r in rows),
+        "ge_requests": sum(r["channel"] == "ge" for r in rows),
+        "ext_requests": sum(r["channel"] == "ext" for r in rows),
         "total_tokens": sum(r["total_tokens"] for r in rows),
     }
     return {

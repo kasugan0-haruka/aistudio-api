@@ -32,6 +32,28 @@ logger = get_logger("distribution.store")
 _TOKEN_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 _SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS external_upstreams (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    target_model TEXT NOT NULL DEFAULT '',
+    base_url TEXT NOT NULL,
+    api_key TEXT NOT NULL,
+    outbound_mode TEXT NOT NULL DEFAULT 'direct',
+    rpm_limit INTEGER NOT NULL DEFAULT 0,
+    max_concurrency INTEGER NOT NULL DEFAULT 0,
+    max_requests INTEGER NOT NULL DEFAULT 0,
+    used_requests INTEGER NOT NULL DEFAULT 0,
+    max_tokens INTEGER NOT NULL DEFAULT 0,
+    used_tokens INTEGER NOT NULL DEFAULT 0,
+    expires_at REAL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    tripped_at REAL,
+    tripped_reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS identity_groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -105,6 +127,41 @@ CREATE INDEX IF NOT EXISTS calls_channel ON call_events(channel,started_at);
 CREATE INDEX IF NOT EXISTS calls_model ON call_events(base_model,started_at);
 
 CREATE TABLE IF NOT EXISTS admin_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS public_donations (
+    id INTEGER PRIMARY KEY, discord_id TEXT NOT NULL, model TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK(amount>0), created_at REAL NOT NULL,
+    note TEXT NOT NULL, note_expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS donations_time ON public_donations(created_at);
+CREATE TABLE IF NOT EXISTS public_claims (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    discord_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK(amount IN (1, 3)),
+    claim_ip TEXT NOT NULL DEFAULT '',
+    claimed_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_public_claims_user_time ON public_claims(discord_id, claimed_at);
+CREATE TABLE IF NOT EXISTS public_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    discord_id TEXT,
+    author TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    amount INTEGER NOT NULL DEFAULT 0,
+    content TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_public_notes_expires ON public_notes(expires_at, created_at DESC);
+CREATE TABLE IF NOT EXISTS public_batches (
+    id INTEGER PRIMARY KEY, model TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount>0),
+    used INTEGER NOT NULL DEFAULT 0 CHECK(used BETWEEN 0 AND amount),
+    created_at REAL NOT NULL, expires_at REAL, revoked_at REAL,
+    donation_id INTEGER REFERENCES public_donations(id), grant_id TEXT
+);
+CREATE INDEX IF NOT EXISTS public_active ON public_batches(model,expires_at)
+    WHERE revoked_at IS NULL AND used<amount;
 CREATE TABLE IF NOT EXISTS quota_calibrations (
  account_id TEXT, model TEXT, window_start REAL, req_offset INTEGER, tok_offset INTEGER,
  PRIMARY KEY(account_id, model)
@@ -403,6 +460,13 @@ def normalize_str_list(raw: object, *, default: list[str] | None = None) -> list
     return list(default) if default is not None else []
 
 
+def reward_models(models: list[str], buckets: dict[str, int]) -> list[str]:
+    selected = models or [name for name, count in buckets.items() if count > 0]
+    if not selected or not all(selected):
+        raise ValueError("请先选择开放模型或配置有效的模型分桶")
+    return selected
+
+
 def normalize_quota_map(raw: object) -> dict[str, int]:
     if not isinstance(raw, dict):
         return {}
@@ -587,6 +651,21 @@ class DistributionStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._initialized_paths: set[Path] = set()
+        self.external_upstreams: dict[str, list[dict[str, Any]]] = {}
+        self.external_by_id: dict[str, dict[str, Any]] = {}
+        self.external_keys: frozenset[str] = frozenset()
+
+    def refresh_external_upstreams(self, conn: sqlite3.Connection) -> None:
+        """Publish a new snapshot under the store lock, after committing changes."""
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        by_id = {}
+        for row in conn.execute("SELECT * FROM external_upstreams ORDER BY created_at"):
+            slot = dict(row)
+            grouped.setdefault(slot["model_id"], []).append(slot)
+            by_id[slot["id"]] = slot
+        self.external_keys = frozenset(s["api_key"] for s in by_id.values())
+        self.external_by_id = by_id
+        self.external_upstreams = grouped
 
     @property
     def lock(self) -> threading.RLock:
@@ -604,6 +683,9 @@ class DistributionStore:
         archiver.reset()
         with self._lock:
             self._initialized_paths.clear()
+            self.external_upstreams = {}
+            self.external_by_id = {}
+            self.external_keys = frozenset()
 
     def initialized(self, path: Path) -> bool:
         return path in self._initialized_paths and path.is_file()
@@ -678,7 +760,10 @@ class DistributionStore:
                     "country": "TEXT NOT NULL DEFAULT ''",
                     "last_ua": "TEXT NOT NULL DEFAULT ''",
                 },
-                "lottery_pools": {"public_hidden": "INTEGER"},
+                "lottery_pools": {
+                    "public_hidden": "INTEGER",
+                    "reward_quota_day": "INTEGER NOT NULL DEFAULT 0",
+                },
                 "lottery_entries": {"join_ip": "TEXT"},
                 "redeem_claims": {"claim_ip": "TEXT", "claimed_at": "REAL"},
             }.items():
@@ -739,11 +824,23 @@ class DistributionStore:
                 ("default", "默认分组", "默认全局准入分组", now, now),
             )
             self._import_legacy_verified_users(conn)
+            if conn.execute(
+                "INSERT OR IGNORE INTO admin_settings VALUES('public_notes_migrated','true')"
+            ).rowcount:
+                conn.execute(
+                    """INSERT INTO public_notes(discord_id,author,model,amount,content,created_at,expires_at,updated_at)
+                       SELECT d.discord_id,COALESCE(NULLIF(u.display_name,''),NULLIF(u.username,''),'匿名玩家'),
+                              d.model,d.amount,d.note,d.created_at,d.note_expires_at,d.created_at
+                       FROM public_donations d LEFT JOIN verified_users u ON u.discord_id=d.discord_id
+                       WHERE d.note<>''"""
+                )
+                conn.execute("UPDATE public_donations SET note='' WHERE note<>''")
             self._provision_personal_tokens_in_conn(conn, now=now)
 
         from .evidence.schema import migrate
 
         migrate(conn, get_effective_data_dir() / "rp_samples")
+        self.refresh_external_upstreams(conn)
 
     def _import_legacy_verified_users(self, conn: sqlite3.Connection) -> None:
         """首次初始化时只读迁移旧版 daily_claim.db 中的已验证社区成员（绝不创建任何奖池）。"""
@@ -1404,12 +1501,23 @@ class DistributionStore:
         date_key: str,
         grant_id: str | None = None,
         grant_bucket_pattern: str | None = None,
+        external_usage: tuple[str, int] | None = None,
     ) -> None:
         """仅在请求真实成功时扣减 1 次配额（无故障计费落盘）。"""
         now = time.time()
         with self.connect(create=True) as conn:
             assert conn is not None
             with conn:
+                if external_usage:
+                    slot_id, tokens = external_usage
+                    counters = conn.execute(
+                        """UPDATE external_upstreams SET used_requests=used_requests+1,
+                           used_tokens=used_tokens+?, updated_at=? WHERE id=?
+                           RETURNING used_requests,used_tokens,updated_at""",
+                        (tokens, now, slot_id),
+                    ).fetchone()
+                    if counters is None:
+                        raise LookupError("捐赠上游已不存在")
                 if grant_id:
                     g_row = conn.execute(
                         "SELECT used_requests, used_model_quotas_json FROM token_grants WHERE id=?",
@@ -1448,7 +1556,7 @@ class DistributionStore:
                                 token_key,
                             ),
                         )
-                else:
+                elif token_key:
                     row = conn.execute(
                         "SELECT used_requests, used_model_quotas_json FROM yaml_token_usage WHERE key=?",
                         (token_key,),
@@ -1485,6 +1593,9 @@ class DistributionStore:
                         """,
                         (group_id, date_key),
                     )
+            if external_usage:
+                # Both indexes reference the same slot. Publish only committed usage.
+                self.external_by_id[slot_id].update(counters)
 
     def create_managed_token(
         self,

@@ -54,6 +54,10 @@ def ge_inflight_count() -> int:
     return _ge_inflight
 
 
+def cached_model_ids() -> set[str]:
+    return {str(item["id"]) for item in _models_cache[2]}
+
+
 def reset_ge_cache() -> None:
     global _models_cache
     _models_cache = ("", 0.0, [])
@@ -142,6 +146,9 @@ def _merge_funding_limits(limits: list[int]) -> int:
 def _collect_ge_eligible_keys(now_ts: float | None = None) -> list[dict[str, Any]]:
     """Collect active permanent `api_keys` and GE-authorized `managed_tokens` allowed to use `ge/*`."""
     now = time.time() if now_ts is None else now_ts
+    from . import public_pool
+
+    public_enabled = public_pool.limits()["enabled"]
     eligible: list[dict[str, Any]] = []
     seen: set[str] = set()
 
@@ -184,6 +191,7 @@ def _collect_ge_eligible_keys(now_ts: float | None = None) -> list[dict[str, Any
                 g
                 for g in (tok.get("active_grants") or [])
                 if (g.get("expires_at") is None or float(g["expires_at"]) > now)
+                and (public_enabled or g.get("source_type") != "public_pool")
                 and not g.get("is_exhausted")
                 and allows_any_ge_model(g.get("allowed_models"))
                 and _has_available_ge_quota(

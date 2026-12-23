@@ -304,7 +304,7 @@ def simulate(token, model):
     result = {
         "model": model,
         "base_model": journal.base_model(model),
-        "channel": "ge" if enforcer.is_ge_model_name(model) else "pg",
+        "channel": journal.model_channel(model),
         "grant_id": None,
         "grant_title": None,
         "remaining_in_source": 0,
@@ -335,6 +335,8 @@ def simulate(token, model):
         )
     title = source.get("title")
     label = f"活动包「{title}」" if lease.grant_id else "常驻额度"
+    if lease.funded_by_public:
+        label = "已领公共池额度"
     expires = source["expires_at"]
     expiry = (
         datetime.fromtimestamp(expires, journal.BJT).strftime("%Y-%m-%d %H:%M 到期")
@@ -347,7 +349,11 @@ def simulate(token, model):
         reason_code="OK",
         grant_id=lease.grant_id,
         grant_title=title,
-        funding_source="grant" if lease.grant_id else "base",
+        funding_source="public_pool"
+        if lease.funded_by_public
+        else "grant"
+        if lease.grant_id
+        else "base",
         remaining_in_source=count,
         explanation=f"✅ 可正常调用，将优先扣减{label}（当前{left}，{expiry}）",
     )

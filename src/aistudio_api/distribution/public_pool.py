@@ -1,0 +1,530 @@
+"""Expiring shared credits. Always acquire the admission lock before the store lock."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+import unicodedata
+from typing import Annotated, Literal
+
+from fastapi import HTTPException
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
+
+from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+from . import enforcer, ge_channel, issuance, lottery
+from .store import distribution_store as db
+
+
+def _model(raw: str) -> str:
+    name = enforcer.base_model_id(raw)
+    if not re.fullmatch(
+        r"(?:[a-z0-9][a-z0-9._-]{0,31}/)?[a-z0-9][a-z0-9._-]{0,126}", name
+    ):
+        raise ValueError("请选择单个基础模型")
+    return name
+
+
+Model = Annotated[str, AfterValidator(_model)]
+
+
+class Limits(BaseModel):
+    rpm_limit: issuance.Amount = 0
+    max_concurrency: issuance.Amount = 0
+
+
+class Settings(Limits):
+    enabled: bool = True
+    model_limits: dict[Model, Limits] = Field(default_factory=dict)
+
+
+class Credit(BaseModel):
+    model: Model
+    amount: issuance.Count
+    expires_at: issuance.OptionalTimestamp = Field(
+        default_factory=lambda: lottery.quota_day_end(time.time())
+    )
+
+
+class Donation(BaseModel):
+    model: Model
+    amount: issuance.Count
+    note: str = ""
+
+
+class Clear(BaseModel):
+    model: Model
+
+
+class Claim(BaseModel):
+    model: Model
+    amount: Literal[1, 3]
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def strict_count(cls, value):
+        if type(value) is not int:
+            raise ValueError("请选择领取 1 次或 3 次")
+        return value
+
+
+def _settings(conn):
+    return (
+        issuance.setting(conn, "public_pool", Settings().model_dump())
+        if conn
+        else Settings().model_dump()
+    )
+
+
+def configure(req: Settings):
+    with enforcer._ENFORCER_LOCK:
+        with db.connect() as conn:
+            changed = _settings(conn)["enabled"] != req.enabled
+        issuance.save_setting("public_pool", req.model_dump())
+    if changed:
+        ge_channel.sync_keys_to_ge()
+
+
+def add(req: Credit):
+    with enforcer._ENFORCER_LOCK, db.connect() as conn, conn:
+        add_in_tx(conn, req)
+
+
+def add_in_tx(conn, req: Credit):
+    now = time.time()
+    if req.expires_at is not None and req.expires_at <= now:
+        raise HTTPException(400, "到期时间必须晚于当前时间")
+    conn.execute(
+        "INSERT INTO public_batches(model,amount,created_at,expires_at) VALUES(?,?,?,?)",
+        (req.model, req.amount, now, req.expires_at),
+    )
+
+
+def clear(model: str):
+    with enforcer._ENFORCER_LOCK, db.connect() as conn, conn:
+        now = time.time()
+        conn.execute(
+            """UPDATE public_batches SET revoked_at=? WHERE model=? AND revoked_at IS NULL
+            AND used<amount AND (expires_at IS NULL OR expires_at>?)""",
+            (now, model, now),
+        )
+
+
+def limits():
+    with db.portal_reader("admin_settings") as conn:
+        return _settings(conn)
+
+
+def _batches(conn, now, model, amount):
+    return conn.execute(
+        """SELECT id,amount,used,expires_at FROM public_batches
+           WHERE model=? AND revoked_at IS NULL AND amount>used
+           AND (expires_at IS NULL OR expires_at>?)
+           ORDER BY expires_at IS NULL,expires_at,id LIMIT ?""",
+        (model, now, amount),
+    ).fetchall()
+
+
+def obligations(now):
+    with db.connect() as conn:
+        active = _balances(conn, now).values()
+    for row in active:
+        if row["total"] == row["used"]:
+            continue
+        yield (
+            "public_pool_unspent",
+            {
+                "allowed_models": [row["model"]],
+                "quota_requests": row["total"] - row["used"],
+                "model_quotas": {},
+            },
+            1,
+        )
+
+
+def _personal(conn, uid, now):
+    return conn.execute(
+        """SELECT t.*,g.allowed_models_json AS inherited FROM managed_tokens t
+           JOIN verified_users v ON v.discord_id=t.discord_id
+           JOIN identity_groups g ON g.id=t.group_id
+           WHERE t.discord_id=? AND t.source='user' AND v.verified_at>?
+           AND t.enabled=1 AND g.enabled=1
+           AND (t.expires_at IS NULL OR t.expires_at>?)""",
+        (uid, now - lottery.DEFAULT_VERIFY_TTL_DAYS * 86400, now),
+    ).fetchone()
+
+
+def _claim_quota(conn, uid, now):
+    limit, window = 10, 600
+    used, first = (0, None)
+    if conn and uid:
+        used, first = conn.execute(
+            """SELECT COALESCE(SUM(amount),0), MIN(claimed_at) FROM public_claims
+               WHERE discord_id=? AND claimed_at>?""",
+            (uid, now - window),
+        ).fetchone()
+    return {
+        "limit": limit,
+        "window_seconds": window,
+        "used": used,
+        "remaining": max(0, limit - used),
+        "reset_in_seconds": math.ceil(first + window - now) if first is not None else 0,
+    }
+
+
+def _credit_claim(conn, uid, model, amount, now, expires):
+    existing = conn.execute(
+        """SELECT id FROM token_grants WHERE discord_id=? AND source_type='public_pool'
+           AND revoked_at IS NULL AND allowed_models_json=? AND expires_at IS ? LIMIT 1""",
+        (uid, json.dumps([model]), expires),
+    ).fetchone()
+    if existing:
+        conn.execute(
+            "UPDATE token_grants SET quota_requests=quota_requests+? WHERE id=?",
+            (amount, existing["id"]),
+        )
+    else:
+        issuance._grant(
+            conn,
+            uid,
+            {
+                "title": f"公共池 · {model}",
+                "allowed_models": [model],
+                "quota_requests": amount,
+                "model_quotas": {},
+            },
+            "public_pool",
+            "public_pool",
+            "batch_public_pool",
+            now,
+            expires,
+        )
+
+
+def claim(uid: str, req: Claim, *, client_ip: str = "", now_ts: float | None = None):
+    with enforcer._ENFORCER_LOCK, db.connect() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        now = time.time() if now_ts is None else now_ts
+        if not _settings(conn)["enabled"]:
+            raise HTTPException(400, "公共池已暂停")
+        token = _personal(conn, uid, now)
+        if not token:
+            raise HTTPException(403, "需通过 Discord 验证，并使用启用中的专属密钥")
+        if token["unlimited_quota"]:
+            raise HTTPException(400, "当前专属密钥已是常驻畅享额度，无需领取公共池")
+        quota = _claim_quota(conn, uid, now)
+        if req.amount > quota["remaining"]:
+            raise HTTPException(
+                429,
+                f"10 分钟内最多领取 10 次公共池额度，当前还可领 {quota['remaining']} 次"
+                f"（约 {quota['reset_in_seconds']} 秒后恢复）",
+            )
+        batches = _batches(conn, now, req.model, req.amount)
+        if sum(row["amount"] - row["used"] for row in batches) < req.amount:
+            raise HTTPException(400, "该模型公共池剩余额度不足")
+        left = req.amount
+        for row in batches:
+            n = min(left, row["amount"] - row["used"])
+            conn.execute(
+                "UPDATE public_batches SET used=used+? WHERE id=?", (n, row["id"])
+            )
+            _credit_claim(
+                conn,
+                uid,
+                req.model,
+                n,
+                now,
+                row["expires_at"] or lottery.quota_day_end(now),
+            )
+            left -= n
+            if not left:
+                break
+        conn.execute(
+            "INSERT INTO public_claims(discord_id,model,amount,claim_ip,claimed_at) VALUES(?,?,?,?,?)",
+            (uid, req.model, req.amount, client_ip, now),
+        )
+    if req.model.startswith("ge/"):
+        ge_channel.sync_keys_to_ge()
+
+
+def _sources(conn, uid, now):
+    row = _personal(conn, uid, now)
+    if not row or row["unlimited_quota"]:
+        return []
+    base = db._row_to_managed_token(row, now_ts=now)
+    base["allowed_models"] = base["allowed_models"] or json.loads(row["inherited"])
+    rows = [
+        g
+        for g in db._list_active_grants_in_conn(conn, uid, now)
+        if g["source_type"] != "public_pool"
+    ]
+    return sorted([*rows, base], key=lambda r: r["expires_at"] or float("inf"))
+
+
+def _candidates(rows, models):
+    from .capacity import MODELS
+
+    names = (
+        set(MODELS)
+        | set(models)
+        | model_discovery.cached_model_ids()
+        | ge_channel.cached_model_ids()
+        | set(db.external_upstreams)
+    )
+    for row in rows:
+        names.update([*row["allowed_models"], *row["model_quotas"]])
+    result = set()
+    for raw in names:
+        try:
+            result.add(_model(raw))
+        except ValueError:
+            continue  # Wildcards authorize concrete models only.
+    return sorted(result)
+
+
+def _funding(rows, model):
+    for row in rows:
+        left, bucket = enforcer.finite_available(row, model, grant="id" in row)
+        if left:
+            yield row, bucket, left
+
+
+def _clean(text):
+    return "".join(
+        ch
+        for ch in text
+        if unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+    ).strip()
+
+
+NoteStatus = Literal["all", "active", "expired"]
+_NOTE_WHERE = {
+    "all": "1",
+    "active": "(expires_at IS NULL OR expires_at>:now)",
+    "expired": "expires_at<=:now",
+}
+
+
+def _content(value):
+    value = _clean(value)
+    if not 1 <= len(value) <= 20:
+        raise ValueError("寄语需为 1 至 20 字")
+    return value
+
+
+NoteContent = Annotated[str, AfterValidator(_content)]
+
+
+class NoteEdit(BaseModel, extra="forbid"):
+    content: NoteContent = ""
+    author: str = "公益站寄语"
+    model: Model | Literal[""] = ""
+    amount: issuance.Amount = 0
+    expires_at: issuance.OptionalTimestamp = None
+
+    @field_validator("author")
+    @classmethod
+    def signature(cls, value):
+        return _clean(value) or "公益站寄语"
+
+
+class NoteCreate(NoteEdit):
+    content: NoteContent
+    expires_at: issuance.OptionalTimestamp = Field(
+        default_factory=lambda: time.time() + 86400
+    )
+
+
+class ClearNotes(BaseModel, extra="forbid"):
+    ids: list[issuance.Count] | None = Field(None, min_length=1)
+    scope: NoteStatus | None = None
+
+    @model_validator(mode="after")
+    def single_target(self):
+        if bool(self.ids) == bool(self.scope):
+            raise ValueError("请指定勾选项或清理范围之一")
+        return self
+
+
+def list_notes(q="", status: NoteStatus = "all"):
+    where = _NOTE_WHERE[status]
+    if q.strip():
+        where += """ AND (instr(lower(content),lower(:q)) OR instr(lower(author),lower(:q))
+                   OR instr(lower(model),lower(:q)) OR instr(discord_id,:q))"""
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM public_notes WHERE {where} ORDER BY created_at DESC,id DESC",
+            {"now": time.time(), "q": q.strip()},
+        )
+        return [dict(row) for row in rows]
+
+
+def insert_note_in_tx(conn, req: NoteEdit):
+    return conn.execute(
+        """INSERT INTO public_notes(author,model,amount,content,created_at,expires_at,updated_at)
+           VALUES(:author,:model,:amount,:content,:now,:expires_at,:now)""",
+        {**req.model_dump(), "now": time.time()},
+    ).lastrowid
+
+
+def save_note(req: NoteEdit, note_id: int | None = None):
+    with db.connect() as conn, conn:
+        now = time.time()
+        if note_id is None:
+            note_id = insert_note_in_tx(conn, req)
+        else:
+            fields = req.model_dump(exclude_unset=True)
+            if not fields:
+                raise HTTPException(400, "请选择要修改的内容")
+            assignments = ",".join(f"{name}=:{name}" for name in fields)
+            if not conn.execute(
+                f"UPDATE public_notes SET {assignments},updated_at=:now WHERE id=:id",
+                {**fields, "now": now, "id": note_id},
+            ).rowcount:
+                raise HTTPException(404, "未找到寄语")
+        return dict(
+            conn.execute("SELECT * FROM public_notes WHERE id=?", (note_id,)).fetchone()
+        )
+
+
+def delete_note(note_id: int):
+    with db.connect() as conn, conn:
+        if not conn.execute("DELETE FROM public_notes WHERE id=?", (note_id,)).rowcount:
+            raise HTTPException(404, "未找到寄语")
+    return {"deleted": 1}
+
+
+def clear_notes(req: ClearNotes):
+    with db.connect() as conn, conn:
+        if req.ids:
+            result = conn.executemany(
+                "DELETE FROM public_notes WHERE id=?", [(i,) for i in req.ids]
+            )
+        else:
+            result = conn.execute(
+                f"DELETE FROM public_notes WHERE {_NOTE_WHERE[req.scope]}",
+                {"now": time.time()},
+            )
+        return {"deleted": result.rowcount}
+
+
+def donate(uid: str, req: Donation):
+    note = _clean(req.note)
+    if len(note) > 20:
+        raise HTTPException(400, "留言最多 20 字")
+    with enforcer._ENFORCER_LOCK, db.connect() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        if not _settings(conn)["enabled"]:
+            raise HTTPException(400, "公共池已暂停")
+        rows = _sources(conn, uid, now)
+        if not rows:
+            raise HTTPException(
+                403, "需通过 Discord 验证，并使用启用中的有限额度专属密钥"
+            )
+        funding = list(_funding(rows, req.model))
+        if sum(n for _, _, n in funding) < req.amount:
+            raise HTTPException(400, "可捐额度不足，请刷新后重试")
+        if req.model not in _candidates(rows, _balances(conn, now)):
+            raise HTTPException(400, "请选择可捐赠的基础模型")
+        identifier = conn.execute(
+            """INSERT INTO public_donations(discord_id,model,amount,created_at,note,note_expires_at)
+               VALUES(?,?,?,?,'',?)""",
+            (uid, req.model, req.amount, now, now + 86400),
+        ).lastrowid
+        if note:
+            conn.execute(
+                """INSERT INTO public_notes(discord_id,author,model,amount,content,created_at,expires_at,updated_at)
+                   SELECT discord_id,COALESCE(NULLIF(display_name,''),NULLIF(username,''),'匿名玩家'),
+                          ?,?,?,?,?,? FROM verified_users WHERE discord_id=?""",
+                (req.model, req.amount, note, now, now + 86400, now, uid),
+            )
+        left = req.amount
+        for row, bucket, count in funding:
+            n = min(left, count)
+            used = row["used_model_quotas"]
+            if bucket:
+                used[bucket] = used.get(bucket, 0) + n
+            if "id" in row:
+                conn.execute(
+                    "UPDATE token_grants SET used_requests=used_requests+?,used_model_quotas_json=? WHERE id=?",
+                    (n, json.dumps(used), row["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE managed_tokens SET used_requests=used_requests+?,used_model_quotas_json=? WHERE key=?",
+                    (n, json.dumps(used), row["key"]),
+                )
+            conn.execute(
+                """INSERT INTO public_batches(model,amount,created_at,expires_at,donation_id,grant_id)
+                   VALUES(?,?,?,?,?,?)""",
+                (
+                    req.model,
+                    n,
+                    now,
+                    row["expires_at"] or lottery.quota_day_end(now),
+                    identifier,
+                    row.get("id"),
+                ),
+            )
+            left -= n
+            if not left:
+                break
+    if req.model.startswith("ge/"):
+        ge_channel.sync_keys_to_ge()
+
+
+def _balances(conn, now):
+    return {
+        r["model"]: dict(r)
+        for r in conn.execute(
+            """SELECT model,SUM(amount) AS total,SUM(used) AS used FROM public_batches
+           WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) GROUP BY model""",
+            (now,),
+        )
+    }
+
+
+def snapshot(uid=None, *, admin=False, now_ts=None):
+    now = time.time() if now_ts is None else now_ts
+    reader = db.connect() if admin else db.portal_reader("public_claims")
+    with enforcer._ENFORCER_LOCK, reader as conn:
+        settings = _settings(conn)
+        result = {
+            "enabled": settings["enabled"],
+            "claim_quota": _claim_quota(conn, uid, now),
+            "models": [],
+            "notes": [],
+            "donatable": [],
+        }
+        if not conn:
+            return result
+        if admin:
+            result.update(settings, inflight=enforcer._public_inflight.get("*", 0))
+        balances = _balances(conn, now)
+        for model in sorted(
+            balances.keys()
+            | settings["model_limits"].keys()
+            | {k for k, n in enforcer._public_inflight.items() if k != "*" and n}
+        ):
+            row = balances.get(model, {"model": model, "total": 0, "used": 0})
+            row["inflight"] = enforcer._public_inflight.get(model, 0)
+            row["remaining"] = row["total"] - row["used"]
+            if admin or model in balances or model in settings["model_limits"]:
+                result["models"].append(row)
+        if not admin:
+            result["notes"] = [
+                dict(row)
+                for row in conn.execute(
+                    """SELECT id,author,model,amount,content,created_at,expires_at FROM public_notes
+                   WHERE expires_at IS NULL OR expires_at>? ORDER BY created_at DESC,id DESC""",
+                    (now,),
+                )
+            ]
+        if uid and settings["enabled"] and (rows := _sources(conn, uid, now)):
+            for model in _candidates(rows, balances):
+                if available := sum(n for _, _, n in _funding(rows, model)):
+                    result["donatable"].append({"model": model, "max": available})
+        return result

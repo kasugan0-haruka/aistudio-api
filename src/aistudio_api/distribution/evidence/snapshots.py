@@ -36,6 +36,22 @@ HARDWARE = (
 RENDER = ("canvas", "webgl", "audio")
 DEFAULT_FONTS = frozenset(
     [
+        "youyuan",
+        "lisu",
+        "fzshuti",
+        "fzyaoti",
+        "stcaiyun",
+        "sthupo",
+        "stxinwei",
+        "stzhongsong",
+        "harmonyos sans sc",
+        "misans",
+        "oppo sans",
+        "alibaba puhuiti",
+        "source han sans sc",
+        "source han serif sc",
+        "noto sans cjk sc",
+        "noto serif cjk sc",
         "arial",
         "dengxian",
         "microsoft jhenghei",

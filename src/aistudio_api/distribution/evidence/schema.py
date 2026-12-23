@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import struct
+import time
 import zlib
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
@@ -22,13 +23,10 @@ GROUPS: dict[str, list[str]] = json.loads(
 FIELDS = tuple(name for group in GROUPS.values() for name in group)
 KINDS = {name: i for i, name in enumerate(FIELDS)}
 WIDTH = (len(FIELDS) + 7) // 8
-MULTI_FLOW, MIDFLOW_GROWTH, FIRST_TURN = 1, 2, 4
 DAY = 86400
 logger = get_logger("evidence.schema")
 
 SQL = """
-CREATE INDEX IF NOT EXISTS idx_calls_personal_quota ON call_events(discord_id, started_at)
-    WHERE json_extract(event_json, '$.deny_reason') = 'personal_quota';
 DELETE FROM user_device_records WHERE device_id GLOB 'ipua_*';
 
 CREATE TABLE IF NOT EXISTS ev_subject(
@@ -60,7 +58,6 @@ CREATE TABLE IF NOT EXISTS rp_flow(
  state TEXT NOT NULL DEFAULT 'active', first_req TEXT NOT NULL, last_req TEXT NOT NULL,
  first_at REAL NOT NULL, last_at REAL NOT NULL, turn_count INTEGER NOT NULL DEFAULT 1,
  msg_digests BLOB NOT NULL, chunk_hashes BLOB NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_rp_flow_subj ON rp_flow(subject_id,last_at DESC);
 CREATE TABLE IF NOT EXISTS rp_payload(
  request_id TEXT PRIMARY KEY, sample_id TEXT NOT NULL UNIQUE,
  subject_id INTEGER NOT NULL REFERENCES ev_subject(subject_id), flow_id INTEGER REFERENCES rp_flow(flow_id),
@@ -159,7 +156,14 @@ def observe(
     ).fetchone()
     stamps = times(row[0]) if row else []
     start = at if first is None else first
-    ring = b"".join(struct.pack("<d", ts) for ts in sorted({*stamps, start, at})[-12:])
+    for ts in sorted({start, at}):
+        if ts in stamps:
+            continue
+        if len(stamps) >= 2 and 0 < ts - stamps[-1] < 300:
+            stamps[-1] = ts
+        else:
+            stamps = sorted([*stamps, ts])[-64:]
+    ring = b"".join(struct.pack("<d", ts) for ts in stamps)
     c.execute(
         """INSERT INTO ev_posting(atom_id,subject_id,first_at,last_at,hits,hour_ring,witness_snapshot_id)
         VALUES(?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET last_at=max(last_at,excluded.last_at),
@@ -251,19 +255,39 @@ def _import_samples(c: sqlite3.Connection, folder: Path) -> None:
 def migrate(c: sqlite3.Connection, folder: Path) -> None:
     c.executescript(SQL)
     with c:
-        if not c.execute(
+        if c.execute(
             "INSERT OR IGNORE INTO admin_settings VALUES('ev_import_v1','1')"
         ).rowcount:
+            for r in c.execute(
+                "SELECT discord_id,ip,last_seen_at,first_seen_at,hit_count FROM user_ip_records"
+            ):
+                basic(c, r[0], r[1], "", r[2], r[3], r[4])
+            for r in c.execute(
+                "SELECT discord_id,device_id,last_seen_at,first_seen_at,hit_count FROM user_device_records"
+            ):
+                basic(c, r[0], "", r[1], r[2], r[3], r[4])
+            _import_samples(c, folder)
+        if not c.execute(
+            "INSERT OR IGNORE INTO admin_settings VALUES('ev_import_v3','1')"
+        ).rowcount:
             return
-        for r in c.execute(
-            "SELECT discord_id,ip,last_seen_at,first_seen_at,hit_count FROM user_ip_records"
-        ):
-            basic(c, r[0], r[1], "", r[2], r[3], r[4])
-        for r in c.execute(
-            "SELECT discord_id,device_id,last_seen_at,first_seen_at,hit_count FROM user_device_records"
-        ):
-            basic(c, r[0], "", r[1], r[2], r[3], r[4])
-        _import_samples(c, folder)
+        from . import archive_text, retention
+
+        c.execute(
+            "UPDATE ev_pin SET released_at=? WHERE released_at IS NULL", (time.time(),)
+        )
+        c.execute(
+            "DELETE FROM ev_posting WHERE atom_id IN (SELECT atom_id FROM ev_atom WHERE kind IN (200,201,202,203,204,205,210,211))"
+        )
+        c.execute("DELETE FROM ev_atom WHERE kind IN (200,201,202,203,204,205,210,211)")
+        c.execute("UPDATE rp_payload SET flow_id=NULL,branch_of=NULL")
+        c.execute("DELETE FROM rp_flow")
+        c.execute("DROP INDEX IF EXISTS idx_calls_personal_quota")
+        archive_text.backfill(c)
+        for (sid,) in c.execute(
+            "SELECT DISTINCT subject_id FROM rp_payload"
+        ).fetchall():
+            retention.maintain(c, sid)
 
 
 @contextmanager

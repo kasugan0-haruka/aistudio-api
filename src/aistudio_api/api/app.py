@@ -32,6 +32,7 @@ from aistudio_api.application.openai_compat import (
 from aistudio_api.config import settings
 from aistudio_api.distribution import call_journal, ge_channel
 from aistudio_api.distribution.lottery import lottery_scheduler_loop
+from aistudio_api.distribution.store import distribution_store
 from aistudio_api.infrastructure.account import account_store as account_store_mod
 from aistudio_api.infrastructure.config import get_configured_logging_settings
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
@@ -71,6 +72,9 @@ logger = get_logger("server")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Warm the external model/key snapshot before accepting traffic.
+    with distribution_store.connect(create=False):
+        pass
     await waa_daemon.ensure_signer_ready()
 
     client = AIStudioClient()
@@ -201,6 +205,11 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
                 "code": code,
                 "message": msg,
                 "status": status_str,
+                **(
+                    {"type": custom_type}
+                    if custom_type == "invalid_request_error"
+                    else {}
+                ),
                 **({"type": EMPTY_OUTPUT_TYPE} if empty else {}),
                 **(
                     {"reason": custom_code}

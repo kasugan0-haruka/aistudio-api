@@ -22,7 +22,13 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
 from aistudio_api.config import settings
-from aistudio_api.distribution import enforcer, ge_channel, issuance, lottery
+from aistudio_api.distribution import (
+    enforcer,
+    ge_channel,
+    issuance,
+    lottery,
+    public_pool,
+)
 from aistudio_api.distribution.client_meta import (
     ClientMetadata,
     extract_client_metadata,
@@ -44,7 +50,7 @@ _COOKIE_DEVICE = "kasu_claim_did"
 _PREAUTH_TTL = 86400
 _DEVICE_TTL = 180 * 86400
 _SESSION_TTL_SECONDS = 14 * 86400
-_VERIFY_TTL_DAYS = 14
+_VERIFY_TTL_DAYS = lottery.DEFAULT_VERIFY_TTL_DAYS
 _EPHEMERAL_SECRET = secrets.token_bytes(32)
 
 _PORTAL_DIR = Path(__file__).resolve().parents[1] / "static" / "portal"
@@ -613,6 +619,7 @@ def build_claim_status(
         "primary_key": primary_key,
         "key_disabled": key_disabled,
         "pools": pools,
+        "public_pool": public_pool.snapshot(uid if verified else None, now_ts=now),
     }
 
 
@@ -828,7 +835,12 @@ def _claim_action(
 
 def set_claim_error_cookies(request: Request, response: Response) -> None:
     # FastAPI replaces the injected Response on HTTP / validation errors.
-    if request.scope.get("endpoint") in (claim_join_pool, claim_redeem):
+    if request.scope.get("endpoint") in (
+        claim_join_pool,
+        claim_redeem,
+        claim_donate,
+        claim_public_pool,
+    ):
         _device_id(request, response)
         if getattr(request.state, "preauth_consumed", False):
             response.delete_cookie(_COOKIE_PREAUTH, path="/claim")
@@ -853,6 +865,20 @@ async def claim_join_pool(
         "entry": entry,
         "status": build_claim_status(request),
     }
+
+
+@router.post("/public-pool/claim")
+def claim_public_pool(request: Request, response: Response, payload: public_pool.Claim):
+    uid, meta, _ = _claim_action(request, response)
+    public_pool.claim(uid, payload, client_ip=meta.ip)
+    return {"ok": True, "status": build_claim_status(request)}
+
+
+@router.post("/public-pool/donate")
+def claim_donate(request: Request, response: Response, payload: public_pool.Donation):
+    uid, _, _ = _claim_action(request, response)
+    public_pool.donate(uid, payload)
+    return {"ok": True, "status": build_claim_status(request)}
 
 
 @router.post("/redeem")

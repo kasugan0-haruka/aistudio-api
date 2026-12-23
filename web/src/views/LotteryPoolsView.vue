@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useLotteryExpiry } from '@/composables/useLotteryExpiry.ts'
+import { rewardModels } from '@/utils/distributionModels.ts'
 import { distributionApi } from '@/api/distribution.ts'
 import type {
   AvailableModelsCatalog,
@@ -12,7 +14,9 @@ import type {
 } from '@/types/distribution.ts'
 import {
   beijingDatetimeLocalToIso,
+  beijingDatetimeLocalToUnix,
   buildBeijingQuickPreset,
+  drawPresets,
   formatBeijingTime,
   formatRemainingCountdown,
   unixToBeijingDatetimeLocal,
@@ -81,18 +85,19 @@ const form = reactive({
   title: '',
   description: '',
   mode: 'scheduled' as LotteryPoolMode,
-  drawAtLocal: '',
+  drawAtLocal: buildBeijingQuickPreset('plus15m'),
   signupStartLocal: '',
   winnerCount: 10,
   winProbabilityText: '',
   allowedModels: ['*'] as string[],
   rewardTotalRequests: 0,
   rewardModelQuotas: {} as Record<string, number>,
-  rewardKeyTtlHours: 24,
+  rewardKeyTtlHours: 0,
   rewardRpm: 2,
   rewardMaxConcurrency: 2,
   allowedRoleIdsText: '',
 })
+const expiry = useLotteryExpiry(form)
 
 // Participants / Winners Modal state
 const detailModalOpen = ref(false)
@@ -183,23 +188,19 @@ function statusMeta(status: LotteryPoolStatus): {
   }
 }
 
-function applyPresetTime(preset: 'plus30m' | 'plus1h' | 'tonight20' | 'tomorrow12') {
-  form.drawAtLocal = buildBeijingQuickPreset(preset)
-}
-
 function openCreateModal() {
   editingPoolId.value = null
   form.title = ''
   form.description = ''
   form.mode = 'scheduled'
-  form.drawAtLocal = ''
+  form.drawAtLocal = buildBeijingQuickPreset('plus15m')
   form.signupStartLocal = ''
   form.winnerCount = 10
   form.winProbabilityText = ''
   form.allowedModels = ['*']
   form.rewardTotalRequests = 0
   form.rewardModelQuotas = {}
-  form.rewardKeyTtlHours = 24
+  expiry.align()
   form.rewardRpm = 2
   form.rewardMaxConcurrency = 2
   form.allowedRoleIdsText = ''
@@ -222,7 +223,8 @@ function openEditModal(pool: LotteryPool) {
   form.allowedModels = pool.allowed_models?.length ? [...pool.allowed_models] : ['*']
   form.rewardTotalRequests = pool.reward_total_requests || 0
   form.rewardModelQuotas = { ...(pool.reward_model_quotas || {}) }
-  form.rewardKeyTtlHours = pool.reward_key_ttl_hours ?? 24
+  if (pool.reward_quota_day) expiry.align()
+  else expiry.fixed(pool.reward_key_ttl_hours ?? 24)
   form.rewardRpm = pool.reward_rpm ?? 2
   form.rewardMaxConcurrency = pool.reward_max_concurrency ?? 2
   form.allowedRoleIdsText = (pool.allowed_role_ids || []).join(', ')
@@ -242,7 +244,11 @@ async function handleSavePool() {
     return
   }
   const signupStartIso = beijingDatetimeLocalToIso(form.signupStartLocal)
-  if (!form.allowedModels.length) {
+  if ((beijingDatetimeLocalToUnix(form.drawAtLocal) ?? 0) <= Date.now() / 1000) {
+    toast.error('开奖或截止时间已过，请选择未来的北京时间')
+    return
+  }
+  if (!rewardModels(form.allowedModels, form.rewardModelQuotas).length) {
     toast.error('请至少配置 1 项开放模型规则')
     return
   }
@@ -282,6 +288,7 @@ async function handleSavePool() {
     allowed_models: form.allowedModels,
     reward_total_requests: Math.max(0, Math.floor(Number(form.rewardTotalRequests) || 0)),
     reward_model_quotas: form.rewardModelQuotas,
+    reward_quota_day: expiry.automatic.value,
     reward_key_ttl_hours: Number(form.rewardKeyTtlHours),
     reward_rpm: Math.max(0, Math.floor(Number(form.rewardRpm) || 0)),
     reward_max_concurrency: Math.max(0, Math.floor(Number(form.rewardMaxConcurrency) || 0)),
@@ -602,7 +609,7 @@ async function handleDeletePool(pool: LotteryPool) {
               </span>
 
               <span class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-gray-100 text-gray-600">
-                {{ pool.reward_key_ttl_hours > 0 ? `有效 ${pool.reward_key_ttl_hours}h` : '永久有效' }} · RPM
+                {{ pool.reward_quota_day ? '当个额度日 16:00 到期' : pool.reward_key_ttl_hours > 0 ? `有效 ${pool.reward_key_ttl_hours}h` : '永久有效' }} · RPM
                 {{ pool.reward_rpm || '不限' }} · 并发
                 {{ pool.reward_max_concurrency || '不限' }}
               </span>
@@ -809,32 +816,13 @@ async function handleDeletePool(pool: LotteryPool) {
             >
             <div class="flex flex-wrap gap-1.5 pt-1">
               <button
+                v-for="preset in drawPresets"
+                :key="preset.key"
                 type="button"
-                class="px-2 py-0.5 text-[11px] font-medium bg-white border border-gray-200 hover:border-brand-400 text-gray-700 rounded-lg cursor-pointer"
-                @click="applyPresetTime('plus30m')"
+                class="px-2 py-0.5 text-[11px] bg-white border border-gray-200 hover:border-brand-400 rounded-lg cursor-pointer"
+                @click="form.drawAtLocal = buildBeijingQuickPreset(preset.key)"
               >
-                +30分钟
-              </button>
-              <button
-                type="button"
-                class="px-2 py-0.5 text-[11px] font-medium bg-white border border-gray-200 hover:border-brand-400 text-gray-700 rounded-lg cursor-pointer"
-                @click="applyPresetTime('plus1h')"
-              >
-                +1小时
-              </button>
-              <button
-                type="button"
-                class="px-2 py-0.5 text-[11px] font-medium bg-white border border-gray-200 hover:border-brand-400 text-gray-700 rounded-lg cursor-pointer"
-                @click="applyPresetTime('tonight20')"
-              >
-                今晚 20:00
-              </button>
-              <button
-                type="button"
-                class="px-2 py-0.5 text-[11px] font-medium bg-white border border-gray-200 hover:border-brand-400 text-gray-700 rounded-lg cursor-pointer"
-                @click="applyPresetTime('tomorrow12')"
-              >
-                明天 12:00
+                {{ preset.label }}
               </button>
             </div>
           </div>
@@ -962,7 +950,15 @@ async function handleDeletePool(pool: LotteryPool) {
                 step="any"
                 required
                 class="w-full px-3 py-1.5 text-xs font-mono bg-white border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500"
+                @input="expiry.automatic.value = false"
               >
+              <button
+                type="button"
+                class="mt-1 text-xs text-emerald-700"
+                @click="expiry.align()"
+              >
+                当个额度日 16:00 到期
+              </button>
             </div>
 
             <div>

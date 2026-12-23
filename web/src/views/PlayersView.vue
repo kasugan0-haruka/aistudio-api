@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { rewardModels } from '@/utils/distributionModels.ts'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { distributionApi } from '@/api/distribution.ts'
@@ -427,7 +428,7 @@ function openEditTokenModal(tok: UnifiedToken) {
 
 async function handleSaveToken() {
   const cleanName = tokenForm.name.trim() || 'API Key'
-  if (tokenForm.overrideModels && tokenForm.allowedModels.length === 0) {
+  if (tokenForm.overrideModels && !rewardModels(tokenForm.allowedModels, tokenForm.modelQuotas).length) {
     toast.error('自定义模型白名单至少需要勾选 1 项')
     return
   }
@@ -435,7 +436,7 @@ async function handleSaveToken() {
     toast.error('有限额度需要设置总次数或至少一个分模型配额桶')
     return
   }
-  const allowedModelsValue = tokenForm.overrideModels ? tokenForm.allowedModels : null
+  const allowedModelsValue = tokenForm.overrideModels ? rewardModels(tokenForm.allowedModels, tokenForm.modelQuotas) : null
 
   savingToken.value = true
   try {

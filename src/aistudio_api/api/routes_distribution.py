@@ -12,9 +12,11 @@ from aistudio_api.application.model_catalog import ModelCatalog
 from aistudio_api.distribution import (
     diagnostics,
     enforcer,
+    external_channel,
     ge_channel,
     lottery,
     players,
+    public_pool,
 )
 from aistudio_api.distribution.store import distribution_store
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
@@ -262,6 +264,31 @@ async def trigger_ge_key_sync() -> GeSyncResponse:
     )
 
 
+@router.get("/external-upstreams")
+def list_external_upstreams():
+    return {"items": external_channel.slots()}
+
+
+@router.post("/external-upstreams")
+def create_external_upstream(req: external_channel.CreateSlot):
+    return external_channel.create(req)
+
+
+@router.put("/external-upstreams/{slot_id}")
+def update_external_upstream(slot_id: str, payload: dict[str, Any]):
+    return external_channel.update(slot_id, payload)
+
+
+@router.delete("/external-upstreams/{slot_id}")
+def delete_external_upstream(slot_id: str):
+    return external_channel.delete(slot_id)
+
+
+@router.post("/external-upstreams/{slot_id}/probe")
+async def probe_external_upstream(slot_id: str):
+    return await external_channel.probe(slot_id)
+
+
 @router.get("/available-models")
 async def get_available_models_catalog(
     state: RuntimeState = Depends(get_runtime_state),
@@ -272,35 +299,89 @@ async def get_available_models_catalog(
     pg_models: list[dict[str, str]] = []
     seen_pg: set[str] = set()
     for row in pg_rows:
-        mid = str(row.get("id") or row.get("name") or "").removeprefix("models/")
+        mid = enforcer.base_model_id(
+            str(row.get("baseModelId") or row.get("id") or row.get("name") or "")
+        )
         if mid and mid not in seen_pg:
             seen_pg.add(mid)
             pg_models.append(
                 {
                     "id": mid,
                     "channel": "pg",
-                    "display_name": str(row.get("displayName") or mid),
+                    "display_name": mid,
                 }
             )
 
     ge_raw = await ge_channel.list_models()
-    ge_models = [
-        {
-            "id": str(item["id"]),
-            "bare_id": f"ge/{ge_channel.strip_ge_model(str(item['id']))}",
-            "channel": "ge",
-            "display_name": str(item["id"]),
-        }
+    ge_ids = dict.fromkeys(
+        enforcer.base_model_id("ge/" + ge_channel.strip_ge_model(str(item["id"])))
         for item in ge_raw
         if item.get("id")
+    )
+    ge_models = [
+        {"id": mid, "bare_id": mid, "channel": "ge", "display_name": mid}
+        for mid in ge_ids
     ]
 
+    external_models = [
+        {"id": item["id"], "channel": "ext", "display_name": item["id"]}
+        for item in external_channel.list_models()
+    ]
     return {
         "patterns": ["*", "gemini-*", "ge/*", "*carbon*", "*neon*", "*flash*"],
         "pg_models": pg_models,
         "ge_models": ge_models,
-        "items": [*pg_models, *ge_models],
+        "external_models": external_models,
+        "items": [*pg_models, *ge_models, *external_models],
     }
+
+
+@router.get("/public-pool")
+def get_public_pool():
+    return public_pool.snapshot(admin=True)
+
+
+@router.put("/public-pool")
+def configure_public_pool(req: public_pool.Settings):
+    public_pool.configure(req)
+    return get_public_pool()
+
+
+@router.post("/public-pool/add")
+def add_public_credit(req: public_pool.Credit):
+    public_pool.add(req)
+    return get_public_pool()
+
+
+@router.post("/public-pool/clear")
+def clear_public_credit(req: public_pool.Clear):
+    public_pool.clear(req.model)
+    return get_public_pool()
+
+
+@router.get("/public-pool/notes")
+def get_public_notes(q: str = "", status: public_pool.NoteStatus = "all"):
+    return {"items": public_pool.list_notes(q, status)}
+
+
+@router.post("/public-pool/notes")
+def add_public_note(req: public_pool.NoteCreate):
+    return public_pool.save_note(req)
+
+
+@router.post("/public-pool/notes/clear")
+def clear_public_notes(req: public_pool.ClearNotes):
+    return public_pool.clear_notes(req)
+
+
+@router.put("/public-pool/notes/{note_id}")
+def edit_public_note(note_id: int, req: public_pool.NoteEdit):
+    return public_pool.save_note(req, note_id)
+
+
+@router.delete("/public-pool/notes/{note_id}")
+def remove_public_note(note_id: int):
+    return public_pool.delete_note(note_id)
 
 
 # ─── Custom Scheduled & Instant Lottery Pools CRUD (Starts 100% Empty!) ───

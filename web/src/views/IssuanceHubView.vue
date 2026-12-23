@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { useLotteryExpiry } from '@/composables/useLotteryExpiry.ts'
+import { rewardModels } from '@/utils/distributionModels.ts'
 import { distributionApi } from '@/api/distribution.ts'
 import type {
   AvailableModelsCatalog,
@@ -23,11 +25,11 @@ import {
   beijingDatetimeLocalToIso,
   beijingDatetimeLocalToUnix,
   buildBeijingQuickPreset,
+  drawPresets,
   formatBeijingTime,
   formatRemainingCountdown,
   getHoursUntilBeijing16,
   unixToBeijingDatetimeLocal,
-  type BeijingQuickTimePreset,
 } from '@/utils/beijingTime.ts'
 import { formatLargeTokens, shortModelTag } from '@/utils/modelNames.ts'
 import { useCapacityStore } from '@/stores/capacity.ts'
@@ -45,6 +47,7 @@ import ModelSelectorField from '@/components/distribution/ModelSelectorField.vue
 import ModelQuotaBucketsField from '@/components/distribution/ModelQuotaBucketsField.vue'
 import DualQuotaBar from '@/components/channels/DualQuotaBar.vue'
 import CalibrateQuotaModal from '@/components/channels/CalibrateQuotaModal.vue'
+import PublicPoolPanel from '@/components/issuance/PublicPoolPanel.vue'
 import IssuancePreviewCard from '@/components/issuance/IssuancePreviewCard.vue'
 import MethodBudgetsModal from '@/components/issuance/MethodBudgetsModal.vue'
 import {
@@ -71,7 +74,7 @@ import {
   Zap,
 } from 'lucide-vue-next'
 
-type HubTab = 'lottery' | 'direct' | 'redeem' | 'batches'
+type HubTab = 'public' | 'lottery' | 'direct' | 'redeem' | 'batches'
 
 const route = useRoute()
 const capacityStore = useCapacityStore()
@@ -82,6 +85,7 @@ const { copy, copied } = useClipboard()
 
 const activeTab = ref<HubTab>('lottery')
 const expandedModels = ref<Set<string>>(new Set())
+const publicModel = ref('')
 const selectedQuickModel = ref<string>('gemini-4-carbon')
 
 const catalog = ref<AvailableModelsCatalog | null>(null)
@@ -155,6 +159,10 @@ function handleModelRowClick(row: CapacityModelRow) {
 }
 
 function applyModelToActiveForm(modelId: string) {
+  if (activeTab.value === 'public') {
+    publicModel.value = modelId === 'ge/*' ? '' : modelId
+    return
+  }
   selectedQuickModel.value = modelId
   if (activeTab.value === 'batches') {
     activeTab.value = 'lottery'
@@ -184,18 +192,19 @@ const lotteryForm = reactive({
   title: '',
   description: '',
   mode: 'scheduled' as LotteryPoolMode,
-  drawAtLocal: buildBeijingQuickPreset('plus1h'),
+  drawAtLocal: buildBeijingQuickPreset('plus15m'),
   signupStartLocal: '',
   winnerCount: 20,
   winProbabilityText: '',
   allowedModels: ['gemini-4-carbon'] as string[],
   rewardTotalRequests: 15,
   rewardModelQuotas: {} as Record<string, number>,
-  rewardKeyTtlHours: 24,
+  rewardKeyTtlHours: 0,
   rewardRpm: 3,
   rewardMaxConcurrency: 2,
   allowedRoleIdsText: '',
 })
+const expiry = useLotteryExpiry(lotteryForm)
 
 const editingPool = computed(() =>
   editingPoolId.value ? pools.value.find((p) => p.id === editingPoolId.value) || null : null
@@ -213,14 +222,14 @@ function resetLotteryForm() {
   lotteryForm.title = ''
   lotteryForm.description = ''
   lotteryForm.mode = 'scheduled'
-  lotteryForm.drawAtLocal = buildBeijingQuickPreset('plus1h')
+  lotteryForm.drawAtLocal = buildBeijingQuickPreset('plus15m')
   lotteryForm.signupStartLocal = ''
   lotteryForm.winnerCount = 20
   lotteryForm.winProbabilityText = ''
   lotteryForm.allowedModels = [selectedQuickModel.value || 'gemini-4-carbon']
   lotteryForm.rewardTotalRequests = 15
   lotteryForm.rewardModelQuotas = {}
-  lotteryForm.rewardKeyTtlHours = getHoursUntilBeijing16('tomorrow16')
+  expiry.align()
   lotteryForm.rewardRpm = 3
   lotteryForm.rewardMaxConcurrency = 2
   lotteryForm.allowedRoleIdsText = ''
@@ -233,57 +242,33 @@ function copyLastPoolParams() {
   }
   const latest = pools.value[0]
   editingPoolId.value = null
-  lotteryForm.title = `${latest.title} (新一期)`
+  applyPoolParams(latest)
+  toast.success(`已带入上次奖池「${latest.title}」的配置参数`)
+}
+
+function applyPoolParams(latest: LotteryPool) {
+  lotteryForm.title = latest.title
   lotteryForm.description = latest.description || ''
   lotteryForm.mode = latest.mode
-  lotteryForm.drawAtLocal = buildBeijingQuickPreset('plus1h')
-  lotteryForm.signupStartLocal = ''
+  lotteryForm.drawAtLocal = unixToBeijingDatetimeLocal(latest.draw_at)
+  lotteryForm.signupStartLocal = unixToBeijingDatetimeLocal(latest.signup_start_at)
+  if (latest.reward_quota_day) expiry.align()
+  else expiry.fixed(latest.reward_key_ttl_hours ?? 24)
   lotteryForm.winnerCount = latest.winner_count
-  lotteryForm.winProbabilityText =
-    latest.win_probability !== null && latest.win_probability !== undefined
-      ? String(latest.win_probability)
-      : ''
-  lotteryForm.allowedModels = latest.allowed_models?.length ? [...latest.allowed_models] : ['gemini-4-carbon']
-  lotteryForm.rewardTotalRequests =
-    latest.reward_total_requests > 0 ? latest.reward_total_requests : 15
-  lotteryForm.rewardModelQuotas = { ...(latest.reward_model_quotas || {}) }
-  lotteryForm.rewardKeyTtlHours = latest.reward_key_ttl_hours > 0 ? latest.reward_key_ttl_hours : 24
-  lotteryForm.rewardRpm = latest.reward_rpm ?? 3
-  lotteryForm.rewardMaxConcurrency = latest.reward_max_concurrency ?? 2
+  lotteryForm.winProbabilityText = latest.win_probability == null ? '' : String(latest.win_probability)
+  lotteryForm.allowedModels = latest.allowed_models?.length ? [...latest.allowed_models] : ['*']
+  lotteryForm.rewardTotalRequests = latest.reward_total_requests
+  lotteryForm.rewardModelQuotas = { ...latest.reward_model_quotas }
+  lotteryForm.rewardRpm = latest.reward_rpm
+  lotteryForm.rewardMaxConcurrency = latest.reward_max_concurrency
   lotteryForm.allowedRoleIdsText = (latest.allowed_role_ids || []).join(', ')
-  toast.success(`已带入上次奖池「${latest.title}」的配置参数`)
 }
 
 function loadPoolForEdit(pool: LotteryPool) {
   activeTab.value = 'lottery'
   editingPoolId.value = pool.id
-  lotteryForm.title = pool.title
-  lotteryForm.description = pool.description || ''
-  lotteryForm.mode = pool.mode
-  lotteryForm.drawAtLocal = unixToBeijingDatetimeLocal(pool.draw_at)
-  lotteryForm.signupStartLocal = unixToBeijingDatetimeLocal(pool.signup_start_at)
-  lotteryForm.winnerCount = pool.winner_count
-  lotteryForm.winProbabilityText =
-    pool.win_probability !== null && pool.win_probability !== undefined
-      ? String(pool.win_probability)
-      : ''
-  lotteryForm.allowedModels = pool.allowed_models?.length ? [...pool.allowed_models] : ['*']
-  lotteryForm.rewardTotalRequests = pool.reward_total_requests || 0
-  lotteryForm.rewardModelQuotas = { ...(pool.reward_model_quotas || {}) }
-  lotteryForm.rewardKeyTtlHours = pool.reward_key_ttl_hours ?? 24
-  lotteryForm.rewardRpm = pool.reward_rpm ?? 2
-  lotteryForm.rewardMaxConcurrency = pool.reward_max_concurrency ?? 2
-  lotteryForm.allowedRoleIdsText = (pool.allowed_role_ids || []).join(', ')
+  applyPoolParams(pool)
   window.scrollTo({ top: 320, behavior: 'smooth' })
-}
-
-function setLotteryDrawPreset(preset: BeijingQuickTimePreset) {
-  lotteryForm.drawAtLocal = buildBeijingQuickPreset(preset)
-}
-
-function setLotteryRewardExpiry16(kind: 'next16' | 'tomorrow16') {
-  const drawSec = beijingDatetimeLocalToUnix(lotteryForm.drawAtLocal)
-  lotteryForm.rewardKeyTtlHours = getHoursUntilBeijing16(kind, drawSec)
 }
 
 async function handleSavePool() {
@@ -297,7 +282,11 @@ async function handleSavePool() {
     toast.error('请指定开奖/截止时间（北京时间 UTC+8）')
     return
   }
-  if (!lotteryForm.allowedModels.length) {
+  if ((beijingDatetimeLocalToUnix(lotteryForm.drawAtLocal) ?? 0) <= Date.now() / 1000) {
+    toast.error('开奖或截止时间已过，请选择未来的北京时间')
+    return
+  }
+  if (!rewardModels(lotteryForm.allowedModels, lotteryForm.rewardModelQuotas).length) {
     toast.error('请至少选择 1 个开放模型')
     return
   }
@@ -337,7 +326,8 @@ async function handleSavePool() {
     allowed_models: lotteryForm.allowedModels,
     reward_total_requests: totalReq,
     reward_model_quotas: lotteryForm.rewardModelQuotas,
-    reward_key_ttl_hours: Math.max(0.5, Number(lotteryForm.rewardKeyTtlHours) || 24),
+    reward_quota_day: expiry.automatic.value,
+    reward_key_ttl_hours: Number(lotteryForm.rewardKeyTtlHours),
     reward_rpm: Math.max(0, Math.floor(Number(lotteryForm.rewardRpm) || 0)),
     reward_max_concurrency: Math.max(0, Math.floor(Number(lotteryForm.rewardMaxConcurrency) || 0)),
   }
@@ -517,9 +507,9 @@ const directForm = reactive({
   allowedModels: ['gemini-4-carbon'] as string[],
   quotaRequests: 15,
   modelQuotas: {} as Record<string, number>,
-  expiryMode: 'ttl' as 'ttl' | 'datetime',
-  ttlHours: 24,
-  expiresAtLocal: buildBeijingQuickPreset('tomorrow16'),
+  expiryMode: 'datetime' as 'ttl' | 'datetime',
+  ttlHours: getHoursUntilBeijing16('next16'),
+  expiresAtLocal: buildBeijingQuickPreset('next16'),
   rpmLimit: 0,
   maxConcurrency: 0,
   idempotencyKey: `direct-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -615,7 +605,7 @@ async function handleIssueDirect() {
     toast.error('请填写发放/补偿标题')
     return
   }
-  if (!directForm.allowedModels.length) {
+  if (!rewardModels(directForm.allowedModels, directForm.modelQuotas).length) {
     toast.error('请至少选择 1 项奖励模型')
     return
   }
@@ -667,7 +657,7 @@ async function handleIssueDirect() {
       quota_requests: qty,
       model_quotas: directForm.modelQuotas,
       ttl_hours:
-        directForm.expiryMode === 'ttl' ? Math.max(0.5, Number(directForm.ttlHours) || 24) : null,
+        directForm.expiryMode === 'ttl' ? Number(directForm.ttlHours) : null,
       expires_at: expiresIso,
       rpm_limit: Math.max(0, Math.floor(Number(directForm.rpmLimit) || 0)),
       max_concurrency: Math.max(0, Math.floor(Number(directForm.maxConcurrency) || 0)),
@@ -700,8 +690,9 @@ const redeemForm = reactive({
   allowedModels: ['gemini-4-carbon'] as string[],
   quotaRequests: 10,
   modelQuotas: {} as Record<string, number>,
-  rewardTtlHours: 24,
-  expiresAtLocal: buildBeijingQuickPreset('tomorrow16'),
+  rewardTtlHours: getHoursUntilBeijing16('next16'),
+  rewardQuotaDay: true,
+  expiresAtLocal: buildBeijingQuickPreset('next16'),
 })
 
 function generateRandomRedeemCode() {
@@ -719,7 +710,7 @@ async function handleCreateRedeemCode() {
     toast.error('请填写口令活动标题')
     return
   }
-  if (!redeemForm.allowedModels.length) {
+  if (!rewardModels(redeemForm.allowedModels, redeemForm.modelQuotas).length) {
     toast.error('请选择奖励模型')
     return
   }
@@ -743,7 +734,8 @@ async function handleCreateRedeemCode() {
       allowed_models: redeemForm.allowedModels,
       quota_requests: qty,
       model_quotas: redeemForm.modelQuotas,
-      reward_ttl_hours: Math.max(0.5, Number(redeemForm.rewardTtlHours) || 24),
+      reward_quota_day: redeemForm.rewardQuotaDay,
+      reward_ttl_hours: Number(redeemForm.rewardTtlHours),
       expires_at: beijingDatetimeLocalToIso(redeemForm.expiresAtLocal),
     })
     toast.success(`口令码「${created.code}」已发布`)
@@ -767,13 +759,14 @@ function buildDiscordRedeemCopyText(c: RedeemCodeCampaign): string {
       : Object.entries(c.model_quotas || {})
           .map(([k, v]) => `${k}×${v}`)
           .join(' / ')
+  const duration = c.reward_quota_day ? '领取当个额度日 16:00 到期' : '领到后有效 ' + c.reward_ttl_hours + ' 小时'
   const expText = c.expires_at
     ? `截止 ${formatBeijingTime(c.expires_at)} (UTC+8)`
-    : `领到后有效 ${c.reward_ttl_hours} 小时`
+    : '口令长期有效'
   return [
     `🎟️ **【${c.title}】群口令福利发放！**`,
     `• 兑换口令：\`${c.code}\``,
-    `• 奖励内容：\`${modelsText}\` × **${quotaText}**（有效 ${c.reward_ttl_hours}h）`,
+    `• 奖励内容：\`${modelsText}\` × **${quotaText}**（${duration}）`,
     `• 剩余份数：**${c.remaining_claims} / ${c.max_claims}** 份（一人一领，先到先得 · ${expText}）`,
     `👉 核销入口：${origin}/claim`,
   ].join('\n')
@@ -875,7 +868,7 @@ const activePreviewPayload = computed<IssuancePreviewPayload>(() => {
       allowed_models: directForm.allowedModels,
       model_quotas: directForm.modelQuotas,
       ttl_hours:
-        directForm.expiryMode === 'ttl' ? Math.max(0.5, Number(directForm.ttlHours) || 24) : null,
+        directForm.expiryMode === 'ttl' ? Number(directForm.ttlHours) : null,
       expires_at:
         directForm.expiryMode === 'datetime'
           ? beijingDatetimeLocalToIso(directForm.expiresAtLocal)
@@ -889,7 +882,7 @@ const activePreviewPayload = computed<IssuancePreviewPayload>(() => {
       quota_requests: Math.max(0, Math.floor(Number(redeemForm.quotaRequests) || 0)),
       allowed_models: redeemForm.allowedModels,
       model_quotas: redeemForm.modelQuotas,
-      ttl_hours: Math.max(0.5, Number(redeemForm.rewardTtlHours) || 24),
+      ttl_hours: Number(redeemForm.rewardTtlHours),
       expires_at: beijingDatetimeLocalToIso(redeemForm.expiresAtLocal),
     }
   }
@@ -900,8 +893,8 @@ const activePreviewPayload = computed<IssuancePreviewPayload>(() => {
     quota_requests: Math.max(0, Math.floor(Number(lotteryForm.rewardTotalRequests) || 0)),
     allowed_models: lotteryForm.allowedModels,
     model_quotas: lotteryForm.rewardModelQuotas,
-    ttl_hours: Math.max(0.5, Number(lotteryForm.rewardKeyTtlHours) || 24),
-    draw_at: beijingDatetimeLocalToIso(lotteryForm.drawAtLocal),
+    ttl_hours: Number(lotteryForm.rewardKeyTtlHours),
+    draw_at: beijingDatetimeLocalToIso(lotteryForm.mode === 'instant' ? lotteryForm.signupStartLocal : lotteryForm.drawAtLocal),
     exclude_pool_id: editingPoolId.value,
   }
 })
@@ -971,7 +964,7 @@ usePolling(() => refreshAll(), 12000, { key: 'issuance_hub_poll' })
 
 function applyRouteQueryParams() {
   const qTab = String(route.query.tab || '').trim()
-  if (qTab === 'direct' || qTab === 'redeem' || qTab === 'batches' || qTab === 'lottery') {
+  if (qTab === 'public' || qTab === 'direct' || qTab === 'redeem' || qTab === 'batches' || qTab === 'lottery') {
     activeTab.value = qTab
   }
 
@@ -1006,6 +999,8 @@ function onGlobalRefresh() {
   void refreshAll()
 }
 
+watch(() => route.query, applyRouteQueryParams)
+
 onMounted(() => {
   void ensureCatalogLoaded()
   applyRouteQueryParams()
@@ -1020,6 +1015,7 @@ function isRowSelectedInForm(modelId: string): boolean {
   if (activeTab.value === 'lottery') return lotteryForm.allowedModels.includes(modelId)
   if (activeTab.value === 'direct') return directForm.allowedModels.includes(modelId)
   if (activeTab.value === 'redeem') return redeemForm.allowedModels.includes(modelId)
+  if (activeTab.value === 'public') return publicModel.value === modelId
   return selectedQuickModel.value === modelId
 }
 
@@ -1244,7 +1240,7 @@ function verdictPill(verdict: string) {
 
                 <!-- 2. 健康号位 -->
                 <td class="py-3 px-3 text-center font-mono whitespace-nowrap">
-                  <template v-if="row.channel === 'pg'">
+                  <template v-if="row.channel !== 'ge'">
                     <span
                       class="px-2 py-0.5 rounded-md font-bold tabular-nums"
                       :class="
@@ -1271,16 +1267,19 @@ function verdictPill(verdict: string) {
                 <!-- 3. 剩余次数 -->
                 <td class="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                   <div class="font-semibold text-gray-900">
-                    {{ row.supply.remaining_requests_raw }} 次
+                    {{ row.supply.unlimited_requests ? '不限' : row.supply.remaining_requests_raw + ' 次' }}
                   </div>
-                  <div class="text-[10px] text-gray-400">
+                  <div
+                    v-if="!row.supply.unlimited_requests"
+                    class="text-[10px] text-gray-400"
+                  >
                     总 {{ row.supply.request_limit_total }}
                   </div>
                 </td>
 
                 <!-- 4. 剩余 Token -->
                 <td class="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                  <template v-if="row.channel === 'pg' && row.supply.token_limit_total > 0">
+                  <template v-if="row.channel !== 'ge' && row.supply.token_limit_total > 0">
                     <div class="font-semibold text-gray-900">
                       {{ formatLargeTokens(row.supply.remaining_tokens_raw) }}
                     </div>
@@ -1301,7 +1300,7 @@ function verdictPill(verdict: string) {
                 <td class="py-3 px-3 whitespace-nowrap">
                   <div class="flex items-center gap-1.5">
                     <strong class="font-mono text-sm font-bold text-gray-900 tabular-nums">
-                      ≈{{ row.supply.effective_remaining }} 次
+                      {{ row.supply.unlimited ? '不限' : '≈' + row.supply.effective_remaining + ' 次' }}
                     </strong>
                     <span
                       v-if="row.channel === 'ge'"
@@ -1309,6 +1308,13 @@ function verdictPill(verdict: string) {
                     >
                       全局共享池
                     </span>
+                    <Badge
+                      v-else-if="row.channel === 'ext'"
+                      variant="purple"
+                      size="sm"
+                    >
+                      手动预算
+                    </Badge>
                     <span
                       v-else-if="row.supply.bottleneck === 'tokens'"
                       class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-purple-50 text-purple-700 border border-purple-200/70"
@@ -1371,6 +1377,12 @@ function verdictPill(verdict: string) {
                 <td class="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                   <span class="font-semibold text-gray-800">{{ row.liabilities.granted_unspent }} 次</span>
                   <div
+                    v-if="row.liabilities.public_pool_unspent"
+                    class="text-[10px] text-sky-600"
+                  >
+                    +公共池 {{ row.liabilities.public_pool_unspent }}
+                  </div>
+                  <div
                     v-if="row.liabilities.shared_max_exposure > 0"
                     class="text-[10px] text-amber-600"
                     title="多模型通配共享包可能流入的最大敞口"
@@ -1412,7 +1424,7 @@ function verdictPill(verdict: string) {
                           : 'text-emerald-700'
                     "
                   >
-                    {{ row.evaluation.safe_to_issue }} 次
+                    {{ row.supply.unlimited ? '不限' : row.evaluation.safe_to_issue + ' 次' }}
                   </span>
                 </td>
 
@@ -1543,6 +1555,17 @@ function verdictPill(verdict: string) {
           <button
             type="button"
             role="tab"
+            :aria-selected="activeTab === 'public'"
+            class="px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer"
+            :class="activeTab === 'public' ? 'bg-brand-50 text-brand-700 ring-1 ring-brand-200/80' : 'text-gray-600 hover:bg-gray-50'"
+            @click="activeTab = 'public'"
+          >
+            🌊 公共池
+          </button>
+
+          <button
+            type="button"
+            role="tab"
             :aria-selected="activeTab === 'batches'"
             class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer"
             :class="
@@ -1572,8 +1595,14 @@ function verdictPill(verdict: string) {
       </div>
 
       <!-- ═══ TABS 1 / 2 / 3 WITH RIGHT-SIDE LIVE PREVIEW CARD ═══ -->
+      <PublicPoolPanel
+        v-if="activeTab === 'public'"
+        v-model="publicModel"
+        :catalog="catalog"
+        @changed="capacityStore.fetchCapacity()"
+      />
       <div
-        v-if="activeTab !== 'batches'"
+        v-else-if="activeTab !== 'batches'"
         class="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start"
       >
         <!-- LEFT 7 COLS: Active Form & Active Campaigns -->
@@ -1673,39 +1702,13 @@ function verdictPill(verdict: string) {
                   >
                   <div class="flex flex-wrap gap-1">
                     <button
+                      v-for="preset in drawPresets"
+                      :key="preset.key"
                       type="button"
                       class="px-2 py-0.5 text-[11px] bg-white border border-gray-200 hover:border-brand-400 rounded-lg cursor-pointer"
-                      @click="setLotteryDrawPreset('plus30m')"
+                      @click="lotteryForm.drawAtLocal = buildBeijingQuickPreset(preset.key)"
                     >
-                      +30m
-                    </button>
-                    <button
-                      type="button"
-                      class="px-2 py-0.5 text-[11px] bg-white border border-gray-200 hover:border-brand-400 rounded-lg cursor-pointer"
-                      @click="setLotteryDrawPreset('plus1h')"
-                    >
-                      +1h
-                    </button>
-                    <button
-                      type="button"
-                      class="px-2 py-0.5 text-[11px] bg-white border border-gray-200 hover:border-brand-400 rounded-lg cursor-pointer"
-                      @click="setLotteryDrawPreset('today16')"
-                    >
-                      今日16:00
-                    </button>
-                    <button
-                      type="button"
-                      class="px-2 py-0.5 text-[11px] bg-white border border-gray-200 hover:border-brand-400 rounded-lg cursor-pointer"
-                      @click="setLotteryDrawPreset('tonight20')"
-                    >
-                      今晚20:00
-                    </button>
-                    <button
-                      type="button"
-                      class="px-2 py-0.5 text-[11px] bg-white border border-gray-200 hover:border-brand-400 rounded-lg cursor-pointer"
-                      @click="setLotteryDrawPreset('tomorrow16')"
-                    >
-                      明日16:00
+                      {{ preset.label }}
                     </button>
                   </div>
                 </div>
@@ -1780,6 +1783,7 @@ function verdictPill(verdict: string) {
                       step="any"
                       required
                       class="w-full px-3 py-1.5 text-xs font-mono bg-white border border-gray-200 rounded-xl tabular-nums"
+                      @input="expiry.automatic.value = false"
                     >
                   </div>
 
@@ -1819,28 +1823,28 @@ function verdictPill(verdict: string) {
                   <button
                     type="button"
                     class="px-2 py-0.5 text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg hover:bg-emerald-100/70 cursor-pointer"
-                    @click="setLotteryRewardExpiry16('next16')"
+                    @click="expiry.align('next16')"
                   >
-                    设为今日/下个 16:00 到期
+                    当个额度日 16:00 到期
                   </button>
                   <button
                     type="button"
                     class="px-2 py-0.5 text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg hover:bg-emerald-100/70 cursor-pointer"
-                    @click="setLotteryRewardExpiry16('tomorrow16')"
+                    @click="expiry.align('tomorrow16')"
                   >
                     设为明日 16:00 到期
                   </button>
                   <button
                     type="button"
                     class="px-2 py-0.5 text-[11px] bg-white border border-gray-200 rounded-lg hover:border-brand-400 cursor-pointer"
-                    @click="lotteryForm.rewardKeyTtlHours = 24"
+                    @click="expiry.fixed(24)"
                   >
                     24 小时
                   </button>
                   <button
                     type="button"
                     class="px-2 py-0.5 text-[11px] bg-white border border-gray-200 rounded-lg hover:border-brand-400 cursor-pointer"
-                    @click="lotteryForm.rewardKeyTtlHours = 48"
+                    @click="expiry.fixed(48)"
                   >
                     48 小时
                   </button>
@@ -2002,7 +2006,7 @@ function verdictPill(verdict: string) {
                         {{ m === '*' ? '全模型(*)' : shortModelTag(m) }}
                       </span>
                       <span class="px-2 py-0.5 rounded text-[11px] font-mono bg-gray-100 text-gray-700">
-                        每份 {{ pool.reward_total_requests }} 次 · 有效 {{ pool.reward_key_ttl_hours }}h
+                        每份 {{ pool.reward_total_requests }} 次 · {{ pool.reward_quota_day ? '当个额度日 16:00 到期' : pool.reward_key_ttl_hours ? pool.reward_key_ttl_hours + 'h' : '永久有效' }}
                       </span>
                     </div>
                   </div>
@@ -2331,6 +2335,7 @@ function verdictPill(verdict: string) {
                     <label class="block text-[11px] font-semibold text-gray-700 mb-1">有效时长 (小时)</label>
                     <input
                       v-model.number="directForm.ttlHours"
+                      required
                       type="number"
                       min="0"
                       step="any"
@@ -2354,7 +2359,7 @@ function verdictPill(verdict: string) {
                     class="px-2 py-0.5 text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg cursor-pointer"
                     @click="setDirectExpiry16('next16')"
                   >
-                    今日/下个 16:00 到期
+                    当个额度日 16:00 到期
                   </button>
                   <button
                     type="button"
@@ -2488,10 +2493,11 @@ function verdictPill(verdict: string) {
                     <input
                       v-model.number="redeemForm.rewardTtlHours"
                       type="number"
-                      min="0.1"
+                      min="0.0001"
                       step="any"
                       required
                       class="w-full px-3 py-1.5 text-xs font-mono bg-white border border-gray-200 rounded-xl tabular-nums"
+                      @input="redeemForm.rewardQuotaDay = false"
                     >
                   </div>
                 </div>
@@ -2503,14 +2509,14 @@ function verdictPill(verdict: string) {
                       <button
                         type="button"
                         class="px-2 py-0.5 text-[11px] bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg cursor-pointer"
-                        @click="redeemForm.expiresAtLocal = buildBeijingQuickPreset('next16'); redeemForm.rewardTtlHours = getHoursUntilBeijing16('next16')"
+                        @click="redeemForm.rewardQuotaDay = true; redeemForm.expiresAtLocal = buildBeijingQuickPreset('next16'); redeemForm.rewardTtlHours = getHoursUntilBeijing16('next16')"
                       >
-                        今日/下个 16:00
+                        当个额度日 16:00
                       </button>
                       <button
                         type="button"
                         class="px-2 py-0.5 text-[11px] bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg cursor-pointer"
-                        @click="redeemForm.expiresAtLocal = buildBeijingQuickPreset('tomorrow16'); redeemForm.rewardTtlHours = getHoursUntilBeijing16('tomorrow16')"
+                        @click="redeemForm.rewardQuotaDay = false; redeemForm.expiresAtLocal = buildBeijingQuickPreset('tomorrow16'); redeemForm.rewardTtlHours = getHoursUntilBeijing16('tomorrow16')"
                       >
                         明日 16:00
                       </button>
@@ -2573,7 +2579,7 @@ function verdictPill(verdict: string) {
                       已领 <strong class="text-gray-900">{{ c.claimed_count }}</strong> / {{ c.max_claims }} 份（余 {{ c.remaining_claims }}）
                     </span>
                     <span>
-                      奖励: {{ c.allowed_models.map((m) => shortModelTag(m)).join(', ') }} × {{ c.quota_requests }} 次 ({{ c.reward_ttl_hours }}h)
+                      奖励: {{ c.allowed_models.map((m) => shortModelTag(m)).join(', ') }} × {{ c.quota_requests }} 次 ({{ c.reward_quota_day ? '当个额度日 16:00 到期' : c.reward_ttl_hours + 'h' }})
                     </span>
                     <span v-if="c.expires_at">
                       截止: {{ formatBeijingTime(c.expires_at) }}

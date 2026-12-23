@@ -378,6 +378,7 @@ async def test_iphone_preauth_to_proxy_then_mac_home(discord):
             "primary_key",
             "key_disabled",
             "pools",
+            "public_pool",
         }
     one = _detail("101")
     current, old = one["ip_records"]

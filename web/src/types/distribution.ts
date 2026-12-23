@@ -118,10 +118,47 @@ export interface GeSyncResult {
   reason: string | null
 }
 
+export type ModelChannel = 'pg' | 'ge' | 'ext'
+
+export interface ExternalConfig {
+  name: string
+  model_id: string
+  target_model: string
+  base_url: string
+  outbound_mode: 'direct' | 'proxy'
+  rpm_limit: number
+  max_concurrency: number
+  max_requests: number
+  used_requests: number
+  max_tokens: number
+  used_tokens: number
+  expires_at: number | null
+  enabled: boolean
+}
+
+export interface ExternalUpstream extends ExternalConfig {
+  id: string
+  masked_key: string
+  inflight: number
+  rpm: number
+  status: 'ok' | 'exhausted' | 'tripped' | 'expired' | 'disabled'
+  tripped_at: number | null
+  tripped_reason: string
+}
+
+export interface ExternalCreate extends ExternalConfig {
+  api_key: string
+  public_pool_credit: number
+  public_pool_expires_at: number | null
+  public_note: string
+}
+
+export type ExternalUpdate = Partial<ExternalConfig & { api_key: string; clear_trip: boolean }>
+
 export interface AvailableModelItem {
   id: string
   bare_id?: string
-  channel: 'pg' | 'ge'
+  channel: ModelChannel
   display_name: string
 }
 
@@ -129,6 +166,7 @@ export interface AvailableModelsCatalog {
   patterns: string[]
   pg_models: AvailableModelItem[]
   ge_models: AvailableModelItem[]
+  external_models?: AvailableModelItem[]
   items: AvailableModelItem[]
 }
 
@@ -171,6 +209,7 @@ export interface LotteryPool {
   allowed_models: string[]
   reward_total_requests: number
   reward_model_quotas: Record<string, number>
+  reward_quota_day?: boolean
   reward_key_ttl_hours: number
   reward_rpm: number
   reward_max_concurrency: number
@@ -203,6 +242,7 @@ export interface SaveLotteryPoolPayload {
   allowed_models: string[]
   reward_total_requests: number
   reward_model_quotas: Record<string, number>
+  reward_quota_day?: boolean
   reward_key_ttl_hours: number
   reward_rpm: number
   reward_max_concurrency: number
@@ -234,7 +274,7 @@ export interface CallerAnalyticsRow {
 }
 
 export interface ModelAnalyticsRow {
-  channel: 'pg' | 'ge'
+  channel: ModelChannel
   model: string
   requests: number
   ok: number
@@ -246,6 +286,7 @@ export interface DailyAnalyticsRow {
   date: string
   pg_requests: number
   ge_requests: number
+  ext_requests: number
   total_tokens: number
 }
 
@@ -256,6 +297,7 @@ export interface UsageAnalyticsResponse {
   by_channel: {
     pg: ChannelAnalyticsBucket
     ge: ChannelAnalyticsBucket
+    ext: ChannelAnalyticsBucket
   }
   by_caller: CallerAnalyticsRow[]
   by_model: ModelAnalyticsRow[]
@@ -362,6 +404,8 @@ export interface GeStatusInfo {
 }
 
 export interface CapacityModelSupply {
+  unlimited?: boolean
+  unlimited_requests?: boolean
   accounts_total: number
   accounts_healthy: number
   accounts_locked: number
@@ -390,6 +434,7 @@ export interface CapacityModelLiabilities {
   shared_max_exposure: number
   pending_lottery: number
   pending_redeem: number
+  public_pool_unspent: number
   outstanding_total: number
   player_consumed_today: number
   redemption_rate: number
@@ -431,7 +476,7 @@ export interface CapacityAccountBreakdown {
 }
 
 export interface CapacityModelRow {
-  channel: 'pg' | 'ge'
+  channel: ModelChannel
   model: string
   display_name: string
   supply: CapacityModelSupply
@@ -447,6 +492,7 @@ export interface CapacitySnapshot {
   inflight_total: number
   pg_inflight: number
   ge_inflight: number
+  ext_inflight: number
   pg_reset: PgResetInfo
   ge_status: GeStatusInfo
   attention_accounts_count: number
@@ -484,6 +530,8 @@ export interface IssuancePreviewPayload {
 }
 
 export interface IssuancePreviewTarget {
+  channel: ModelChannel
+  unlimited?: boolean
   model: string
   display_name: string
   effective_remaining: number
@@ -570,6 +618,7 @@ export interface RedeemCodeCampaign {
   allowed_models: string[]
   quota_requests: number
   model_quotas?: Record<string, number>
+  reward_quota_day?: boolean
   reward_ttl_hours: number
   expires_at: number | null
   enabled: boolean
@@ -583,6 +632,7 @@ export interface CreateRedeemCodePayload {
   allowed_models: string[]
   quota_requests: number
   model_quotas?: Record<string, number>
+  reward_quota_day?: boolean
   reward_ttl_hours?: number
   expires_at?: number | string | null
 }
@@ -769,6 +819,7 @@ export interface OverviewKpis {
   inflight_total: number
   pg_requests: number
   ge_requests: number
+  ext_requests: number
   total_tokens: number
 }
 
@@ -777,6 +828,7 @@ export interface OverviewHourlyPoint {
   label: string
   pg_ok: number
   ge_ok: number
+  ext_ok: number
   errors: number
 }
 
@@ -893,7 +945,7 @@ export interface CallPlayerGroupRow {
 
 export interface UnifiedCallsQuery {
   window?: CallsWindow
-  channel?: '' | 'pg' | 'ge'
+  channel?: '' | ModelChannel
   model?: string
   caller?: string
   account_id?: string
@@ -1075,4 +1127,37 @@ export interface RpComparison {
   }>
   intervals: RpInterval[]
   blocks: Array<Frequency & { kind: number; classification: string }>
+}
+
+export interface PoolLimits {
+  rpm_limit: number
+  max_concurrency: number
+}
+
+export interface PublicPoolSettings extends PoolLimits {
+  enabled: boolean
+  model_limits: Record<string, PoolLimits>
+}
+
+export interface PublicPool extends PublicPoolSettings {
+  inflight: number
+  models: { model: string; remaining: number; used: number; total: number; inflight: number }[]
+}
+
+export type NoteStatus = 'all' | 'active' | 'expired'
+export type ClearNotes = { ids: number[] } | { scope: NoteStatus }
+
+export interface PublicNoteInput {
+  content: string
+  author?: string
+  model?: string
+  amount?: number
+  expires_at?: number | null
+}
+
+export interface PublicNote extends Required<PublicNoteInput> {
+  id: number
+  discord_id: string | null
+  created_at: number
+  updated_at: number
 }

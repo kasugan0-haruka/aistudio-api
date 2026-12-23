@@ -1499,7 +1499,7 @@ def test_batch4c_p1_1_and_p1_6_frontend_number_step_and_portal_expired_note():
     assert 'step="0.5"' not in issuance_vue
     assert 'step="0.5"' not in players_vue
     assert 'min="0"' in issuance_vue and 'step="any"' in issuance_vue
-    assert 'min="0.1"' in issuance_vue
+    assert 'min="0.0001"' in issuance_vue
     assert "isPoolModeLocked" in issuance_vue
 
     assets_dir = repo_root / "src/aistudio_api/static/assets"

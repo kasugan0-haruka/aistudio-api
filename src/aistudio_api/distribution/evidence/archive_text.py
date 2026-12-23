@@ -1,4 +1,4 @@
-"""Index changed turns and keep compact witnesses even after the body rolls out."""
+"""Index only new delivered text and actual matches against earlier outputs."""
 
 from __future__ import annotations
 
@@ -6,143 +6,20 @@ import hashlib
 import json
 import secrets
 import sqlite3
+import time
 import zlib
-from dataclasses import dataclass
+from collections import defaultdict, deque
+from itertools import chain
 
 from ..diagnostics import PayloadSanitizer
 from . import schema as s, text as t
 from .archiver import Write
 
-# Chunk groups follow the original message order. The first hash is the message,
-# followed by paragraphs and windows. No plaintext is stored in the index.
-Groups = list[list[str]]
-
-
-def _prefix(left: bytes, right: bytes) -> int:
-    n = min(len(left), len(right))
-    if left[:n] == right[:n]:
-        return n // 8
-    return next(i // 8 for i in range(0, n, 8) if left[i : i + 8] != right[i : i + 8])
-
-
-@dataclass
-class Flow:
-    row: sqlite3.Row
-    common: int
-    groups: Groups
-
-
-def _flows(c: sqlite3.Connection, uid: str, stamps: bytes) -> list[Flow]:
-    rows = c.execute(
-        """SELECT f.* FROM rp_flow f JOIN ev_subject USING(subject_id)
-        WHERE account_uid=? AND state='active' ORDER BY last_at DESC,flow_id DESC LIMIT 24""",
-        (uid,),
-    )
-    return [
-        Flow(r, _prefix(r["msg_digests"], stamps), json.loads(r["chunk_hashes"]))
-        for r in rows
-    ]
-
-
-def _match(
-    c: sqlite3.Connection, flows: list[Flow], groups: Groups
-) -> tuple[Flow | None, str]:
-    if not flows:
-        return None, "active"
-    ignored = {
-        r[0].hex()
-        for r in c.execute(
-            """SELECT digest FROM ev_posting JOIN ev_atom USING(atom_id)
-        WHERE subject_id=? AND kind>=? AND (owner_count>=6 OR flags & ?)""",
-            (flows[0].row["subject_id"], t.MESSAGE, s.MULTI_FLOW),
-        )
-    }
-
-    def eligible(items: Groups) -> set[str]:
-        return {h for group in items for h in group if h and h not in ignored}
-
-    current = eligible(groups)
-    best = None
-    score = 0.0
-    for flow in flows:
-        old = eligible(flow.groups)
-        # A continuation may more than double the context in a single turn.
-        overlap = len(old & current) / max(1, min(len(old), len(current)))
-        if overlap > score or (overlap == score and best and flow.common > best.common):
-            score, best = overlap, flow
-    if score >= 0.5:
-        return best, "active"
-    return None, "pending" if score >= 0.2 else "active"
-
-
-def _upsert(
-    c: sqlite3.Connection,
-    sid: int,
-    flow_id: int | None,
-    request: str,
-    at: float,
-    block: t.Block,
-    flags: int,
-    output: bool,
-) -> None:
-    aid = s.atom(c, block.kind, block.key)
-    c.execute(
-        """INSERT INTO ev_posting(atom_id,subject_id,first_at,last_at,out_first_at,
-        first_flow_id,flags,witness_request_id,locator_json) VALUES(?,?,?,?,?,?,?,?,?)
-        ON CONFLICT DO UPDATE SET last_at=max(last_at,excluded.last_at),
-        first_at=min(first_at,excluded.first_at),hits=hits+1,
-        out_first_at=CASE WHEN out_first_at IS NULL OR excluded.out_first_at<out_first_at
-          THEN excluded.out_first_at ELSE out_first_at END,
-        first_flow_id=coalesce(first_flow_id,excluded.first_flow_id),
-        flags=flags | excluded.flags | CASE WHEN first_flow_id<>excluded.first_flow_id THEN 1 ELSE 0 END,
-        witness_request_id=CASE WHEN (excluded.out_first_at IS NOT NULL AND out_first_at IS NULL)
-          OR (excluded.flags & 2 AND NOT flags & 2) THEN excluded.witness_request_id ELSE witness_request_id END,
-        locator_json=CASE WHEN (excluded.out_first_at IS NOT NULL AND out_first_at IS NULL)
-          OR (excluded.flags & 2 AND NOT flags & 2) THEN excluded.locator_json ELSE locator_json END""",
-        (
-            aid,
-            sid,
-            at,
-            at,
-            at if output else None,
-            flow_id,
-            flags,
-            request,
-            s.encode(block.location()),
-        ),
-    )
-
-
-def _flow_id(
-    c: sqlite3.Connection,
-    sid: int,
-    flow: Flow | None,
-    state: str,
-    request: str,
-    at: float,
-    stamps: bytes,
-    chunks: bytes,
-) -> int:
-    if flow:
-        fid = flow.row["flow_id"]
-        c.execute(
-            """UPDATE rp_flow SET last_req=?,last_at=?,turn_count=turn_count+1,
-            msg_digests=?,chunk_hashes=? WHERE flow_id=?""",
-            (request, at, stamps, chunks, fid),
-        )
-        return fid
-    return c.execute(
-        """INSERT INTO rp_flow(subject_id,state,first_req,last_req,first_at,last_at,msg_digests,chunk_hashes)
-        VALUES(?,?,?,?,?,?,?,?) RETURNING flow_id""",
-        (sid, state, request, request, at, at, stamps, chunks),
-    ).fetchone()[0]
-
-
 MAX_BODY = 1536 * 1024
 
 
-def _body(clean: dict) -> bytes:
-    raw = s.encode(clean).encode()
+def _body(clean: dict, raw: bytes | None = None) -> bytes:
+    raw = raw or s.encode(clean).encode()
     if len(raw) <= MAX_BODY:
         return raw
 
@@ -178,6 +55,149 @@ def _body(clean: dict) -> bytes:
     ).encode()
 
 
+def _novel(output: str, rows: list[t.Message], expanded: dict | None) -> list[list]:
+    word, offsets = t.skeleton(output)
+    # Hash collisions only cause an extra lookup. Removal needs the exact 64 characters.
+    candidates: dict[int, set[str]] = defaultdict(set)
+    anchors = []
+    for pos, key in deque(t.winnow(word), maxlen=128):
+        gram = word[pos : pos + t.K]
+        _, rolling = next(t.grams(gram))
+        candidates[rolling].add(gram)
+        anchors.append(
+            (rolling, gram, [key.hex(), offsets[pos], offsets[pos + t.K - 1] + 1])
+        )
+    if not candidates:
+        return []
+    for msg in chain(rows, t.messages(expanded or {})):
+        source, _ = t.skeleton(msg.text)
+        for i, rolling in t.grams(source):
+            if bucket := candidates.get(rolling):
+                bucket.discard(source[i : i + t.K])
+                if not bucket:
+                    del candidates[rolling]
+                    if not candidates:
+                        return []
+    return [anchor for h, gram, anchor in anchors if gram in candidates.get(h, ())]
+
+
+def _hits(
+    c: sqlite3.Connection, uid: str, rows: list[t.Message], started: float
+) -> list[list]:
+    recent: dict[bytes, list] = {}
+    remaining = 2048
+    for msg in reversed(rows):
+        word, offsets = t.skeleton(msg.text)
+        tail = deque(t.winnow(word), maxlen=remaining)
+        for pos, key in reversed(tail):
+            recent.setdefault(
+                key, [key.hex(), msg.index, offsets[pos], offsets[pos + t.K - 1] + 1]
+            )
+        remaining -= len(tail)
+        if not remaining:
+            break
+    if not recent:
+        return []
+    marks = ",".join("?" for _ in recent)
+    found = {
+        r[0]
+        for r in c.execute(
+            f"""SELECT a.digest FROM ev_atom a WHERE a.kind=? AND a.digest IN ({marks})
+        AND EXISTS (SELECT 1 FROM ev_posting p JOIN ev_subject s USING(subject_id)
+        WHERE p.atom_id=a.atom_id AND s.account_uid<>? AND p.out_first_at<?)""",
+            (t.OUTPUT_ANCHOR, *recent, uid, started),
+        )
+    }
+    return [loc for key, loc in recent.items() if key in found]
+
+
+def _evidence(
+    c: sqlite3.Connection,
+    uid: str,
+    started: float,
+    ok: bool,
+    rows: list[t.Message],
+    output: str,
+    flags: int,
+    *,
+    full: list[t.Message] | None = None,
+    expanded: dict | None = None,
+) -> dict:
+    return {
+        "started": started,
+        "ok": ok,
+        "out_anchors": _novel(output, full if full is not None else rows, expanded)
+        if output and ok and not flags & 2
+        else [],
+        "in_hits": _hits(c, uid, rows, started),
+    }
+
+
+def _post(
+    c: sqlite3.Connection, sid: int, request: str, now: float, evidence: dict
+) -> None:
+    active_at = time.time()
+    for kind, locations in (
+        (t.OUTPUT_ANCHOR, evidence["out_anchors"]),
+        (t.ECHO_MATCH, evidence["in_hits"]),
+    ):
+        output = kind == t.OUTPUT_ANCHOR
+        at = now if output else evidence["started"]
+        for key, *loc in locations:
+            aid = s.atom(c, kind, bytes.fromhex(key))
+            if output:
+                loc.insert(0, -2)
+            c.execute(
+                """INSERT INTO ev_posting(atom_id,subject_id,first_at,last_at,out_first_at,
+                witness_request_id,locator_json) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT DO UPDATE SET first_at=min(first_at,excluded.first_at),
+                last_at=max(last_at,excluded.last_at),hits=hits+1,
+                out_first_at=coalesce(min(out_first_at,excluded.out_first_at),excluded.out_first_at),
+                (witness_request_id,locator_json)=(
+                    SELECT witness_request_id,locator_json FROM rp_payload
+                    WHERE request_id=witness_request_id AND (
+                        (excluded.out_first_at IS NOT NULL AND out_z IS NOT NULL) OR
+                        (excluded.out_first_at IS NULL AND body_z IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM ev_pin WHERE (request_a=request_id OR request_b=request_id)
+                            AND released_at IS NULL AND expires_at>?)))
+                    UNION ALL SELECT excluded.witness_request_id,excluded.locator_json LIMIT 1
+                )""",
+                (
+                    aid,
+                    sid,
+                    at,
+                    at,
+                    at if output else None,
+                    request,
+                    s.encode(loc),
+                    active_at,
+                ),
+            )
+
+
+def backfill(c: sqlite3.Connection) -> None:
+    for request, sid, uid, now, meta_json, body, out, flags in c.execute(
+        """SELECT request_id,subject_id,account_uid,created_at,meta_json,body_z,out_z,out_flags
+        FROM rp_payload p JOIN ev_subject USING(subject_id) ORDER BY created_at,p.rowid"""
+    ):
+        meta = json.loads(meta_json)
+        old = meta.get("_evidence", {})
+        started = old.get("started", meta.get("captured_at", now))
+        ok = old.get(
+            "ok", (meta.get("http_status") or 200) < 400 and not meta.get("deny_reason")
+        )
+        rows = t.messages(json.loads(zlib.decompress(body))) if body else []
+        # Without the original input body we cannot prove an output 64-gram is novel.
+        output = zlib.decompress(out).decode() if (out and body) else ""
+        ev = _evidence(c, uid, started, ok, rows, output, flags)
+        meta["_evidence"] = ev
+        c.execute(
+            "UPDATE rp_payload SET meta_json=? WHERE request_id=?",
+            (s.encode(meta), request),
+        )
+        _post(c, sid, request, now, ev)
+
+
 def prepare(
     c: sqlite3.Connection, uid: str, event: dict, clean: dict, markers: list[str]
 ) -> Write:
@@ -189,105 +209,23 @@ def prepare(
     system = clean.get("systemInstruction", clean.get("system_instruction"))
     content_hash = hashlib.sha256(s.encode([raw, system]).encode()).hexdigest()
     rows = t.messages(clean)
-    stamps = b"".join(m.stamp() for m in rows)
-    flows = _flows(c, uid, stamps)
-    prior = max(flows, key=lambda f: f.common, default=None)
-    live = t.dialogue(rows)
-    live_indices = set(live)
-    parsed: dict[int, list[t.Block]] = {}
-
-    def rebuild(base: Flow | None) -> tuple[int, Groups, list[t.Block]]:
-        prefix = base.common if base else 0
-        groups = base.groups[:prefix] if base else []
-        changes: list[t.Block] = []
-        for i in range(prefix, len(rows)):
-            if i not in parsed:
-                parsed[i] = t.blocks(rows[i], windows=i in live_indices)
-            found = parsed[i]
-            changes.extend(found)
-            groups.append([b.key.hex() for b in found] if i in live_indices else [])
-        return prefix, groups, changes
-
-    prefix, groups, changes = rebuild(prior)
-    flow, state = _match(c, flows, groups)
-    if flow is not prior:
-        prefix, groups, changes = rebuild(flow)
-    previous = {h for group in flow.groups for h in group} if flow else set()
-    branch = flow.row["last_req"] if flow and prefix < len(flow.groups) else None
-    tail: list[dict] = []
-    grown: set[str] = set()
-    old_live = sum(bool(group) for group in flow.groups) if flow else 0
-    for pos, i in enumerate(live):
-        if not groups[i]:
-            continue
-        m = rows[i]
-        key = groups[i][0]
-        for n in (2, 3):
-            if pos + 1 < n or i < prefix:
-                continue
-            indices = live[pos + 1 - n : pos + 1]
-            if all(groups[j] for j in indices):
-                seq = t.sequence_key(
-                    [rows[j].role for j in indices], [groups[j][0] for j in indices]
-                )
-                changes.append(
-                    t.Block(
-                        t.PAIR if n == 2 else t.TRIPLE, seq, m.index, 0, len(m.text), n
-                    )
-                )
-        example_reply = (
-            i > 0
-            and m.role == "assistant"
-            and rows[i - 1].role == "user"
-            and t.EXAMPLE.search(rows[i - 1].text)
-        )
-        if (
-            not example_reply
-            and i >= prefix
-            and flow
-            and key not in previous
-            and pos >= old_live
-        ):
-            grown.add(key)
-        if pos >= len(live) - 8:
-            if i not in parsed:
-                parsed[i] = t.blocks(m, windows=False)
-            if not parsed[i]:
-                continue
-            tail.append(
-                {
-                    "i": m.index,
-                    "n": parsed[i][0].length,
-                    "r": m.role,
-                    "m": key,
-                    "p": [b.key.hex() for b in parsed[i] if b.kind == t.PARAGRAPH],
-                }
-            )
-    out_blocks = [
-        b
-        for b in t.blocks(t.Message(-2, "assistant", output), output=True)
-        if b.kind == t.PARAGRAPH
-    ]
-    if out_blocks:
-        input_paras = {
-            b.key
-            for i, m in enumerate(rows)
-            for b in (parsed[i] if i in parsed else t.blocks(m, windows=False))
-            if b.kind == t.PARAGRAPH
-        }
-        out_blocks = [b for b in out_blocks if b.key not in input_paras]
-    out = [b.key.hex() for b in out_blocks]
-    # Contextual witnesses are hashes, never a second copy of the transcript.
-    evidence = {
-        "tail": tail,
-        "out": out,
-        "grown": sorted(grown),
-        "started": started,
-        "first": not flow and state == "active",
-        "active": state == "active",
-        "ok": event["http_status"] < 400 and not event.get("deny_reason"),
-        "denied": event.get("deny_reason") == "personal_quota",
-    }
+    raw_body = s.encode(clean).encode()
+    body = _body(clean, raw_body)
+    flags = event.get("_out_flags", 0)
+    full = rows
+    if body is not raw_body:
+        rows = t.messages(json.loads(body))
+    evidence = _evidence(
+        c,
+        uid,
+        started,
+        event["http_status"] < 400 and not event.get("deny_reason"),
+        rows,
+        output,
+        flags,
+        full=full,
+        expanded=event.get("_expanded_payload"),
+    )
     sample_id = "rp_" + secrets.token_hex(10)
     meta = {
         "sample_id": sample_id,
@@ -313,53 +251,28 @@ def prepare(
     if old:
         last = json.loads(old[0])
         meta.update(captured_at=last["captured_at"], hit_count=last["hit_count"] + 1)
-    body_z = zlib.compress(_body(clean), 3)
+    body_z = zlib.compress(body, 3)
     out_z = zlib.compress(output.encode(), 3) if output else None
     observed = s.mask(["request_text", "output_text"] if output else ["request_text"])
-    chunks = s.encode(groups).encode()
     metadata = s.encode(meta)
-    posting: dict[tuple[int, bytes], tuple[t.Block, int]] = {}
-    growing_indices = {x["i"] for x in tail if x["m"] in grown}
-    for b in changes:
-        if b.kind == t.WINDOW:
-            continue
-        flags = s.FIRST_TURN if evidence["first"] else 0
-        if b.index in growing_indices and b.key.hex() not in previous:
-            flags |= s.MIDFLOW_GROWTH
-        posting[(b.kind, b.key)] = (b, flags)
 
     def write(c: sqlite3.Connection) -> int:
         sid = s.subject(c, uid, now, observed, started)
-        fid = _flow_id(c, sid, flow, state, request, started, stamps, chunks)
         c.execute(
-            """INSERT INTO rp_payload VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO rp_payload VALUES(?,?,?,NULL,NULL,?,?,?,?,?,?)""",
             (
                 request,
                 sample_id,
                 sid,
-                fid,
-                branch,
                 content_hash,
                 now,
                 metadata,
                 body_z,
                 out_z,
-                event.get("_out_flags", 0),
+                flags,
             ),
         )
-        for b, flags in posting.values():
-            _upsert(
-                c,
-                sid,
-                fid if state == "active" else None,
-                request,
-                started,
-                b,
-                flags,
-                False,
-            )
-        for b in out_blocks:
-            _upsert(c, sid, None, request, now, b, 0, True)
+        _post(c, sid, request, now, evidence)
         return sid
 
     return write
