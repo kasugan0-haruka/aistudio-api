@@ -91,6 +91,7 @@ async def logging_and_dump_middleware(request: Request, call_next):
     is_static = path.startswith(("/static", "/assets", "/claim/assets")) or path in (
         "/favicon.ico",
         "/claim/rain.js",
+        "/claim/probe.js",
     )
     sensitive = path.startswith(
         (

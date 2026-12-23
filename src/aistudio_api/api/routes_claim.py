@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import gzip
+import hashlib
 import hmac
 import html
 import json
@@ -349,18 +351,147 @@ def _check_join_rate_limit(client_ip: str, uid: str | None) -> None:
                 raise HTTPException(status_code=429, detail="操作过于频繁，请稍后再试")
 
 
-def _serve_portal_static(relative_path: str) -> FileResponse:
+_PORTAL_GZIP_EXTS = {".html", ".js", ".css", ".svg"}
+_VERSION_PARAM_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+_portal_gzip_cache: dict[str, tuple[int, int, str, bytes]] = {}
+_portal_gzip_lock = threading.Lock()
+
+
+def _negotiate_portal_encoding(accept_enc: str | None) -> str | None:
+    if accept_enc is None or not accept_enc.strip():
+        return "identity"
+    gzip_q: float | None = None
+    ident_q: float | None = None
+    star_q: float | None = None
+    for part in accept_enc.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        segs = [s.strip() for s in item.split(";")]
+        coding = segs[0].lower()
+        q = 1.0
+        for param in segs[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    q = max(0.0, min(1.0, float(param[2:].strip())))
+                except ValueError:
+                    q = 0.0
+        if coding in ("gzip", "x-gzip"):
+            gzip_q = q if gzip_q is None else max(gzip_q, q)
+        elif coding == "identity":
+            ident_q = q if ident_q is None else max(ident_q, q)
+        elif coding == "*":
+            star_q = q if star_q is None else max(star_q, q)
+    eff_gzip = gzip_q if gzip_q is not None else (star_q if star_q is not None else 0.0)
+    eff_ident = ident_q if ident_q is not None else (star_q if star_q is not None else 1.0)
+    if eff_gzip <= 0.0 and eff_ident <= 0.0:
+        return None
+    if eff_gzip > 0.0 and eff_gzip >= eff_ident:
+        return "gzip"
+    return "identity"
+
+
+def _etag_matches(header_val: str | None, etag: str) -> bool:
+    if not header_val or not etag:
+        return False
+    raw = header_val.strip()
+    if raw == "*":
+        return True
+    target = etag[2:] if etag.startswith("W/") else etag
+    for item in raw.split(","):
+        tok = item.strip()
+        if tok.startswith("W/"):
+            tok = tok[2:]
+        if tok == target:
+            return True
+    return False
+
+
+def _cached_portal_text_gzip(candidate: Path, st_mtime_ns: int, st_size: int) -> tuple[str, bytes]:
+    key = str(candidate)
+    with _portal_gzip_lock:
+        hit = _portal_gzip_cache.get(key)
+        if hit and hit[0] == st_mtime_ns and hit[1] == st_size:
+            return hit[2], hit[3]
+    raw = candidate.read_bytes()
+    gz = gzip.compress(raw, compresslevel=6, mtime=0)
+    etag = f'"{hashlib.sha256(gz).hexdigest()[:32]}-gz"'
+    with _portal_gzip_lock:
+        if len(_portal_gzip_cache) >= 32:
+            _portal_gzip_cache.clear()
+        _portal_gzip_cache[key] = (st_mtime_ns, st_size, etag, gz)
+    return etag, gz
+
+
+def _serve_portal_static(relative_path: str, request: Request | None = None) -> Response:
     root = _PORTAL_DIR.resolve()
     candidate = (root / relative_path).resolve()
+    suffix = candidate.suffix.lower()
     if (
         not candidate.is_relative_to(root)
         or not candidate.is_file()
         or candidate.is_symlink()
+        or suffix == ".html"
     ):
         raise HTTPException(status_code=404, detail="Static resource not found")
-    media_type = _PORTAL_MEDIA_TYPES.get(candidate.suffix.lower())
-    resp = FileResponse(candidate, media_type=media_type)
-    resp.headers["Cache-Control"] = "public, max-age=86400"
+    st = candidate.stat()
+    media_type = _PORTAL_MEDIA_TYPES.get(suffix)
+    v_param = request.query_params.get("v", "") if request is not None else ""
+    cache_control = (
+        "public, max-age=31536000, immutable"
+        if _VERSION_PARAM_RE.match(v_param)
+        else "public, max-age=86400"
+    )
+    if request is not None and suffix in _PORTAL_GZIP_EXTS:
+        if "range" in request.headers:
+            resp = FileResponse(candidate, media_type=media_type, stat_result=st)
+            resp.headers["Cache-Control"] = cache_control
+            resp.headers["Vary"] = "Accept-Encoding"
+            return resp
+        chosen = _negotiate_portal_encoding(request.headers.get("accept-encoding"))
+        if chosen is None:
+            return Response(status_code=406, headers={"Vary": "Accept-Encoding"})
+        if chosen == "gzip":
+            etag, gz = _cached_portal_text_gzip(candidate, st.st_mtime_ns, st.st_size)
+            if _etag_matches(request.headers.get("if-none-match"), etag):
+                return Response(
+                    status_code=304,
+                    headers={"Cache-Control": cache_control, "ETag": etag, "Vary": "Accept-Encoding"},
+                )
+            return Response(
+                content=gz,
+                media_type=media_type,
+                headers={
+                    "Cache-Control": cache_control,
+                    "Content-Encoding": "gzip",
+                    "ETag": etag,
+                    "Vary": "Accept-Encoding",
+                },
+            )
+        resp = FileResponse(candidate, media_type=media_type, stat_result=st)
+        resp.headers["Cache-Control"] = cache_control
+        resp.headers["Vary"] = "Accept-Encoding"
+        if _etag_matches(request.headers.get("if-none-match"), resp.headers.get("etag", "")):
+            return Response(
+                status_code=304,
+                headers={
+                    k: v
+                    for k, v in resp.headers.items()
+                    if k.lower() in ("cache-control", "etag", "last-modified", "expires", "vary")
+                },
+            )
+        return resp
+    resp = FileResponse(candidate, media_type=media_type, stat_result=st)
+    resp.headers["Cache-Control"] = cache_control
+    if request is not None and _etag_matches(request.headers.get("if-none-match"), resp.headers.get("etag", "")):
+        return Response(
+            status_code=304,
+            headers={
+                k: v
+                for k, v in resp.headers.items()
+                if k.lower() in ("cache-control", "etag", "last-modified", "expires", "vary")
+            },
+        )
     return resp
 
 
@@ -490,7 +621,22 @@ def build_claim_status(
 async def claim_portal_page(request: Request) -> Response:
     index_file = _PORTAL_DIR / "index.html"
     if index_file.is_file() and not index_file.is_symlink():
-        resp = FileResponse(index_file, media_type="text/html; charset=utf-8")
+        st = index_file.stat()
+        chosen = (
+            "identity"
+            if "range" in request.headers
+            else _negotiate_portal_encoding(request.headers.get("accept-encoding"))
+        )
+        if chosen == "gzip":
+            _, gz = _cached_portal_text_gzip(index_file, st.st_mtime_ns, st.st_size)
+            resp = Response(
+                content=gz,
+                media_type="text/html; charset=utf-8",
+                headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            )
+        else:
+            resp = FileResponse(index_file, media_type="text/html; charset=utf-8", stat_result=st)
+            resp.headers["Vary"] = "Accept-Encoding"
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     else:
         resp = HTMLResponse(_PLACEHOLDER_HTML)
@@ -503,22 +649,22 @@ async def claim_portal_page(request: Request) -> Response:
 
 
 @router.get("/probe.js", include_in_schema=False)
-async def claim_probe_js() -> FileResponse:
-    return _serve_portal_static("probe.js")
+async def claim_probe_js(request: Request) -> Response:
+    return _serve_portal_static("probe.js", request)
 
 
 @router.get("/rain.js", include_in_schema=False)
-async def claim_rain_js() -> FileResponse:
-    return _serve_portal_static("rain.js")
+async def claim_rain_js(request: Request) -> Response:
+    return _serve_portal_static("rain.js", request)
 
 
 @router.get("/assets/{asset_path:path}", include_in_schema=False)
-async def claim_portal_asset(asset_path: str) -> FileResponse:
+async def claim_portal_asset(asset_path: str, request: Request) -> Response:
     if not asset_path or "\\" in asset_path:
         raise HTTPException(status_code=404, detail="Static resource not found")
     if (_PORTAL_DIR / "assets" / asset_path).is_file():
-        return _serve_portal_static(f"assets/{asset_path}")
-    return _serve_portal_static(asset_path)
+        return _serve_portal_static(f"assets/{asset_path}", request)
+    return _serve_portal_static(asset_path, request)
 
 
 @router.get("/login")

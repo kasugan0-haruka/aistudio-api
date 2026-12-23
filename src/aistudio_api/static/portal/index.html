@@ -6,6 +6,9 @@
 <title>Kasugano · 公益站</title>
 <link rel="preload" href="/claim/assets/fonts/marcellus.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/claim/assets/fonts/alimama-fangyuan-nav.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/claim/rain.js?v=35" as="script">
+<link rel="preload" href="/claim/assets/rain-drops.webp" as="fetch" type="image/webp" crossorigin media="(prefers-reduced-motion: no-preference)">
+<link rel="preload" href="/claim/assets/rain-shaft.webp" as="fetch" type="image/webp" crossorigin media="(prefers-reduced-motion: no-preference)">
 <style>
 /* 品牌字：Marcellus（SIL OFL），带轻微喜口的低反差碑刻体，只有常规字重；
    只子集了 KASUGANO 这几个字母，约 2KB，本地自托管不依赖 Google */
@@ -94,6 +97,7 @@ svg { inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; str
   from { opacity: 0; filter: blur(var(--intro-blur, 26px)) saturate(.5) brightness(1.2); scale: var(--intro-scale, 1.12); }
   to   { opacity: 1; filter: blur(0) saturate(1) brightness(1); scale: 1; }
 }
+.hero:where(:has(#fx:not([hidden]))) { --intro-blur: 14px; }
 
 /* ================= 左侧纵向品牌字 ================= */
 /* 奶白色高反差衬线字逐字竖排，左边缘与左下角复制胶囊共用一条左轴；
@@ -385,9 +389,17 @@ body[data-dragging] :is(.copy-panel, .redeem-panel, .draw-card, .quota-panel, .d
   -webkit-user-select: text;
   user-select: text;
 }
-.screens, .sr-only, .redeem-panel, input:placeholder-shown, input::placeholder {
+.screens, .sr-only, .redeem-panel, input:placeholder-shown:not(:focus), input::placeholder {
   -webkit-user-select: none;
   user-select: none;
+}
+:where(input, textarea, select) {
+  touch-action: manipulation;
+}
+:where(input:focus, input:not(:placeholder-shown), textarea) {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
 }
 body[data-dragging], body[data-dragging] * {
   -webkit-user-select: none !important;
@@ -668,6 +680,8 @@ body[data-dragging], body[data-dragging] * {
   border-radius: var(--radius);
   color: var(--ink);
   text-shadow: 0 1px 4px rgb(4 4 14 / .55);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .draw-detail::backdrop { background: rgb(4 6 18 / .34); }
 .draw-detail header, .draw-detail .draw-state { position: relative; z-index: 1; }
@@ -910,8 +924,8 @@ body[data-dragging], body[data-dragging] * {
 </nav>
 
 
-<script src="/claim/rain.js?v=33"></script>
-<script defer src="/claim/probe.js?v=2"></script>
+<script src="/claim/rain.js?v=35"></script>
+<script defer fetchpriority="low" src="/claim/probe.js?v=4"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -1008,11 +1022,12 @@ const normalizeRedeemCode = raw => String(raw || '')
 (() => {
   try {
     const url = new URL(location.href);
-    const qCode = normalizeRedeemCode(url.searchParams.get('code'));
+    const qCode = normalizeRedeemCode(url.searchParams.get('code') || url.searchParams.get('redeem'));
     if (qCode) {
       redeemInput.value = qCode;
       initialRedeemJump = true;
       url.searchParams.delete('code');
+      url.searchParams.delete('redeem');
       history.replaceState(null, '', url.pathname + url.search + url.hash);
       return;
     }
@@ -1941,7 +1956,11 @@ poolList.addEventListener('click', e => {
 });
 
 $('#close-draw').addEventListener('click', () => detail.close());
-detail.addEventListener('close', () => { activePoolId = null; });
+detail.addEventListener('close', () => {
+  activePoolId = null;
+  liquidGlass.reset();
+  window.getSelection()?.removeAllRanges();
+});
 
 drawBtn.addEventListener('click', async () => {
   if (drawBtn.disabled) return;
@@ -2020,6 +2039,8 @@ function applyStatusPayload(data) {
     pools: Array.isArray(data.pools) ? data.pools : [],
   };
   statusLoaded = true;
+  statusEpoch++;
+  statusInFlight = null;
 
   if (!bootSeeded) {
     bootSeeded = true;
@@ -2044,19 +2065,30 @@ function applyStatusPayload(data) {
   }
 }
 
-async function refreshStatus() {
-  try {
-    const resp = await fetch('/claim/status', {
-      credentials: 'same-origin',
-      cache: 'no-store',
-      headers: { 'Accept': 'application/json' },
-    });
-    if (!resp.ok) return;
-    const data = await resp.json();
-    applyStatusPayload(data);
-  } catch {
-    // 保持当前界面状态，等待下次自动刷新
-  }
+let statusReqSeq = 0, statusEpoch = 0, statusInFlight = null;
+async function refreshStatus(force = true) {
+  if (!force && statusInFlight) return statusInFlight;
+  const seq = ++statusReqSeq;
+  const epochAtStart = statusEpoch;
+  const run = (async () => {
+    try {
+      const resp = await fetch('/claim/status', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { 'Accept': 'application/json' },
+      });
+      if (!resp.ok || seq < statusReqSeq || epochAtStart !== statusEpoch) return;
+      const data = await resp.json();
+      if (seq < statusReqSeq || epochAtStart !== statusEpoch) return;
+      applyStatusPayload(data);
+    } catch {
+      // 保持当前界面状态，等待下次自动刷新
+    } finally {
+      if (statusInFlight === run) statusInFlight = null;
+    }
+  })();
+  statusInFlight = run;
+  return run;
 }
 
 function scheduleDueRefresh(transitionKey) {
@@ -2162,7 +2194,12 @@ function animatingView() {
     stages.home.classList.contains('is-entering') || stages.draw.classList.contains('is-entering');
 }
 
-const portalBusy = () => animatingView() || cardWarmup.active() || liquidGlass.animating();
+let lastUserInputAt = 0;
+for (const ev of ['pointerdown', 'pointermove', 'wheel', 'keydown']) {
+  addEventListener(ev, () => { lastUserInputAt = performance.now(); }, { passive: true, capture: true });
+}
+const portalBusy = () => animatingView() || cardWarmup.active() || liquidGlass.animating() ||
+  (performance.now() - lastUserInputAt < 350);
 
 function flushQuota() {
   if (!quotaPending) return;
@@ -2183,7 +2220,7 @@ const pose = { out: 0, shift: 0, alpha: 1, keyAlpha: 1, redeemAlpha: 1, hero: 0,
 // 首页驻留时只预热开场会露面的卡片，每次一张，先等位移贴图后台解码完成再脉冲上屏，切页或手势接管立即暂停。
 const cardWarmup = (() => {
   const warmed = new WeakSet(), decodedSet = new WeakSet();
-  let pulse = null, decodingEl = null, frame = 0, remaining = 0;
+  let pulse = null, decodingEl = null, frame = 0, remaining = 0, warmupGen = 0;
 
   function pause() {
     cancelAnimationFrame(frame);
@@ -2232,15 +2269,23 @@ const cardWarmup = (() => {
     } else {
       const candidate = nextCandidate();
       if (!candidate) return;
-      const dec = liquidGlass.prepareSurface(candidate);
-      if (dec && !decodedSet.has(candidate)) {
+      if (!decodedSet.has(candidate)) {
         decodingEl = candidate;
-        Promise.resolve(dec).finally(() => {
-          decodedSet.add(candidate);
-          if (decodingEl === candidate) {
-            decodingEl = null;
-            schedule();
+        const decodeGen = ++warmupGen;
+        const prepareIdle = cb => window.requestIdleCallback ? requestIdleCallback(cb, { timeout: 180 }) : setTimeout(cb, 16);
+        prepareIdle(() => {
+          if (decodingEl !== candidate || decodeGen !== warmupGen || animatingView() || document.hidden || !stages.draw.hasAttribute('data-parked')) {
+            if (decodingEl === candidate) decodingEl = null;
+            return;
           }
+          const dec = liquidGlass.prepareSurface(candidate);
+          Promise.resolve(dec).finally(() => {
+            if (decodingEl === candidate && decodeGen === warmupGen) {
+              decodedSet.add(candidate);
+              decodingEl = null;
+              schedule();
+            }
+          });
         });
         return;
       }
@@ -2265,9 +2310,11 @@ const cardWarmup = (() => {
       if (decodingEl === card.btn) decodingEl = null;
     },
     invalidate(el) {
+      warmupGen++;
       warmed.delete(el);
       decodedSet.delete(el);
       if (el === pulse) remaining = 2;
+      if (el === decodingEl) decodingEl = null;
       schedule();
     },
   };
@@ -2282,7 +2329,7 @@ const poolWheel = (() => {
   const statusEl = $('#wheel-status');
   let pos = 0, target = 0, vel = 0, wheelRaw = 0;
   let enterAt = 0, entering = false;
-  let exiting = false, exitClear = 0, exitDirSign = 1;
+  let exiting = false, exitClear = 0, exitDirSign = 1, exitOrigin = 0;
   let hideBefore = -1, hideAfter = Infinity, onExitDone = null;
   let scrubBase = null;
   let raf = 0, lastNow = 0, snapTimer = 0;
@@ -2391,6 +2438,7 @@ const poolWheel = (() => {
     const x0 = wheelX(-pos, cardW) + (1 - glideEase(rawT)) * travel;
     pos = target = wheelRaw = -invWheelX(x0, cardW);
     entering = false;
+    clearEntrance(stages.draw);
   }
 
   // 单调轨道可反解可见槽位。只给阴影留 24px，整张卡片离开后撤掉合成提示。
@@ -2400,6 +2448,7 @@ const poolWheel = (() => {
   function retire(card) {
     if (!activeCards.delete(card)) return;
     card.btn.setAttribute('data-offscreen', '');
+    liquidGlass.parkSurface?.(card.btn);
     card.li.removeAttribute('data-active');
     card.li.style.removeProperty('transform');
     card.transform = '';
@@ -2558,19 +2607,23 @@ const poolWheel = (() => {
 
   function enter(resumeIfRolling = false) {
     if (resumeIfRolling && (exiting || scrubBase !== null) && !stages.draw.hasAttribute('data-parked')) {
+      const restoreIdx = exiting
+        ? Math.max(0, Math.min(maxIndex(), Math.round(exitOrigin)))
+        : Math.max(0, Math.min(maxIndex(), Math.round(scrubBase?.anchor ?? 0)));
       exiting = false;
       onExitDone = null;
       scrubBase = null;
       hideBefore = -1;
       hideAfter = Infinity;
       entering = false;
-      target = wheelRaw = 0;
+      target = wheelRaw = restoreIdx;
       vel = 0;
-      announcedIdx = 0;
+      announcedIdx = restoreIdx;
       kick();
       return;
     }
     stop();
+    if (orderedCards.length) measure();
     pos = 0;
     target = 0;
     wheelRaw = 0;
@@ -2595,6 +2648,7 @@ const poolWheel = (() => {
       return;
     }
     const plan = computeExitPlan(pos, dir);
+    exitOrigin = pos;
     setMoving(true);
     exiting = true;
     exitDirSign = dir;
@@ -2612,6 +2666,7 @@ const poolWheel = (() => {
 
   // 手势切页拖拽期间，让滚轮槽位 pos 直接跟随手指进度沿原曲线滑移
   function scrubExit(progress, dir) {
+    if (!gesture || gesture.axis !== 'x') return;
     if (scrubBase === null) {
       cancelAnimationFrame(raf);
       raf = 0;
@@ -2643,6 +2698,7 @@ const poolWheel = (() => {
   }
 
   function sync() {
+    if (orderedCards.length) measure();
     if (exiting || scrubBase !== null) { paint(); return; }
     const hi = maxIndex();
     if (target > hi) target = hi;
@@ -2677,12 +2733,15 @@ const poolWheel = (() => {
   // 滚轮与触控板双指滑动：在开奖页任意位置滚动均可顺滑驱动横向滚轮
   addEventListener('wheel', e => {
     if (visible !== 'draw' || stages.draw.inert || detail.open || gesture?.axis === 'x' || e.ctrlKey) return;
+    const grantScroller = e.target.closest?.('.qp-grants');
+    if (grantScroller && grantScroller.scrollHeight > grantScroller.clientHeight && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) return;
     let d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
     if (!d) return;
     if (e.deltaMode === 1) d *= 36;
     else if (e.deltaMode === 2) d *= 280;
     e.preventDefault();
     if (drag) return;
+    if (entering) absorbEntranceToPos();
 
     const hi = maxIndex();
     const stepUnits = d / Math.max(95, cardW * .44);
@@ -2827,12 +2886,19 @@ const poolWheel = (() => {
     const entry = cards.get(cardEl.dataset.empty ? null : String(cardEl.dataset.poolId));
     if (entry && Number.isFinite(entry.index)) focus(entry.index);
   });
-  addEventListener('resize', () => { measure(); paint(); });
+  addEventListener('blur', () => cancelDrag(true));
   new ResizeObserver(() => { measure(); paint(); }).observe(poolList);
 
   return {
     paint, enter, exit, scrubExit, cancelScrub, stop, sync, focus, isEdgePeek,
     inOpeningView, isMoving: () => moving, isExiting: () => exiting,
+    settleImmediately() {
+      const idx = Math.max(0, Math.min(maxIndex(), Math.round(pos)));
+      stop();
+      pos = target = wheelRaw = idx;
+      vel = 0;
+      paint();
+    },
     resetParked() {
       stop();
       pos = target = wheelRaw = 0;
@@ -2851,8 +2917,8 @@ const poolWheel = (() => {
 })();
 
 function paintScene() {
-  heroShade.style.opacity = document.documentElement.classList.contains('ready') ? Math.max(.002, pose.shade) : pose.shade;
   const movingCam = Boolean(navFrame || gesture);
+  heroShade.style.opacity = (pose.shade <= .0001 && !movingCam && visible === 'home') ? '0' : pose.shade;
   const webglActive = Boolean(rain?.setCamera && !fx.hidden);
   if (webglActive) {
     if (heroInner.style.transform) heroInner.style.removeProperty('transform');
@@ -3024,8 +3090,8 @@ function finishSwitch() {
 
 // 退出与回弹都从上一次实际画出的值开始。开奖页切离时滚轮立即沿原轨道向反方向全部滑走，首页无需干等尾卡离屏即可顺滑浮起。
 function settle(name, dragged = false) {
-  if (opening && name !== 'home') finishOpening();
   takeOver();
+  if (opening && name !== 'home') finishOpening();
   liquidGlass.freeze();
   cardWarmup.pause();
   selectTab(name);
@@ -3038,6 +3104,14 @@ function settle(name, dragged = false) {
     return;
   }
   const from = { ...pose };
+  if (visible === 'draw' && poolWheel.isExiting() && quotaPanel.style.opacity !== '') {
+    const liveQ = Number(quotaPanel.style.opacity);
+    const liveR = Number(redeemPanel.style.opacity);
+    if (Number.isFinite(liveQ)) from.alpha = liveQ;
+    if (Number.isFinite(liveR)) from.redeemAlpha = liveR;
+    const m = drawLeft.style.transform.match(/translate3d\(([-\d.]+)px/);
+    if (m) from.out = clamp01(-Number(m[1]) / 24);
+  }
   const to = order.indexOf(name), leaving = name !== visible;
   const leavingDraw = leaving && visible === 'draw';
   if (leavingDraw) {
@@ -3148,16 +3222,15 @@ function beginGesture(e) {
       !document.documentElement.classList.contains('ready')) return;
   const mouse = e.pointerType === 'mouse';
   const sel = mouse ? window.getSelection() : null;
-  if (sel && !sel.isCollapsed) {
-    if (String(sel).trim()) return;
-    sel.removeAllRanges();
-  }
+  if (sel && !sel.isCollapsed) sel.removeAllRanges();
   const width = window.innerWidth;
   if (!mouse && (e.clientX < 24 || e.clientX > width - 24)) return;
   const distance = mouse ? Math.max(420, Math.min(width * .34, 580)) : Math.max(200, Math.min(width * .56, 270));
   gesture = {
     distance: surface === track ? Math.max(1, centers.get('draw') - centers.get('home')) : -distance,
     id: e.pointerId, surface, mouse, x: e.clientX, y: e.clientY,
+    startTab: surface === track ? e.target.closest('.tab') : null,
+    maxTravel: 0,
     axis: null, samples: [{ x: e.clientX, time: e.timeStamp }]
   };
 }
@@ -3196,6 +3269,7 @@ function moveGesture(e) {
   if (detail.open || (g.mouse && e.buttons !== 1)) { cancelGesture(); return; }
   const samples = g.samples;
   samples.push({ x: e.clientX, time: e.timeStamp });
+  g.maxTravel = Math.max(g.maxTravel, Math.hypot(e.clientX - g.x, e.clientY - g.y));
   // 保留窗口外最近的一个样本，稀疏事件仍可内插窗口边界。
   while (samples.length > 2 && e.timeStamp - samples[1].time >= 100) samples.shift();
   if (!g.axis) {
@@ -3261,9 +3335,12 @@ function endGesture(e) {
   if (!g || e.pointerId !== g.id) return;
   gesture = null;
   if (!g.axis) return deferReset(e.pointerType === 'touch' ? null : e.target);
+  if (g.axis !== 'x') {
+    if (g.mouse && g.maxTravel >= 8) dragClick = { id: g.id, time: e.timeStamp, x: e.clientX, y: e.clientY };
+    return deferReset();
+  }
   // 捕获可能把 click 的目标改到容器上。只匹配本指针松手产生的那一次点击。
   dragClick = { id: g.id, time: e.timeStamp, x: e.clientX, y: e.clientY };
-  if (g.axis !== 'x') return deferReset();
   document.body.removeAttribute('data-dragging');
   const u = dragPosition(g, e.clientX);
   const speed = releaseSpeed(g.samples, e.timeStamp);
@@ -3272,7 +3349,10 @@ function endGesture(e) {
     Math.abs(e.clientX - g.x) >= (g.surface === track ? 12 : g.mouse ? 36 : 18);
   const projected = u + Math.max(-.1, Math.min(.1, velocity * 110));
   const threshold = g.from.out > 0 ? .5 : g.mouse ? .36 : .28;
-  const commit = u > 0 && (flick ? velocity > 0 : projected >= threshold);
+  const tabIntent = Boolean(g.startTab && g.startTab.dataset.target !== visible &&
+    g.maxTravel < 36 && Math.abs(e.clientY - g.y) < 18 &&
+    (visible === 'home' ? e.clientX - g.x >= -10 : e.clientX - g.x <= 10));
+  const commit = tabIntent || (u > 0 && (flick ? velocity > 0 : projected >= threshold));
   settle(commit ? (visible === 'home' ? 'draw' : 'home') : visible, true);
 }
 
@@ -3301,7 +3381,7 @@ function stopNavigation() {
   if (visible !== 'draw' && !stages.draw.hasAttribute('data-parked')) parkDrawStage();
   cardWarmup.pause();
   clearEntrance(stages[visible]);
-  if (visible === 'draw') poolWheel.paint();
+  if (visible === 'draw') poolWheel.settleImmediately();
   liquidGlass.reset();
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopNavigation(); });
@@ -3316,7 +3396,8 @@ reduceMotion.addEventListener('change', stopNavigation);
 const liquidGlass = (() => {
   const SELECTOR = '.dock-track, .copy-panel, .draw-detail';
   const defs = $('#lg-svg-defs');
-  const canRefract = Boolean(defs) && ('chrome' in window) && !/Firefox/i.test(navigator.userAgent);
+  const canRefract = Boolean(defs) && ('chrome' in window) && !/Firefox/i.test(navigator.userAgent) &&
+    !matchMedia('(pointer: coarse) and (hover: none)').matches;
   if (!canRefract) return { sync() {}, ensure() {}, prepareSurface: () => null, reset() {}, freeze() {}, async prepare() {}, animating: () => false };
   const frozen = () => gesture || navFrame || poolWheel.isMoving();
 
@@ -3340,6 +3421,25 @@ const liquidGlass = (() => {
     return n;
   }
 
+  const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  function bytesToBase64(bytes) {
+    if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
+    let out = '';
+    const len = bytes.length, rem = len % 3, main = len - rem;
+    for (let i = 0; i < main; i += 3) {
+      const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + B64[n & 63];
+    }
+    if (rem === 1) {
+      const n = bytes[main];
+      out += B64[n >> 2] + B64[(n & 3) << 4] + '==';
+    } else if (rem === 2) {
+      const n = (bytes[main] << 8) | bytes[main + 1];
+      out += B64[n >> 10] + B64[(n >> 4) & 63] + B64[(n & 15) << 2] + '=';
+    }
+    return out;
+  }
+
   // 24 位 BMP 自上而下写 BGR，行尾对齐到 4 字节。只改 R/G，不经过画布回读。
   function bmpPixels(w, h) {
     const stride = (w * 3 + 3) & ~3;
@@ -3358,7 +3458,7 @@ const liquidGlass = (() => {
       for (let x = 0, p = 54 + y * stride; x < w; x++, p += 3) data[p] = 128;
     }
     return { data, stride, start: 54, step: 3, red: 2,
-      url: () => 'data:image/bmp;base64,' + data.toBase64() };
+      url: () => 'data:image/bmp;base64,' + bytesToBase64(data) };
   }
 
   function pngPixels(w, h) {
@@ -3380,7 +3480,6 @@ const liquidGlass = (() => {
 
   // 启动时只探测一次，特意选带行尾补齐的窄图。探测期间登记的表面也要观察。
   async function supportsBmp() {
-    if (typeof Uint8Array.prototype.toBase64 !== 'function') return false;
     try {
       const probe = new Image();
       probe.src = bmpPixels(1, 2).url();
@@ -3406,11 +3505,12 @@ const liquidGlass = (() => {
     ]);
   }
 
-  // 静态和追光网格使用同一套 CSS 像素几何，分别按各自的采样密度生成基底。
+  // 静态和追光网格使用同一套 CSS 像素几何，分别按各自的真实采样间距生成基底。
   function createGrid(cssW, cssH, cssR, dpi) {
     const hx = cssW * .5, hy = cssH * .5, minHalf = Math.min(hx, hy);
     const w = Math.max(24, Math.round(cssW * dpi));
     const h = Math.max(16, Math.round(cssH * dpi));
+    const sx = cssW / w, sy = cssH / h;
     const pixels = useBmp ? bmpPixels(w, h) : pngPixels(w, h);
     if (!pixels) return null;
     const { data, stride, start, step, red } = pixels;
@@ -3421,10 +3521,10 @@ const liquidGlass = (() => {
     const bx = Math.max(0, hx - r), by = Math.max(0, hy - r);
     const depth = Math.min(r * .64, 6.8 + Math.min(4.2, Math.max(0, minHalf - 12.5) * .08));
     const bend = depth * 1.32;
-    const px = Float64Array.from({ length: w }, (_, x) => (x + .5) / dpi - hx);
+    const px = Float64Array.from({ length: w }, (_, x) => (x + .5) * sx - hx);
     let peak = 1;
     for (let y = 0, i = 0; y < h; y++) {
-      const py = (y + .5) / dpi - hy;
+      const py = (y + .5) * sy - hy;
       const vy = py - Math.max(-by, Math.min(by, py));
       for (let x = 0; x < w; x++, i += 2) {
         const vx = px[x] - Math.max(-bx, Math.min(bx, px[x]));
@@ -3475,7 +3575,7 @@ const liquidGlass = (() => {
       return { href, scale };
     }
 
-    return { w, h, px, buf, base, peak, encode };
+      return { w, h, sx, sy, px, buf, base, peak, encode };
   }
 
   function createLens(cssW, cssH, cssR) {
@@ -3485,59 +3585,60 @@ const liquidGlass = (() => {
     if (!still) return null;
     still.buf.set(still.base);
     const idle = still.encode(still.peak, true);
-    // 静态图提前请求解码。动态帧同步提交，避免按压和松开时排队。
+    // 静态图提前请求解码。动态帧按表面独立隔离工作区，避免同尺寸相邻卡片跨卡划过时互相踩踏缓冲区与高斯缓存。
     const decoded = Promise.all((idle.strips || [idle]).map(part => {
       const preview = new Image();
       preview.src = part.href;
       return preview.decode?.().catch(() => {});
     }));
-    // 大卡复用现有网格，小表面只在首次追光时分配低分辨率工作区。
     const liveDpi = Math.min(dpi, 1.25);
-    let live = liveDpi === dpi ? still : null;
     const sig2 = 310 + Math.min(1500, Math.max(0, minHalf - 13) * 22);
     const aspectY = minHalf < 30 ? 1.45 : 1.08;
     const lensGain = minHalf < 30 ? .24 : .18;
-    let wx, wy, lastX, lastY;
-    function map(st) {
-      if (st.amp <= .004) return idle;
-      live ??= createGrid(cssW, cssH, cssR, liveDpi);
-      if (!live) return idle;
-      const { w, h, px, base, buf, encode } = live;
-      const mxPx = st.mx * cssW - hx, myPx = st.my * cssH - hy;
-      const flowX = st.vx * cssW * .16, flowY = st.vy * cssH * .22;
-      // 二维高斯可分离，沿单轴移动时只更新该轴的权重。
-      if (st.mx !== lastX) {
-        wx ??= new Float64Array(w);
-        for (let x = 0; x < w; x++) {
-          const qx = px[x] - mxPx;
-          wx[x] = Math.exp(-qx * qx / sig2);
+    const mapInterval = cssW * cssH > 24000 ? 24 : 16;
+
+    function createDriver() {
+      let live = null, wx = null, wy = null, lastX = NaN, lastY = NaN;
+      return function map(st) {
+        if (st.amp <= .004) return idle;
+        live ??= createGrid(cssW, cssH, cssR, liveDpi);
+        if (!live) return idle;
+        const { w, h, sy, px, base, buf, encode } = live;
+        const mxPx = st.mx * cssW - hx, myPx = st.my * cssH - hy;
+        const flowX = st.vx * cssW * .16, flowY = st.vy * cssH * .22;
+        if (st.mx !== lastX) {
+          wx ??= new Float64Array(w);
+          for (let x = 0; x < w; x++) {
+            const qx = px[x] - mxPx;
+            wx[x] = Math.exp(-qx * qx / sig2);
+          }
+          lastX = st.mx;
         }
-        lastX = st.mx;
-      }
-      if (st.my !== lastY) {
-        wy ??= new Float64Array(h);
-        for (let y = 0; y < h; y++) {
-          const qy = ((y + .5) / liveDpi - hy - myPx) * aspectY;
-          wy[y] = Math.exp(-qy * qy / sig2);
+        if (st.my !== lastY) {
+          wy ??= new Float64Array(h);
+          for (let y = 0; y < h; y++) {
+            const qy = ((y + .5) * sy - hy - myPx) * aspectY;
+            wy[y] = Math.exp(-qy * qy / sig2);
+          }
+          lastY = st.my;
         }
-        lastY = st.my;
-      }
-      let maxD = 1;
-      for (let y = 0, i = 0; y < h; y++) {
-        const qy = (y + .5) / liveDpi - hy - myPx;
-        const dyGain = -qy * (lensGain * 1.25) - flowY * .42;
-        for (let x = 0; x < w; x++, i += 2) {
-          const qx = px[x] - mxPx;
-          const wave = wx[x] * wy[y] * st.amp;
-          const dx = base[i] + (-qx * lensGain - flowX * .42) * wave;
-          const dy = base[i + 1] + dyGain * wave;
-          buf[i] = dx; buf[i + 1] = dy;
-          maxD = Math.max(maxD, Math.abs(dx), Math.abs(dy));
+        let maxD = 1;
+        for (let y = 0, i = 0; y < h; y++) {
+          const qy = (y + .5) * sy - hy - myPx;
+          const dyGain = -qy * (lensGain * 1.25) - flowY * .42;
+          for (let x = 0; x < w; x++, i += 2) {
+            const qx = px[x] - mxPx;
+            const wave = wx[x] * wy[y] * st.amp;
+            const dx = base[i] + (-qx * lensGain - flowX * .42) * wave;
+            const dy = base[i + 1] + dyGain * wave;
+            buf[i] = dx; buf[i + 1] = dy;
+            maxD = Math.max(maxD, Math.abs(dx), Math.abs(dy));
+          }
         }
-      }
-      return encode(maxD);
+        return encode(maxD);
+      };
     }
-    return { idle, map, decoded };
+    return { idle, createDriver, decoded, mapInterval };
   }
 
   function createSurface(el) {
@@ -3556,7 +3657,7 @@ const liquidGlass = (() => {
     filterEl.append(feImg, feBlur, dispR, matR, dispG, matG, dispB, matB, blendRG, blendRGB);
     defs.appendChild(filterEl);
 
-    let cssW = 0, cssH = 0, cssR = 16, raf = 0, lens, lastMap;
+    let cssW = 0, cssH = 0, cssR = 16, raf = 0, lens, mapDriver = null, lastMap;
     // 静态图只在尺寸改变时装配。追光启停只切换模糊节点的输入，不重复上传原图。
     function installIdleMap(parts) {
       while (filterEl.firstChild !== feImg) filterEl.firstChild.remove();
@@ -3569,8 +3670,8 @@ const liquidGlass = (() => {
       });
       feImg.before(merge);
     }
-    const st = { mx: .5, my: .5, vx: 0, vy: 0, tx: .5, ty: .5, amp: 0, tAmp: 0, glow: 0, hover: false };
-    let lastUpdate = -Infinity;
+    const st = { mx: .5, my: .5, vx: 0, vy: 0, tx: .5, ty: .5, amp: 0, tAmp: 0, glow: 0, hover: false, lastMove: 0 };
+    let lastUpdate = -Infinity, lastStep = 0;
 
     function resize(nw, nh, nr) {
       if (nw < 16 || nh < 12) return;
@@ -3579,6 +3680,7 @@ const liquidGlass = (() => {
       const next = lenses.get(key) || createLens(nw, nh, nr);
       if (!next) return;
       lens = next;
+      mapDriver = null;
       // 窗口连续缩放时，只留最近几种尺寸，仍在用的镜片由各表面持有。
       lenses.delete(key);
       lenses.set(key, lens);
@@ -3599,9 +3701,14 @@ const liquidGlass = (() => {
     }
 
     function renderMap(map) {
-      if (map.href && map.href !== lastMap?.href) feImg.setAttribute('href', map.href);
+      if (map.href && (map.href !== lastMap?.href || !feImg.hasAttribute('href'))) {
+        feImg.setAttribute('href', map.href);
+      }
       if (Boolean(map.strips) !== Boolean(lastMap?.strips)) {
         feBlur.setAttribute('in', map.strips ? 'idle_map' : 'raw_map');
+      }
+      if (map.strips && feImg.hasAttribute('href')) {
+        feImg.removeAttribute('href');
       }
       if (map.scale !== lastMap?.scale) {
         setScale(dispR, map.scale * 1.045);
@@ -3614,9 +3721,12 @@ const liquidGlass = (() => {
     function freeze() {
       cancelAnimationFrame(raf);
       raf = 0;
+      lastStep = 0;
     }
     function reset() {
-      if (!tracking.delete(el)) return;
+      const wasTracking = tracking.delete(el);
+      if (el.hasAttribute('data-offscreen')) mapDriver = null;
+      if (!wasTracking) return;
       freeze();
       st.hover = false;
       st.amp = st.tAmp = st.glow = st.vx = st.vy = 0;
@@ -3628,14 +3738,20 @@ const liquidGlass = (() => {
     function step(now) {
       raf = 0;
       // 按住时连上一帧排队的追光也冻结，锁定方向时不重编、不复位。
-      if (frozen()) return;
+      if (frozen()) { lastStep = 0; return; }
+      const dt = lastStep ? Math.min(.05, Math.max(.002, (now - lastStep) * .001)) : (1 / 60);
+      lastStep = now;
+      const damp = k => 1 - Math.pow(1 - k, dt * 60);
       const prevX = st.mx, prevY = st.my;
-      st.mx += (st.tx - st.mx) * .4;
-      st.my += (st.ty - st.my) * .4;
-      st.vx = st.mx - prevX;
-      st.vy = st.my - prevY;
-      st.glow += ((st.hover ? 1 : 0) - st.glow) * (st.hover ? .32 : .24);
-      st.amp += (st.tAmp - st.amp) * (st.tAmp ? .32 : .24);
+      const kPos = damp(.4);
+      st.mx += (st.tx - st.mx) * kPos;
+      st.my += (st.ty - st.my) * kPos;
+      const vScale = 1 / Math.max(.25, dt * 60);
+      st.vx = (st.mx - prevX) * vScale;
+      st.vy = (st.my - prevY) * vScale;
+      st.glow += ((st.hover ? 1 : 0) - st.glow) * damp(st.hover ? .32 : .24);
+      if (st.tAmp && now - st.lastMove > 65) st.tAmp = 0;
+      st.amp += (st.tAmp - st.amp) * damp(st.tAmp ? .32 : .24);
       if (!st.hover && st.glow <= .004) { reset(); return; }
 
       setVar(el, '--mx', (st.mx * 100).toFixed(1) + '%');
@@ -3645,15 +3761,16 @@ const liquidGlass = (() => {
       if (st.glow > .02) setVar(el, '--ang', ang.toFixed(1) + 'deg');
 
       // 悬停静止时保留镜面追光，只让折射流自然衰减并切回高精度图。
-      if (st.amp > .997 && Math.hypot(st.tx - st.mx, st.ty - st.my) <= .001) st.tAmp = 0;
       if (!st.tAmp && st.amp <= .004) {
         st.amp = 0;
         if (lastMap !== lens.idle) renderMap(lens.idle);
-      } else if (now - lastUpdate >= 13.5) {
+      } else if (now - lastUpdate >= (useBmp ? lens.mapInterval : 32)) {
         lastUpdate = now;
-        renderMap(lens.map(st));
+        mapDriver ??= lens.createDriver();
+        renderMap(mapDriver(st));
       }
       if (!st.hover || st.amp > 0) raf = requestAnimationFrame(step);
+      else lastStep = 0;
     }
     const kick = () => { if (!raf && !reduceMotion.matches) raf = requestAnimationFrame(step); };
 
@@ -3668,6 +3785,7 @@ const liquidGlass = (() => {
       tracking.add(el);
       st.hover = true;
       st.tAmp = 1;
+      st.lastMove = performance.now();
       kick();
     }
     el.addEventListener('pointerenter', point);
@@ -3687,6 +3805,7 @@ const liquidGlass = (() => {
     if (useBmp !== undefined) ro.observe(el, { box: 'border-box' });
     return {
       resize, reset, freeze,
+      park() { reset(); mapDriver = null; },
       ready: () => cssW > 0 && cssH > 0,
       decoded: () => lens?.decoded,
       animating: () => !!raf,
@@ -3731,53 +3850,71 @@ const liquidGlass = (() => {
   function reset(keep) {
     for (const el of tracking) if (!keep || !el.contains(keep)) surfaces.get(el).reset();
   }
+  function parkSurface(el) {
+    surfaces.get(el)?.park?.();
+  }
   fineHover.addEventListener('change', () => reset());
   addEventListener('blur', () => reset());
-  return { sync, ensure, prepareSurface, reset, freeze, prepare, animating };
+  addEventListener('pointerup', e => {
+    if (!frozen() && tracking.size) reset(e.pointerType === 'touch' ? null : e.target);
+  }, true);
+  return { sync, ensure, prepareSurface, parkSurface, reset, freeze, prepare, animating };
 })();
 
-// ================= 启动：图片解码完成后再开始“虚→实” =================
+// ================= 启动：主图与稳态雨景就绪后同帧丝滑揭幕 =================
 renderHome();
 liquidGlass.sync();
-void refreshStatus();
+const initialStatusPromise = refreshStatus(false);
 setInterval(tick, 1000);
-setInterval(() => { if (!document.hidden && !joiningPoolId) void refreshStatus(); }, 20000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshStatus(); });
+setInterval(() => { if (!document.hidden && !joiningPoolId) void refreshStatus(false); }, 20000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshStatus(false); });
 
 const img = $('.hero img');
 const fx = $('#fx');
-let revealing = false, openingTimer, resolveOpening;
+let revealing = false, revealed = false, openingTimer;
 let rain = null, rainSrc = '', decoding = '', generation = 0, rainBaseReady = Promise.resolve(true);
-const openingDone = new Promise(resolve => { resolveOpening = resolve; });
+const waitMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+
 function finishOpening() {
   if (!opening) return;
   opening = false;
-  resolveOpening();
   clearTimeout(openingTimer);
   for (const panel of [copyURL, copyKey]) panel.style.removeProperty('inline-size');
-  if (stages.home.classList.contains('intro')) clearEntrance(stages.home);
-  // 先让雨滴贴图渐入完成首帧上传，再在空闲帧逐张预热第二页面板与卡片。
-  setTimeout(cardWarmup.schedule, 140);
+  if (stages.home.classList.contains('taken')) stages.home.classList.remove('intro');
+  else if (stages.home.classList.contains('intro')) clearEntrance(stages.home);
+  if (window.requestIdleCallback) requestIdleCallback(() => cardWarmup.schedule(), { timeout: 200 });
+  else setTimeout(cardWarmup.schedule, 48);
 }
 
 async function revealPage() {
   if (revealing) return;
   revealing = true;
   clearTimeout(revealTimer);
-  // status 仍可立即刷新文本、复制值与操作。只锁开场期间的盒宽，避免中途重算 SDF。
-  const widths = [copyURL.offsetWidth, copyKey.offsetWidth];
-  copyURL.style.inlineSize = widths[0] + 'px';
-  copyKey.style.inlineSize = widths[1] + 'px';
-  // 让首页 3 块液态玻璃贴图解码与后台 ANGLE 三路并行着色器编译同步重叠完成，确保 hero-in 全程在 WebGL GPU 纹理上合成。
+  const startGen = generation;
+  const bootDeadline = performance.now() + 650;
+  // 首页 3 块液态玻璃贴图解码、首轮 /claim/status 与预滚 60s 的完整雨景首帧并行收束，揭幕第 0 帧即呈现自然平衡态落雨。
   await Promise.all([
-    liquidGlass.prepare(),
-    Promise.race([rainBaseReady, new Promise(resolve => setTimeout(resolve, 220))]),
+    Promise.resolve(liquidGlass.prepare()).catch(() => {}),
+    Promise.race([initialStatusPromise, waitMs(220)]),
+    Promise.race([rain?.ready ?? rainBaseReady, waitMs(650)]),
   ]);
-  if (rain?.ready) {
-    await Promise.race([rain.ready, new Promise(resolve => setTimeout(resolve, 60))]);
+  if (initialRedeemJump) {
+    await Promise.race([initialStatusPromise, waitMs(380)]);
+    flushQuota();
+    flushPools();
   }
   await new Promise(requestAnimationFrame);
+  if (generation !== startGen && rain?.ready) {
+    const rem = Math.max(0, bootDeadline - performance.now());
+    if (rem > 8) await Promise.race([rain.ready, waitMs(rem)]);
+  }
+  rain?.flushFrame?.();
+  // 在可见帧锁开场期间的盒宽（后台标签页切入时已拿到最新 status 文案），避免开场中途重算 SDF。
+  const widths = [copyURL.offsetWidth, copyKey.offsetWidth];
+  if (widths[0] > 0) copyURL.style.inlineSize = widths[0] + 'px';
+  if (widths[1] > 0) copyKey.style.inlineSize = widths[1] + 'px';
   fitWordmark();
+  revealed = true;
   document.documentElement.classList.add('ready');
   measureTabs();
   if (initialRedeemJump) {
@@ -3829,14 +3966,15 @@ function getCrop(rect) {
 }
 
 // 由 picture 选择唯一的图源。解码途中换图会拒绝旧的 decode()，保留 img 作为回退。
-const revealTimer = setTimeout(revealPage, 3000);
+const revealTimer = setTimeout(revealPage, 3600);
 function showStill() {
   generation++;
   decoding = rainSrc = '';
   rainBaseReady = Promise.resolve(true);
   rain?.stop();
   rain = null;
-  img.hidden = false;
+  window.discardRainPreload?.();
+  img.hidden = Boolean(img.complete && !img.naturalWidth);
   fx.hidden = true;
   if (navStep && navFrame === -1) navFrame = requestAnimationFrame(navStep);
   paintScene();
@@ -3897,8 +4035,8 @@ async function syncHero() {
     camera: { hero: pose.hero, pan, tilt, zoom },
     focus: clamp01(pose.hero),
     beforeFrame: runBeforeRainFrame,
-    // 贴图错过揭幕预算时，先展示已绘好的背景，动画收尾再渐入折射。
-    uploadBarrier: () => revealing && opening ? openingDone : null,
+    isAlreadyVisible: () => revealed,
+    powerPreference: mobile ? 'low-power' : 'default',
     maxDpr: mobile ? 2 : Infinity,
     pixelBudget: mobile ? 1_600_000 : Infinity,
     maxFps: mobile ? 60 : Infinity
@@ -3933,7 +4071,6 @@ fx.addEventListener('rain:lost', showStill);
 fx.addEventListener('webglcontextrestored', syncHero);
 reduceMotion.addEventListener('change', syncHero);
 new ResizeObserver(syncHero).observe(hero);
-addEventListener('resize', syncHero);
 syncHero();
 </script>
 </body>

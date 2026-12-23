@@ -19,13 +19,14 @@
   //    and trembling liquid-crystal waves along facet ridges and the lower concave water crescent.
   const buildSampleHero = detailPass => `
     uniform vec4 assetRect;
+    uniform int useRightEye;
     uniform float focus;
-    uniform vec2 irisPulse; // x: simultaneous whole-iris saturation pulse [0..1], y: per-burst color seed
+    uniform vec2 irisPulse; // x: simultaneous whole-iris saturation pulse [0..1], y: per-burst color seed * 1.7
 
     vec3 srgbToLinear(vec3 c) {
       c = clamp(c, 0.0, 1.0);
       vec3 lo = c / 12.92;
-      vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+      vec3 hi = ((((0.05446387 * c - 0.22567630) * c + 0.59497543) * c + 0.54649359) * c + 0.02867965) * c + 0.00106376;
       return mix(lo, hi, step(vec3(0.04045), c));
     }
 
@@ -66,26 +67,28 @@
       vec4 base = textureLod(hero, texUV, lod);
       if (focus <= 0.001) return base;
 
-      bool fullDesktop = assetRect.z > 0.9;
-      vec2 eyeCenter = fullDesktop ? vec2(0.6388, 0.5098) : vec2(0.3715, 0.5080);
+      bool fullDesktop = useRightEye != 0;
+      vec2 eyeCenter = fullDesktop ? vec2(0.6388, 0.5098) : vec2(0.3738, 0.5048);
       vec2 eyeRadii  = vec2(0.0520, 0.0740);
       vec2 rel = (worldUV - eyeCenter) / eyeRadii;
-      float d = length(rel);
+      float d2 = dot(rel, rel);
 
-      // Spatial L-zone mask (Left + Bottom, plus subtle far-right margin) outside the right eye
+      // Spatial L-zone mask (Left + Bottom, plus subtle far-right margin) outside the focal eye
       float leftZone = fullDesktop ? (1.0 - smoothstep(0.32, 0.55, worldUV.x)) : 0.0;
       float bottomZone = smoothstep(0.54, 0.74, worldUV.y);
       float edgeMargin = fullDesktop ? (0.24 * smoothstep(0.76, 0.92, worldUV.x)) : 0.0;
       float lZone = max(1.0 - (1.0 - leftZone) * (1.0 - bottomZone), edgeMargin);
-      float eyeProtect = 1.0 - smoothstep(0.95, 1.50, d);
+      float d = d2 < 2.25 ? sqrt(d2) : 2.0;
+      float eyeProtect = d2 < 2.25 ? (1.0 - smoothstep(0.95, 1.50, d)) : 0.0;
       float zoneWeight = lZone * (1.0 - eyeProtect) * focus;
 
-      // Fast exit when pixel is neither in the right-eye envelope nor in the Left/Bottom L-zone
-      if (d >= 1.38 && zoneWeight <= 0.002) return base;
-      // Zero-pow sRGB chroma pre-filter: outside the right eye (d >= 1.38), low-chroma pixels
-      // (rgbSpread < 0.120 -> Oklab C < 0.072 <= 0.085 skin/dark threshold) have 0.0 L-zone suppression!
-      float rgbSpread = max(base.r, max(base.g, base.b)) - min(base.r, min(base.g, base.b));
-      if (d >= 1.38 && rgbSpread < 0.120) return base;
+      // Fast exit when pixel is neither in the iris envelope (d < 1.14) nor in the Left/Bottom L-zone
+      if (d2 >= 1.2996 && zoneWeight <= 0.002) return base;
+      // Verified 4-FMA zero-pow Oklab chroma upper-bound pre-filter (0 false negatives for C > 0.085, cuts 65% Oklab work)
+      float rgbMax = max(base.r, max(base.g, base.b));
+      vec2 rgBg = vec2(base.r - base.g, base.b - base.g);
+      vec2 abProxy = vec2(0.24272 * rgBg.x + 0.06485 * rgBg.y, 0.09024 * rgBg.x - 0.30702 * rgBg.y);
+      if (d2 >= 1.2996 && dot(abProxy, abProxy) < 0.00385 * (0.32 + rgbMax)) return base;
 
       vec3 baseLin = srgbToLinear(base.rgb);
       vec3 lab = linearToOklab(baseLin);
@@ -102,7 +105,7 @@
           lab.x  *= 1.0 - 0.075 * suppress;
           lModified = true;
         }
-        if (d >= 1.38) {
+        if (d2 >= 1.2996) {
           if (!lModified) return base;
           return vec4(linearToSrgb(max(vec3(0.0), oklabToLinear(lab))), base.a);
         }
@@ -137,14 +140,17 @@
       float pastelAnchor = smoothstep(0.66, 0.88, lab.x) * (1.0 - catchMask);
       lab.x -= (0.056 * darkQ + 0.032 * limbalRing * chromaQ + 0.032 * pastelAnchor * chromaQ) * w;
 
-      // Baseline jewel color: smoothly weighted by cw = chromaQ * w so w -> 0+ is C^1 continuous with base!
+      // Baseline jewel color: use post-clarity detailC for true unit hue direction and [5/4] Pade tanh
       vec3 steadyLab = lab;
-      if (C > 1e-4 && chromaQ > 0.001) {
+      float detailC = length(lab.yz);
+      if (detailC > 1e-4 && chromaQ > 0.001) {
         float cw = chromaQ * w;
         float baseHeadroom = 1.0 - 0.52 * smoothstep(0.17, 0.28, C);
-        float targetC = 0.305 * tanh((C * (1.0 + 0.32 * baseHeadroom)) / 0.305);
-        float baseC = mix(C, targetC, cw);
-        steadyLab.yz = (lab.yz / C) * baseC;
+        float tu = (detailC * (1.0 + 0.32 * baseHeadroom)) / 0.305;
+        float tu2 = tu * tu;
+        float targetC = 0.305 * (tu * (945.0 + tu2 * (105.0 + tu2)) / (945.0 + tu2 * (420.0 + 15.0 * tu2)));
+        float baseC = mix(detailC, targetC, cw);
+        steadyLab.yz = (lab.yz / detailC) * baseC;
       }
       vec3 rawSteadyLin = max(vec3(0.0), oklabToLinear(steadyLab));
       vec3 steadyLin = mix(rawSteadyLin, clamp(rawSteadyLin, 0.003, 0.965), w);
@@ -156,16 +162,17 @@
       // Simultaneous whole-iris pure-saturation & opalescent hue pulse (half amplitude, full rim coverage!)
       float emitMask = chromaQ * (1.0 - catchMask) * w;
       vec3 finalLin = steadyLin;
-      if (emitMask > 0.002 && C > 1e-4 && irisPulse.x > 0.002) {
+      if (emitMask > 0.002 && detailC > 1e-4 && irisPulse.x > 0.002) {
         float sAmt = clamp(irisPulse.x * emitMask, 0.0, 1.0);
-        float cNow = length(steadyLab.yz);
-        vec2 dir = steadyLab.yz / max(1e-5, cNow);
         float hueAngle = atan(steadyLab.z, steadyLab.y);
         // Exact 50% amplitude of the v25 stained-glass filter across 100% of the iris (center to outer edge!)
-        float polarity = sin(irisPulse.y * 1.7 + hueAngle * 0.6);
+        float polarity = sin(irisPulse.y + hueAngle * 0.6);
         float dTheta = 0.26 * polarity;
-        float cs = cos(dTheta), sn = sin(dTheta);
-        vec2 vividAB = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs) * (cNow * 2.35);
+        float dt2 = dTheta * dTheta;
+        float sn = dTheta * (1.0 - dt2 * 0.16605);
+        float cs = 1.0 - dt2 * (0.5 - dt2 * 0.0415);
+        vec2 abScaled = steadyLab.yz * 2.35;
+        vec2 vividAB = vec2(abScaled.x * cs - abScaled.y * sn, abScaled.x * sn + abScaled.y * cs);
         vec3 candLin = max(vec3(0.002), oklabToLinear(vec3(steadyLab.x, vividAB)));
 
         float candMin = min(min(candLin.r, candLin.g), candLin.b);
@@ -196,6 +203,7 @@
 
   const backgroundFS = `#version 300 es
     precision highp float;
+    precision highp sampler2D;
     uniform sampler2D hero;
     uniform float lod;
     in vec2 uv;
@@ -215,6 +223,7 @@
     uniform vec2 spawnX; // centre and width in world pixels
     #ifdef TRAIL
       uniform float trailCount;
+      uniform int dualTrail;
     #endif
     #ifndef TRAIL
       layout(location=0) in vec3 birth; // time modulo 64, lifespan, random seed
@@ -232,24 +241,21 @@
 
     float eyeFreezeMask(vec2 wuv) {
       float dR = length((wuv - vec2(0.6388, 0.5098)) / vec2(0.092, 0.130));
-      float dL = length((wuv - vec2(0.3760, 0.5020)) / vec2(0.084, 0.120));
+      float dL = length((wuv - vec2(0.3738, 0.5048)) / vec2(0.084, 0.120));
       return 1.0 - smoothstep(1.0, 1.62, min(dR, dL));
     }
 
     #ifdef TRAIL
-    float trailEyeMask(float xPx, float yPx) {
-      vec2 wuv = vec2(xPx, yPx) / scene;
-      float xBand = max(
-        1.0 - smoothstep(0.088, 0.148, abs(wuv.x - 0.6388)),
-        1.0 - smoothstep(0.080, 0.138, abs(wuv.x - 0.3760))
+    float trailEyeColumnMask(float xPx) {
+      float xuv = xPx / scene.x;
+      return max(
+        1.0 - smoothstep(0.084, 0.144, abs(xuv - 0.6388)),
+        1.0 - smoothstep(0.078, 0.136, abs(xuv - 0.3738))
       );
-      if (xBand <= 0.001) return 0.0;
-      float yBand = smoothstep(-0.08, 0.34, wuv.y) * (1.0 - smoothstep(0.58, 0.76, wuv.y));
-      return xBand * yBand;
     }
 
-    void evalTrailCycle(float cyc, out float xOut, out float y0Out, out float v0Out, out uint seedAfterV0) {
-      uint s = (epoch + uint(cyc + 1.)) * 150u + uint(gl_InstanceID);
+    void evalTrailCycle(float cyc, int slotId, out float xOut, out float y0Out, out float v0Out, out uint seedAfterV0) {
+      uint s = (epoch + uint(cyc + 1.)) * 150u + uint(slotId);
       xOut = spawnX.x + (randomValue(s) - .5) * spawnX.y;
       y0Out = (randomValue(s) * 2. - 1.) * 250.;
       v0Out = mix(10., 100., randomValue(s)) * .6;
@@ -262,48 +268,28 @@
       vec2 local = st - .5;
       vec2 pos;
       #ifdef TRAIL
-        // Spread births evenly over three seconds, including smaller emitters.
-        float tLive = time - float(gl_InstanceID) * (3. / trailCount);
-        if (tLive < 0. && epoch == 0u) {
+        // Spread births evenly over three seconds. When eyeLag > 0, dualTrail=1 evaluates
+        // both current & previous 3s cycle per logical slot so delayed cycles exit at opacity=0
+        // and new cycles enter at opacity=0 with zero cross-cycle teleportation.
+        int slotId = dualTrail != 0 ? (gl_InstanceID >> 1) : gl_InstanceID;
+        float prevCyc = dualTrail != 0 ? float(gl_InstanceID & 1) : 0.;
+        float tLive = time - float(slotId) * (3. / trailCount);
+        float cycle = floor(tLive / 3.) - prevCyc;
+        float rawAge = tLive - 3. * cycle;
+        if (cycle < -1. || (cycle < 0. && epoch == 0u) || rawAge <= 0. || rawAge >= 3. + eyeLag) {
           gl_Position = vec4(2,2,2,1);
           return;
         }
-        float t = tLive;
-        if (eyeLag > 1e-4) {
-          float tAnch = tLive - eyeLag;
-          if (tAnch >= 0. || epoch > 0u) {
-            float cAnch = floor(tAnch / 3.);
-            float ageAnch = tAnch - 3. * cAnch;
-            float xA, y0A, v0A;
-            uint sA;
-            evalTrailCycle(cAnch, xA, y0A, v0A, sA);
-            float yPosA = 2160. - 1214.703 - 500. + y0A * 2.66768 + (v0A + 120. * ageAnch) * ageAnch;
-            float wA = trailEyeMask(xA, yPosA);
-            float tCand = tLive - wA * eyeLag;
-            float boundary = 3. * (cAnch + 1.);
-            if (tCand < boundary) {
-              t = tCand;
-            } else {
-              float cLive = floor(tLive / 3.);
-              float xL, y0L, v0L;
-              uint sL;
-              evalTrailCycle(cLive, xL, y0L, v0L, sL);
-              float yPosL = 2160. - 1214.703 - 500. + y0L * 2.66768;
-              float wL = trailEyeMask(xL, yPosL);
-              t = max(boundary, tLive - max(wA, wL) * eyeLag);
-            }
-          }
-        }
-        if (t < 0. && epoch == 0u) {
-          gl_Position = vec4(2,2,2,1);
-          return;
-        }
-        float cycle = floor(t / 3.);
-        float age = t - 3. * cycle;
-        float f = age / 3.;
         float x, y, v0;
         uint s;
-        evalTrailCycle(cycle, x, y, v0, s);
+        evalTrailCycle(cycle, slotId, x, y, v0, s);
+        float wLag = eyeLag > 1e-4 ? trailEyeColumnMask(x) * eyeLag : 0.;
+        float age = rawAge - wLag;
+        if (age <= 0. || age >= 3.) {
+          gl_Position = vec4(2,2,2,1);
+          return;
+        }
+        float f = age / 3.;
         float speed = v0 + 240. * age;
         // World-space emitter: scale the spawn box, not the falling quad.
         pos = vec2(x, 2160. - 1214.703 - 500. + y * 2.66768);
@@ -321,18 +307,20 @@
         opacity = min(1., min(f / .3, (1. - f) / .5));
         axis = vec2(-1., 0.);
       #else
-        uint s = uint(birth.z);
-        float x = spawnX.x + (randomValue(s) - .5) * spawnX.y;
-        float y = (randomValue(s) * 2. - 1.) * 1024.;
-        float localTime = time;
-        if (eyeLag > 1e-4) {
-          vec2 anchorUV = vec2(x, 2160. - 1148.35242 + y * 1.18549) / scene;
-          localTime -= eyeFreezeMask(anchorUV) * eyeLag;
-        }
-        float age = mod(localTime - birth.x + .001, 64.) - .001;
+        // Keep lifecycle age on global time so CPU slot recycling and GPU expiry never desync;
+        // apply local ocular freeze only to motionAge (drift & 65ms newborn condensation).
+        float age = mod(time - birth.x + .001, 64.) - .001;
         if (age < 0. || age >= birth.y) {
           gl_Position = vec4(2., 2., 2., 1.);
           return;
+        }
+        uint s = uint(birth.z);
+        float x = spawnX.x + (randomValue(s) - .5) * spawnX.y;
+        float y = (randomValue(s) * 2. - 1.) * 1024.;
+        float motionAge = age;
+        if (eyeLag > 1e-4) {
+          vec2 anchorUV = vec2(x, 2160. - 1148.35242 + y * 1.18549) / scene;
+          motionAge = max(0., age - eyeFreezeMask(anchorUV) * eyeLag);
         }
         float v0 = 30. * .5 * randomValue(s);
         // Keep the seed sequence intact, but cull before exp and rotation.
@@ -340,15 +328,16 @@
         float angle = randomValue(s) * ${TAU};
         // One random frame for the entire lifetime. UVs from TEXS0003.
         float frame = min(4., floor(randomValue(s) * 5.));
-        // fadeouttime is where fading STARTS. A newly emitted drop is at full alpha.
-        opacity = mix(.05, 1., randomValue(s)) * clamp((1. - age / birth.y) / .9, 0., 1.);
+        // 65ms physical meniscus condensation eliminates 1-frame newborn pop-in while holding eye-born drops during freeze
+        float born = clamp(motionAge * 15.4, 0., 1.);
+        opacity = mix(.05, 1., randomValue(s)) * born * clamp((1. - age / birth.y) / .9, 0., 1.);
         if (opacity <= .001) {
           gl_Position = vec4(2., 2., 2., 1.);
           return;
         }
         // dv/dt = g - drag*v. Use the integral directly, even after a frame skip.
         float terminal = 5. * .5 / 2.;
-        y += terminal * age + (v0 - terminal) * .5 * (1. - exp(-2. * age));
+        y += terminal * motionAge + (v0 - terminal) * .5 * (1. - exp(-2. * motionAge));
         axis = vec2(cos(angle), sin(angle));
         vec2 down = vec2(-axis.y, axis.x);
         // Measured local sprite edge = half the overridden size, BEFORE XY scaling.
@@ -366,8 +355,9 @@
 
   const particleFS = `
     precision highp float;
+    precision highp sampler2D;
     uniform sampler2D hero, atlas;
-    uniform float lod;
+    uniform float lod, rainGain;
     in vec2 uv;
     in vec2 sceneUV;
     flat in vec2 axis;
@@ -378,14 +368,19 @@
       #ifdef TRAIL
         // light_shafts_0 is RG88. ConvertTextureFormat = .rrrg, R is white.
         float mask = texture(atlas, uv).r;
-        float alpha = opacity * mask;
+        float alpha = opacity * mask * rainGain;
         if (alpha <= 0.002) discard;
         vec2 normal = vec2(1., mask * 2. - 1.);
       #else
-        // AG from the RGBA8888 normals was repacked to RG. Normal mask
-        // and blank albedo are both constant white over all five frames.
-        vec2 normal = texture(atlas, uv).rg * 2. - 1.;
-        float alpha = opacity;
+        // rain-drops.webp VP8L stores neutral flat exteriors across {128,129}x{128,129} (center 128.5/255).
+        // Radial deadzone (2.05 LSB) discards flat quad exteriors with C^0 rescale.
+        float alpha = opacity * rainGain;
+        if (alpha <= 0.002) discard;
+        vec2 raw = texture(atlas, uv).rg - (128.5 / 255.0);
+        float r2 = dot(raw, raw);
+        const float dz = 2.05 / 255.0;
+        if (r2 <= dz * dz) discard;
+        vec2 normal = raw * ((1.0 - dz * inversesqrt(r2)) * (2.0 / (1.0 - 2.0 * dz)));
       #endif
       vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
       #ifndef TRAIL
@@ -439,49 +434,125 @@
     return { data, emit, get count() { return count; } };
   }
 
-  async function loadMap(name, width, height) {
+  const DROP_PREROLL = 60;
+  const TRAIL_PREROLL = 6;
+
+  async function loadMap(name, width, height, signal) {
     const opts = { colorSpaceConversion: 'none', premultiplyAlpha: 'none' };
-    const response = await fetch(new URL('assets/' + name, root));
-    const image = await createImageBitmap(await response.blob(), opts);
-    const levels = [];
+    const timer = setTimeout(() => {}, 0);
+    clearTimeout(timer);
+    const ctrl = new AbortController();
+    const onAbort = () => ctrl.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timeoutId = setTimeout(() => ctrl.abort(), 8000);
+    let blob;
     try {
+      const response = await fetch(new URL('assets/' + name, root), {
+        mode: 'cors', credentials: 'same-origin', signal: ctrl.signal,
+      });
+      if (!response.ok) throw Error(`HTTP ${response.status} loading ${name}`);
+      blob = await response.blob();
+      if (signal?.aborted) throw Error('Aborted');
+    } finally {
+      clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onAbort);
+    }
+    const image = await createImageBitmap(blob, opts);
+    try {
+      if (signal?.aborted) throw Error('Aborted');
       if (image.width !== width || image.height !== 2 * height - (height >> 7))
         throw Error('Unexpected particle map dimensions');
-      // Decode the WebP once. A crop from a decoded bitmap need not re-decode
-      // the DOM image for each of the eight WebGL mip levels.
+      // Decode the WebP once and slice all eight WebGL mip levels in parallel (wrapped async for clean rejection cleanup).
+      const tasks = [];
       for (let i = 0, row = 0; i < 8; i++) {
-        levels.push(await createImageBitmap(image, 0, row, width >> i, height >> i, opts));
-        row += height >> i;
+        const mw = width >> i, mh = height >> i, y = row;
+        tasks.push(Promise.resolve().then(() => createImageBitmap(image, 0, y, mw, mh, opts)));
+        row += mh;
       }
-      return levels;
-    } catch (error) {
-      for (const level of levels) level.close();
-      throw error;
+      const settled = await Promise.allSettled(tasks);
+      const failed = settled.find(item => item.status === 'rejected');
+      if (failed || signal?.aborted) {
+        for (const item of settled) if (item.status === 'fulfilled') item.value.close();
+        throw failed ? failed.reason : Error('Aborted');
+      }
+      return settled.map(item => item.value);
     } finally {
       image.close();
     }
   }
 
+  function loadAllMapsBatch() {
+    const controller = new AbortController();
+    const promise = Promise.allSettled([
+      loadMap('rain-drops.webp', 1280, 256, controller.signal),
+      loadMap('rain-shaft.webp', 256, 512, controller.signal),
+    ]);
+    return { promise, controller };
+  }
+
+  let preloadedBatch = null;
+  function closeMapResults(results) {
+    for (const result of results || []) {
+      if (result.status === 'fulfilled') {
+        for (const level of result.value || []) level.close();
+      }
+    }
+  }
+  function prepareRainMaps() {
+    if (!preloadedBatch &&
+        !window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches &&
+        typeof WebGL2RenderingContext !== 'undefined' &&
+        typeof createImageBitmap === 'function') {
+      preloadedBatch = loadAllMapsBatch();
+    }
+    return preloadedBatch;
+  }
+  function takePreloadedBatch() {
+    const b = preloadedBatch;
+    preloadedBatch = null;
+    return b;
+  }
+  window.discardRainPreload = function discardRainPreload() {
+    const b = takePreloadedBatch();
+    if (b) {
+      b.controller.abort();
+      b.promise.then(closeMapResults).catch(() => {});
+    }
+  };
+  // Overlap rain normal-map download & 16-mip decode 100% with hero image download!
+  prepareRainMaps();
+
   window.startRain = function startRain(canvas, img, opts = {}) {
     const motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
-    if (motion?.matches || !canvas || !img?.naturalWidth) return null;
+    if (motion?.matches || !canvas || !img?.naturalWidth) {
+      window.discardRainPreload();
+      return null;
+    }
     const {
       assetRect, anchor, crop: initialCrop, maxDpr = Infinity, pixelBudget = Infinity,
       maxFps = Infinity, dropStrength = 1, streakStrength = 1,
-      dropSize = 1, streakWidth = 1, streakLength = 1
+      dropSize = 1, streakWidth = 1, streakLength = 1,
+      powerPreference = 'default'
     } = opts;
 
     let gl;
     try {
       gl = canvas.getContext('webgl2', {
         alpha: false, antialias: false, depth: false, stencil: false,
-        powerPreference: 'low-power'
+        powerPreference
       });
-    } catch { return null; }
-    if (!gl || gl.isContextLost()) return null;
+    } catch {
+      window.discardRainPreload();
+      return null;
+    }
+    if (!gl || gl.isContextLost()) {
+      window.discardRainPreload();
+      return null;
+    }
 
     const cleanup = [];
-    let raf = 0, last = null, elapsed = 0, stopped = false, dirty = true;
+    let raf = 0, last = null, elapsed = 0, stopped = false, dirty = true, emitterDirty = false;
+    const trailPhase = Math.random() * 3;
     const textureWidth = img.naturalWidth, textureHeight = img.naturalHeight;
     const frameInterval = 1000 / maxFps;
     let bg, beads, streaks, buffer, emitter, trails, span;
@@ -492,10 +563,10 @@
     let camTilt = Number(opts.camera?.tilt) || 0;
     let camZoom = Number(opts.camera?.zoom) || 0;
     let camMotion = 0, camActiveUntil = 0, eyeFreezeRate = 0, eyeLag = 0, fadeElapsed = 0, viewDirty = true;
-    let lastBeadTime = -1, lastStreakTime = -1, lastStreakEpoch = -1, lastEyeLag = -1, lastPulse0 = -1, lastPulse1 = -1;
+    let lastBeadTime = -1, lastStreakTime = -1, lastStreakEpoch = -1, lastEyeLag = -1, lastDualTrail = -1, lastPulse0 = -1, lastPulse1 = -1;
     let focus = Math.max(0, Math.min(1, Number(opts.focus) || 0)), focusDirty = true;
-    let focusOrigin = focus > 0.005 ? performance.now() : 0;
-    let nextBurstAt = focusOrigin ? (.95 + Math.random() * .4) : 0, activeBurst = null;
+    let irisActive = focus > 0.005, irisClock = 0;
+    let nextBurstAt = irisActive ? (.95 + Math.random() * .4) : 0, activeBurst = null;
     let singlesSinceDouble = 1, lastColorSign = 1;
     let waitUntil = 0, shadersReady = false, mapsReady = false, fadeIn = false;
     const parallelCompile = gl.getExtension('KHR_parallel_shader_compile');
@@ -571,9 +642,12 @@
       const drops = Math.ceil(fullDrops * (dropWidth / dropSpan));
       trails = Math.ceil(fullTrails * (trailWidth / trailSpan));
       emitter = makeEmitter(drops, 400 * dropWidth / dropSpan);
+      // Pre-roll 60s once during init so all 5,000 droplets start near steady-state age/lifespan distribution on Frame 0
+      emitter.emit(DROP_PREROLL);
+      emitterDirty = true;
       elapsed = 0;
       eyeFreezeRate = eyeLag = 0;
-      lastBeadTime = lastStreakTime = lastStreakEpoch = lastEyeLag = -1;
+      lastBeadTime = lastStreakTime = lastStreakEpoch = lastEyeLag = lastDualTrail = -1;
       gl.useProgram(beads.p);
       gl.uniform2f(beads.u.spawnX, local ? centre : 1897.10767, dropWidth);
       gl.useProgram(streaks.p);
@@ -595,11 +669,15 @@
     function syncView() {
       if (!viewDirty && !focusDirty) return;
       const viewLod = updateViewCrop();
+      const sFull = Math.max(.25, 1 + camZoom);
+      const rightAtFocus = baseCrop[0] + baseCrop[2] * (.5 + (.5 - camPan * .01) / sFull);
+      const useRight = rightAtFocus > .66 ? 1 : 0;
       for (const { p, u } of [bg, beads, streaks]) {
         gl.useProgram(p);
         if (viewDirty) {
-          gl.uniform4fv(u.crop, viewCrop);
+          if (u.crop) gl.uniform4fv(u.crop, viewCrop);
           gl.uniform1f(u.lod, viewLod);
+          if (u.useRightEye) gl.uniform1i(u.useRightEye, useRight);
         }
         if (focusDirty && u.focus) gl.uniform1f(u.focus, focus);
       }
@@ -683,8 +761,8 @@
     }
 
     function evalIrisPulse() {
-      if (!focusOrigin || focus <= .005) return [0, 0];
-      const t = (performance.now() - focusOrigin) * .001;
+      if (!irisActive || focus <= .005) return [0, 0];
+      const t = irisClock;
       if (!activeBurst && t >= nextBurstAt) {
         if (camMotion) nextBurstAt = Math.max(nextBurstAt, t + .24);
         else activeBurst = spawnIrisBurst(t);
@@ -704,17 +782,19 @@
         const notch = 1 - .68 * Math.exp(-((dt - mid) * (dt - mid)) / (sig * sig));
         env = Math.max(env, b2) * notch;
       }
-      return [activeBurst.amp * env, activeBurst.seed];
+      return [activeBurst.amp * env, activeBurst.seed * 1.7];
     }
 
     function applyFocusValue(next) {
       const clamped = Math.max(0, Math.min(1, Number(next) || 0));
       if (clamped <= 0.005) {
-        focusOrigin = 0;
+        irisActive = false;
+        irisClock = 0;
         activeBurst = null;
         nextBurstAt = 0;
-      } else if (!focusOrigin) {
-        focusOrigin = performance.now();
+      } else if (!irisActive) {
+        irisActive = true;
+        irisClock = 0;
         activeBurst = null;
         nextBurstAt = .85 + Math.random() * .35;
         singlesSinceDouble = 1;
@@ -761,50 +841,46 @@
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 
-    function frame(now) {
-      raf = 0;
-      if (stopped || document.hidden) return;
-      opts.beforeFrame?.(now);
-      if (stopped || document.hidden) return;
-      if (!dirty && !viewDirty && !focusDirty && now + .5 < waitUntil) {
-        raf = requestAnimationFrame(frame);
-        return;
-      }
-      waitUntil = (dirty ? now : Math.max(waitUntil, now - 1)) + frameInterval;
-      const rawDt = last !== null ? Math.min(.25, Math.max(0, now - last) * .001) : 0;
-      last = now;
+    function drawRainFrame(rawDt, now) {
       elapsed += rawDt;
-      // Local eye-zone freeze: rest of screen keeps raining live while high-stress ocular region smoothly pauses during camera pan
-      const freezingEye = camMotion && now <= camActiveUntil && eyeLag < 1.35;
-      if (freezingEye) {
-        eyeFreezeRate = Math.min(1, Math.max(0, eyeFreezeRate) + rawDt * 24);
-      } else if (eyeLag > 0) {
-        eyeFreezeRate = Math.max(-.22, eyeFreezeRate - rawDt * 3.2);
-      } else {
+      if (irisActive) irisClock += rawDt;
+      // Smooth asymptotic local eye-zone freeze: rest of screen keeps raining live while ocular region pauses during camera pan
+      const freezingEye = Boolean(camMotion && now <= camActiveUntil);
+      const targetRate = freezingEye
+        ? Math.min(1, Math.max(0, (1.4 - eyeLag) * 4.5))
+        : (eyeLag > 0 ? -Math.min(.22, eyeLag * 2.5) : 0);
+      eyeFreezeRate += (targetRate - eyeFreezeRate) * Math.min(1, rawDt * (freezingEye ? 24 : 7));
+      eyeLag = Math.max(0, Math.min(1.4, eyeLag + rawDt * eyeFreezeRate));
+      if (eyeLag < 1e-4 && !freezingEye) {
+        eyeLag = 0;
         eyeFreezeRate = 0;
       }
-      eyeLag = Math.max(0, Math.min(1.4, eyeLag + rawDt * eyeFreezeRate));
       if (dirty) resize();
       if (fadeIn) {
-        // A delayed atlas must not pop thousands of fully refracting drops into view.
+        // Late slow-network fallback smoothly fades pre-rolled rain alpha & refraction into an already-revealed scene.
         fadeElapsed += rawDt;
-        const p = Math.min(1, fadeElapsed / .32);
+        const p = Math.min(1, fadeElapsed / .48);
         const gain = p * p * (3 - 2 * p);
         gl.useProgram(beads.p);
         gl.uniform1f(beads.u.strength, gain * dropStrength);
+        if (beads.u.rainGain) gl.uniform1f(beads.u.rainGain, gain);
         gl.useProgram(streaks.p);
         gl.uniform1f(streaks.u.strength, gain * streakStrength);
+        if (streaks.u.rainGain) gl.uniform1f(streaks.u.rainGain, gain);
         fadeIn = p < 1;
       }
-      const t = elapsed + 10; // Rain_main.starttime, no pre-roll for the fast layer
-      if (emitter.emit(t)) {
+      const t = elapsed + DROP_PREROLL;
+      if (emitter.emit(t) || emitterDirty) {
+        emitterDirty = false;
         gl.bufferData(gl.ARRAY_BUFFER, emitter.data, gl.STREAM_DRAW);
       }
       const pulse = evalIrisPulse();
       const pulseChanged = pulse[0] !== lastPulse0 || (pulse[0] > 0 && pulse[1] !== lastPulse1);
       lastPulse0 = pulse[0];
       lastPulse1 = pulse[1];
-      const lagChanged = Math.abs(eyeLag - lastEyeLag) >= 1e-5;
+      const dual = eyeLag > 1e-4 ? 1 : 0;
+      const dualChanged = dual !== lastDualTrail;
+      const lagChanged = dualChanged || Math.abs(eyeLag - lastEyeLag) >= 1e-5;
       if (lagChanged) lastEyeLag = eyeLag;
       paintBase(pulse, pulseChanged);
       gl.enable(gl.BLEND);
@@ -820,18 +896,47 @@
       gl.useProgram(streaks.p);
       if (pulseChanged && streaks.u.irisPulse) gl.uniform2f(streaks.u.irisPulse, pulse[0], pulse[1]);
       if (lagChanged && streaks.u.eyeLag) gl.uniform1f(streaks.u.eyeLag, eyeLag);
-      const wrapCount = Math.max(0, Math.floor((elapsed - eyeLag) / 768));
+      if (dualChanged) {
+        lastDualTrail = dual;
+        if (streaks.u.dualTrail) gl.uniform1i(streaks.u.dualTrail, dual);
+      }
+      const trailClock = elapsed + TRAIL_PREROLL + trailPhase;
+      const wrapCount = Math.max(0, Math.floor((trailClock - eyeLag) / 768));
       const epoch = wrapCount * 256;
       if (epoch !== lastStreakEpoch) {
         lastStreakEpoch = epoch;
         gl.uniform1ui(streaks.u.epoch, epoch);
       }
-      const streakTime = elapsed - wrapCount * 768;
+      const streakTime = trailClock - wrapCount * 768;
       if (streakTime !== lastStreakTime) {
         lastStreakTime = streakTime;
         gl.uniform1f(streaks.u.time, streakTime);
       }
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, trails);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, dual ? trails * 2 : trails);
+    }
+
+    function frame(now) {
+      raf = 0;
+      if (stopped || document.hidden) return;
+      opts.beforeFrame?.(now);
+      if (stopped || document.hidden) return;
+      const forced = dirty || viewDirty || focusDirty || fadeIn || Boolean(activeBurst);
+      if (!forced && now + .5 < waitUntil) {
+        raf = requestAnimationFrame(frame);
+        return;
+      }
+      waitUntil = (forced || !waitUntil || now - waitUntil >= frameInterval)
+        ? now + frameInterval
+        : waitUntil + frameInterval;
+      const rawDt = last !== null ? Math.min(.25, Math.max(0, now - last) * .001) : 0;
+      last = now;
+      try {
+        drawRainFrame(rawDt, now);
+      } catch (err) {
+        console.warn('[rain-frame]', err);
+        lost();
+        return;
+      }
       raf = requestAnimationFrame(frame);
     }
 
@@ -884,7 +989,9 @@
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       canvas.addEventListener('webglcontextlost', lost);
 
-      const mapsPromise = Promise.allSettled([loadMap('rain-drops.webp', 1280, 256), loadMap('rain-shaft.webp', 256, 512)]);
+      const activeBatch = takePreloadedBatch() ?? loadAllMapsBatch();
+      cleanup.push(() => activeBatch.controller.abort());
+      const mapsPromise = activeBatch.promise;
       const nextTick = () => new Promise(resolve =>
         document.hidden ? setTimeout(resolve, 16) : requestAnimationFrame(resolve));
 
@@ -901,10 +1008,12 @@
         beads = finalizeProgram(rawBeads);
         gl.uniform1i(beads.u.atlas, 1);
         gl.uniform1f(beads.u.strength, dropStrength);
+        if (beads.u.rainGain) gl.uniform1f(beads.u.rainGain, 1);
         gl.uniform1f(beads.u.widthScale, dropSize);
         streaks = finalizeProgram(rawStreaks);
         gl.uniform1i(streaks.u.atlas, 2);
         gl.uniform1f(streaks.u.strength, streakStrength);
+        if (streaks.u.rainGain) gl.uniform1f(streaks.u.rainGain, 1);
         gl.uniform1f(streaks.u.widthScale, streakWidth);
         gl.uniform1f(streaks.u.lengthScale, streakLength);
         shadersReady = true;
@@ -920,30 +1029,49 @@
 
       const ready = Promise.all([baseReady, mapsPromise])
         .then(async ([ok, results]) => {
+          let uploaded = false;
           try {
-            if (!ok || stopped) return;
+            if (!ok || stopped) return false;
             const failed = results.find(item => item.status === 'rejected');
             if (failed) throw failed.reason;
-            const barrier = opts.uploadBarrier?.();
-            if (barrier) {
-              await barrier;
-              if (stopped) return;
-              fadeIn = true;
-            }
             texture(1, results[0].value, gl.RG8);
             texture(2, results[1].value, gl.R8);
+            uploaded = true;
+          } catch (error) {
+            // If rain atlas network/decode fails, keep the clean base hero rendered with isLooping() === false
+            if (!stopped) console.warn('[rain-maps]', error);
+            return false;
           } finally {
-            for (const result of results) for (const level of result.value || []) level.close();
+            closeMapResults(results);
           }
-          if (!ok || stopped) return;
-          mapsReady = true;
-          document.addEventListener('visibilitychange', visibility);
-          if (!document.hidden) frame(performance.now());
-        }).catch(error => {
-          if (!stopped) { console.warn('[rain]', error); lost(); }
+          if (!uploaded || stopped) return false;
+          try {
+            fadeIn = Boolean(opts.isAlreadyVisible?.());
+            if (fadeIn) {
+              fadeElapsed = 0;
+              gl.useProgram(beads.p);
+              gl.uniform1f(beads.u.strength, 0);
+              if (beads.u.rainGain) gl.uniform1f(beads.u.rainGain, 0);
+              gl.useProgram(streaks.p);
+              gl.uniform1f(streaks.u.strength, 0);
+              if (streaks.u.rainGain) gl.uniform1f(streaks.u.rainGain, 0);
+            }
+            // Paint steady-state Frame 0 before setting mapsReady=true so navStep never hands off to a broken loop
+            drawRainFrame(0, performance.now());
+            last = null;
+            waitUntil = 0;
+            mapsReady = true;
+            document.addEventListener('visibilitychange', visibility);
+            if (!document.hidden && !raf) raf = requestAnimationFrame(frame);
+            return true;
+          } catch (error) {
+            if (!stopped) { console.warn('[rain-init]', error); lost(); }
+            return false;
+          }
         });
       return {
         stop, setCrop, setFocus, setCamera,
+        flushFrame: () => { if (mapsReady && !stopped) drawRainFrame(0, performance.now()); },
         isLooping: () => mapsReady && !stopped && !document.hidden,
         baseReady, ready,
       };

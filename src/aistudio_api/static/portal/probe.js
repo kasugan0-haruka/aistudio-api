@@ -28,9 +28,23 @@
     }
   }
 
-  // 并发任务只共享一个空闲队列。一帧最多放行一片，超时也不能穿过动画门控。
+  // 并发任务只共享一个空闲队列。一帧最多放行一片，超时也不能穿过动画门控；后台标签页用可见性事件唤醒避免 80ms 空轮询。
   const pending = [];
+  let waitingVisible = false;
+  function onVisibleResume() {
+    if (document.hidden) return;
+    waitingVisible = false;
+    document.removeEventListener('visibilitychange', onVisibleResume);
+    if (pending.length) scheduleSlice();
+  }
   function scheduleSlice() {
+    if (document.hidden) {
+      if (!waitingVisible) {
+        waitingVisible = true;
+        document.addEventListener('visibilitychange', onVisibleResume);
+      }
+      return;
+    }
     if (paused()) {
       setTimeout(scheduleSlice, 80);
       return;
@@ -393,7 +407,38 @@
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       const pixels = new Uint8Array(16 * 16 * 4);
-      gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      const isWebGL2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
+      if (isWebGL2 && typeof gl.fenceSync === 'function') {
+        const pbo = gl.createBuffer();
+        if (!pbo) return {};
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+        gl.bufferData(gl.PIXEL_PACK_BUFFER, pixels.byteLength, gl.STREAM_READ);
+        gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.flush();
+        let completed = false;
+        try {
+          if (sync) {
+            const deadline = performance.now() + 500;
+            while (performance.now() < deadline && !gl.isContextLost()) {
+              if (gl.getSyncParameter(sync, gl.SYNC_STATUS) === gl.SIGNALED) {
+                completed = true;
+                break;
+              }
+              await wait(12);
+            }
+          }
+          if (!completed || gl.isContextLost()) return {};
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+          gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, pixels);
+        } finally {
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+          if (sync) gl.deleteSync(sync);
+          gl.deleteBuffer(pbo);
+        }
+      } else {
+        gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      }
       const webglHash = await sha256Short(pixels);
 
       return {
@@ -616,7 +661,7 @@
   // WebRTC 首次创建 RTCPeerConnection 会同步等待媒体编码器工厂初始化（冷启动可达 400ms+）。
   // 借 mediaCapabilities.encodingInfo(webrtc) 与 VideoEncoder 在后台线程异步预热全套常用编码器（HTTP/HTTPS 均生效）。
   async function prepareCodecs() {
-    const tasks = [];
+    const runners = [];
     if (navigator.mediaCapabilities?.encodingInfo) {
       for (const contentType of [
         'video/webm; codecs="vp8"',
@@ -625,7 +670,7 @@
         'video/mp4; codecs="hvc1.1.6.L93.B0"',
         'video/webm; codecs="av01.0.04M.08"',
       ]) {
-        tasks.push(navigator.mediaCapabilities.encodingInfo({
+        runners.push(() => navigator.mediaCapabilities.encodingInfo({
           type: 'webrtc',
           video: { contentType, width: 1280, height: 720, bitrate: 2500000, framerate: 30 },
         }).catch(() => {}));
@@ -633,15 +678,21 @@
     }
     if (window.VideoEncoder?.isConfigSupported) {
       for (const codec of ['vp8', 'vp09.00.10.08', 'avc1.42E01E', 'hvc1.1.6.L93.B0', 'av01.0.04M.08']) {
-        tasks.push(VideoEncoder.isConfigSupported({
+        runners.push(() => VideoEncoder.isConfigSupported({
           codec, width: 1280, height: 720, bitrate: 2500000,
           framerate: 30, hardwareAcceleration: 'prefer-hardware',
         }).catch(() => {}));
       }
     }
-    if (!tasks.length) return;
+    if (!runners.length) return;
     try {
-      await Promise.race([Promise.all(tasks), wait(1500)]);
+      for (let i = 0; i < runners.length; i += 2) {
+        await idle();
+        await Promise.race([
+          Promise.all(runners.slice(i, i + 2).map(fn => fn())),
+          wait(600),
+        ]);
+      }
     } catch {}
   }
 
