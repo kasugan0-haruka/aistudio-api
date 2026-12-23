@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import time
 import unicodedata
 from typing import Annotated, Literal
@@ -22,14 +21,65 @@ CLAIM_QUOTA_LIMIT = 10
 CLAIM_WINDOW_SECONDS = 600
 FAST_FULL_SECONDS = 60.0
 ClaimWindow = Literal["quota_day", "24h", "7d", "all"]
+_FORBIDDEN_MODEL_CHARS = frozenset("*?[]\\#%\"'`<>")
+_FIELD_LABELS = {
+    "name": "名称/署名",
+    "model_id": "对外模型 ID",
+    "target_model": "上游模型 ID",
+    "base_url": "Base URL",
+    "api_key": "上游 API Key",
+    "public_pool_credit": "投放公共池次数",
+    "public_pool_expires_at": "公共池到期时间",
+    "public_note": "公开寄语",
+    "expires_at": "到期时间",
+    "model": "模型",
+    "amount": "次数",
+    "content": "寄语内容",
+    "code": "口令码",
+}
+
+
+def format_validation_errors(errors) -> str:
+    parts: list[str] = []
+    for err in errors:
+        msg = (
+            str(err.get("msg") or "参数格式有误")
+            .removeprefix("Value error, ")
+            .removeprefix("Assertion failed, ")
+        )
+        loc = err.get("loc") or ()
+        field = next(
+            (
+                str(item)
+                for item in reversed(loc)
+                if isinstance(item, str) and item not in {"body", "query", "path"}
+            ),
+            "",
+        )
+        label = _FIELD_LABELS.get(field, "")
+        text = f"{label}：{msg}" if label and not msg.startswith(label) else msg
+        if text not in parts:
+            parts.append(text)
+    return "；".join(parts)
 
 
 def _model(raw: str) -> str:
-    name = model_discovery.canonical_model_id(enforcer.base_model_id(raw)).lower()
-    if not re.fullmatch(
-        r"(?:[a-z0-9][a-z0-9._-]{0,31}/)?[a-z0-9][a-z0-9._-]{0,126}", name
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("请填写或选择模型 ID")
+    name = model_discovery.canonical_model_id(enforcer.base_model_id(cleaned)).lower()
+    if not name or len(name) > 160:
+        raise ValueError("模型 ID 长度需在 1 至 160 个字符之间")
+    if any(
+        ch.isspace()
+        or ch in _FORBIDDEN_MODEL_CHARS
+        or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        for ch in name
     ):
-        raise ValueError("请选择单个基础模型")
+        raise ValueError("模型 ID 不能包含空格或 * ? [ ] 等通配特殊字符")
+    parts = name.split("/")
+    if any(not seg or not any(ch.isalnum() for ch in seg) for seg in parts):
+        raise ValueError("模型 ID 格式无效（斜杠分段不能为空或纯标点）")
     return name
 
 

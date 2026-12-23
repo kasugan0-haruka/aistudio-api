@@ -65,7 +65,7 @@ class SlotConfig(BaseModel):
     model_id: public_pool.Model
     target_model: str = ""
     base_url: str
-    api_key: str = Field(min_length=1, pattern=r"^[!-~]+$", repr=False)
+    api_key: str = Field(min_length=1, repr=False)
     outbound_mode: Literal["direct", "proxy"] = "direct"
     rpm_limit: issuance.Amount = 0
     max_concurrency: issuance.Amount = 0
@@ -75,6 +75,13 @@ class SlotConfig(BaseModel):
     used_tokens: Budget = 0
     expires_at: issuance.OptionalTimestamp = None
     enabled: bool = True
+
+    @field_validator("api_key")
+    @classmethod
+    def check_api_key(cls, value: str) -> str:
+        if not re.fullmatch(r"[!-~]+", value):
+            raise ValueError("密钥不能包含空格、换行或非 ASCII 字符")
+        return value
 
     @field_validator("model_id")
     @classmethod
@@ -226,7 +233,9 @@ def update(slot_id: str, changes: Slot) -> Slot:
         try:
             config = SlotConfig.model_validate({**values, **changes})
         except ValidationError as exc:
-            raise HTTPException(400, "，".join(e["msg"] for e in exc.errors())) from exc
+            raise HTTPException(
+                400, public_pool.format_validation_errors(exc.errors())
+            ) from exc
         fields = config.model_dump(include=set(changes))
         if clear:
             fields.update(tripped_at=None, tripped_reason="")

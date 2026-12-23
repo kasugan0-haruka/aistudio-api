@@ -11,6 +11,7 @@ const { state, settle } = useConfirm()
     :model-value="state.open"
     :title="state.title"
     max-width="sm"
+    z-index-class="z-[100]"
     @update:model-value="!$event && settle(false)"
     @close="settle(false)"
   >

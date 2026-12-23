@@ -30,7 +30,7 @@ from aistudio_api.application.openai_compat import (
     openai_error,
 )
 from aistudio_api.config import settings
-from aistudio_api.distribution import call_journal, ge_channel
+from aistudio_api.distribution import call_journal, ge_channel, public_pool
 from aistudio_api.distribution.lottery import lottery_scheduler_loop
 from aistudio_api.distribution.store import distribution_store
 from aistudio_api.infrastructure.account import account_store as account_store_mod
@@ -229,8 +229,8 @@ async def validation_exception_handler(
     _request: Request, exc: RequestValidationError
 ) -> JSONResponse:
     code, msg, status_str = 400, str(exc), "INVALID_ARGUMENT"
-    if _request.url.path.startswith(("/api/distribution/", "/claim/redeem")):
-        msg = "，".join(str(error["msg"]) for error in exc.errors())
+    if _request.url.path.startswith(("/api/distribution/", "/claim/")):
+        msg = public_pool.format_validation_errors(exc.errors())
     logger.warning(
         "请求参数校验失败: path=%s, error=%s", safe_log_path(_request.url.path), msg
     )

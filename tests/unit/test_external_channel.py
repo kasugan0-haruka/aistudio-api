@@ -130,13 +130,47 @@ def test_url(base, expected):
         "GEMMA-3",
         "*",
         "ark/a?",
-        "a/b/c",
-        "a" * 33 + "/model",
+        "ark/[bad]",
+        "ark//bad",
+        "/ark/bad",
+        "ark/bad/",
+        "ark/../bad",
+        "ark/has space",
+        "a" * 161,
     ],
 )
 def test_invalid_model(model):
     with pytest.raises(ValidationError):
         create(model_id=model)
+
+
+@pytest.mark.parametrize(
+    ("raw_model", "canonical"),
+    [
+        ("Pro/deepseek-ai/DeepSeek-V3", "pro/deepseek-ai/deepseek-v3"),
+        (
+            "openrouter/deepseek/deepseek-r1:free",
+            "openrouter/deepseek/deepseek-r1:free",
+        ),
+        (
+            "accounts/fireworks/models/deepseek-v3",
+            "accounts/fireworks/models/deepseek-v3",
+        ),
+        ("群友捐赠/豆包-2.0（公益）", "群友捐赠/豆包-2.0（公益）"),
+    ],
+)
+async def test_multi_slash_tag_and_cjk_external_model_ids(api, raw_model, canonical):
+    res = await api.post(
+        BASE,
+        json=CONFIG | {"model_id": raw_model, "public_pool_credit": 3},
+    )
+    assert res.status_code == 200, res.text
+    slot = res.json()
+    assert slot["model_id"] == canonical
+    bad = await api.post(BASE, json=CONFIG | {"model_id": "ark/bad?"})
+    assert bad.status_code == 400
+    err_msg = bad.json()["error"]["message"]
+    assert "Value error" not in err_msg and "对外模型 ID" in err_msg
 
 
 async def test_admin_crud_probe_catalog_and_redaction(api, upstream, player):

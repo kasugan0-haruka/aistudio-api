@@ -1,16 +1,22 @@
 <script setup lang="ts">
-import { watch, onMounted, onUnmounted } from 'vue'
+import { watch, onMounted, onUnmounted, ref } from 'vue'
 import { X } from 'lucide-vue-next'
 
 interface Props {
   modelValue: boolean
   title?: string
   maxWidth?: 'sm' | 'md' | 'lg' | 'xl' | '2xl'
+  closeOnBackdrop?: boolean
+  closeOnEsc?: boolean
+  zIndexClass?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
   title: '',
   maxWidth: 'md',
+  closeOnBackdrop: false,
+  closeOnEsc: true,
+  zIndexClass: 'z-50',
 })
 
 const emit = defineEmits<{
@@ -18,13 +24,27 @@ const emit = defineEmits<{
   close: []
 }>()
 
+const mouseDownOnBackdrop = ref(false)
+
 function closeModal() {
   emit('update:modelValue', false)
   emit('close')
 }
 
+function handleBackdropMouseDown(e: MouseEvent) {
+  mouseDownOnBackdrop.value = e.target === e.currentTarget
+}
+
+function handleBackdropClick(e: MouseEvent) {
+  const validBackdropClick = mouseDownOnBackdrop.value && e.target === e.currentTarget
+  mouseDownOnBackdrop.value = false
+  if (props.closeOnBackdrop && validBackdropClick) {
+    closeModal()
+  }
+}
+
 function handleKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.modelValue) {
+  if (e.key === 'Escape' && props.modelValue && props.closeOnEsc) {
     closeModal()
   }
 }
@@ -35,6 +55,9 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
+  if (props.modelValue) {
+    document.body.style.overflow = ''
+  }
 })
 
 watch(
@@ -69,8 +92,10 @@ const widthClasses: Record<string, string> = {
     >
       <div
         v-if="modelValue"
-        class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/50 backdrop-blur-sm overflow-y-auto"
-        @click.self="closeModal"
+        class="fixed inset-0 flex items-center justify-center p-4 bg-gray-900/50 backdrop-blur-sm overflow-y-auto"
+        :class="zIndexClass"
+        @mousedown="handleBackdropMouseDown"
+        @click="handleBackdropClick"
       >
         <Transition
           enter-active-class="transition duration-200 ease-out"
@@ -94,7 +119,8 @@ const widthClasses: Record<string, string> = {
               </h3>
               <button
                 type="button"
-                class="text-gray-400 hover:text-gray-600 p-1 rounded-lg hover:bg-gray-100 transition-colors"
+                class="text-gray-400 hover:text-gray-600 p-1 rounded-lg hover:bg-gray-100 transition-colors cursor-pointer"
+                aria-label="关闭弹窗"
                 @click="closeModal"
               >
                 <X class="w-5 h-5" />
