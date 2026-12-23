@@ -6,7 +6,7 @@
 <title>Kasugano · 公益站</title>
 <link rel="preload" href="/claim/assets/fonts/marcellus.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/claim/assets/fonts/alimama-fangyuan-nav.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/claim/rain.js?v=37" as="script">
+<link rel="preload" href="/claim/rain.js?v=39" as="script">
 <link rel="preload" href="/claim/assets/rain-drops.webp" as="fetch" type="image/webp" crossorigin media="(prefers-reduced-motion: no-preference)">
 <link rel="preload" href="/claim/assets/rain-shaft.webp" as="fetch" type="image/webp" crossorigin media="(prefers-reduced-motion: no-preference)">
 <style>
@@ -908,35 +908,45 @@ body[data-dragging], body[data-dragging] * {
   :where(.screens, .screens *, .dock-track, .dock-track *) { touch-action: pinch-zoom; }
   :where(.qp-grants, .qp-grants *, .public-scroll, .public-scroll *, .draw-detail, .draw-detail *) { touch-action: pan-y pinch-zoom; }
   :where(.rp-input, .rp-btn, .public-panel button, .public-form :is(input, select)) { touch-action: manipulation; }
+  .hero-shade {
+    background: linear-gradient(0deg, rgb(5 6 15 / .72) 0%, rgb(5 6 15 / .42) 25%, rgb(5 6 15 / .12) 42%, transparent 56%);
+  }
+  .cp-label, .cp-value, .cp-state, .rp-msg { -webkit-text-stroke: 0; }
+  .wordmark, .copy-panel, .redeem-panel, .public-panel, .quota-panel, .draw-card, .note-card,
+  .cp-label, .cp-value, .cp-state, .rp-msg, .rp-input, .rp-btn, .tab, .tab > [aria-hidden] {
+    text-shadow: 0 1px 2px rgb(4 4 14 / .66);
+  }
+  .line-bar > i, .dock-pill { box-shadow: none; }
+  .pool-list > li:not([data-active]), .note-track > li:not([data-active]) { visibility: hidden; }
+  .pool-list > li[data-active], .note-track > li[data-active] { visibility: inherit; will-change: transform, opacity; }
+  .draw-card[data-offscreen], .note-card[data-offscreen] { opacity: 1 !important; }
   :is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .draw-detail, .quota-panel)::before {
     content: none;
   }
   :is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .quota-panel) {
-    --mob-rim: .19;
+    --mob-rim: .2;
+    --lg-fill: rgb(10 12 28 / .24);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background:
-      radial-gradient(var(--lg-spot) at var(--mx) var(--my), rgb(255 255 255 / .07), transparent 74%),
-      linear-gradient(165deg, rgb(255 255 255 / .085) 0%, rgb(255 255 255 / .02) 48%, rgb(175 205 255 / .045) 100%),
-      var(--lg-tint);
+    background: linear-gradient(165deg, rgb(34 40 68 / .34) 0%, var(--lg-fill) 54%, rgb(14 18 38 / .3) 100%);
     box-shadow:
-      inset 0 0 0 .85px rgb(255 255 255 / var(--mob-rim)),
-      inset 0 .7px 0 rgb(255 255 255 / .36),
-      inset 0 -.55px 0 rgb(195 220 255 / .14),
-      0 4px 12px -4px rgb(4 4 14 / .34);
+      inset 0 0 0 1px rgb(255 255 255 / var(--mob-rim)),
+      inset 0 1px 0 rgb(255 255 255 / .34);
   }
-  .dock-track { --lg-tint: rgb(10 12 28 / .22); }
-  .copy-panel { --lg-tint: rgb(8 10 24 / .18); }
+  .copy-panel { --lg-fill: rgb(8 10 24 / .22); }
+  .dock-track { --lg-fill: rgb(10 12 28 / .28); }
+  .redeem-panel { --lg-fill: rgb(9 11 26 / .28); }
+  .quota-panel, .public-panel { --lg-fill: rgb(9 11 26 / .3); }
+  .note-card { --lg-fill: rgb(9 11 26 / .34); }
   .draw-detail {
     backdrop-filter: blur(8px) saturate(1.1);
     -webkit-backdrop-filter: blur(8px) saturate(1.1);
     box-shadow:
-      inset 0 0 0 .85px rgb(255 255 255 / .22),
-      inset 0 .7px 0 rgb(255 255 255 / .36),
-      0 10px 24px -8px rgb(4 4 14 / .5);
+      inset 0 0 0 1px rgb(255 255 255 / .22),
+      inset 0 1px 0 rgb(255 255 255 / .36);
   }
   :is(.draw-card[data-focal], .copy-panel[data-copied], .redeem-panel:focus-within, .public-panel:focus-within, .redeem-panel[data-ok], .redeem-panel[data-err], .dock-track:active, .copy-panel:active, .draw-card:active) {
-    --mob-rim: .34;
+    --mob-rim: .36;
   }
 }
 @media (prefers-reduced-motion: no-preference) and (max-width: 1024px),
@@ -944,6 +954,7 @@ body[data-dragging], body[data-dragging] * {
        (prefers-reduced-motion: no-preference) and (hover: none) {
   .ready .hero-inner { animation-name: hero-in-lite; }
   .ready .wordmark span { animation-name: mark-in-lite; }
+  .ready .draw-stage.is-entering:not(.taken) .note-card { animation: none; }
   :is(.wordmark, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .quota-panel) { will-change: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -957,7 +968,7 @@ body[data-dragging], body[data-dragging] * {
 <div class="hero" aria-hidden="true">
   <div class="hero-inner">
     <picture>
-      <source media="(max-aspect-ratio: 2/3)" type="image/webp" srcset="/claim/assets/hero-portrait.webp">
+      <source media="(max-aspect-ratio: 4/5)" type="image/webp" srcset="/claim/assets/hero-portrait.webp">
       <source media="(max-width: 1024px)" type="image/webp" srcset="/claim/assets/hero-wide.webp">
       <img class="layer" src="/claim/assets/hero-4k.jpg" alt="" draggable="false" fetchpriority="high" decoding="async">
     </picture>
@@ -1079,15 +1090,16 @@ body[data-dragging], body[data-dragging] * {
 </nav>
 
 
-<script src="/claim/rain.js?v=37"></script>
-<script defer fetchpriority="low" src="/claim/probe.js?v=5"></script>
+<script src="/claim/rain.js?v=39"></script>
+<script defer fetchpriority="low" src="/claim/probe.js?v=7"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const fineHover = matchMedia('(hover: hover) and (pointer: fine)');
-const mobileQuery = matchMedia('(max-width: 1024px), (pointer: coarse), (hover: none)');
+const mobileComposite = matchMedia('(max-width: 1024px), (pointer: coarse), (hover: none)');
+const portraitMedia = matchMedia('(max-aspect-ratio: 4/5)');
 const mobileUA = Boolean(navigator.userAgentData?.mobile) || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-const isMobileDevice = () => mobileQuery.matches || mobileUA;
+const isMobileDevice = () => mobileComposite.matches || mobileUA;
 
 let appStatus = {
   oauth_configured: true,
@@ -2743,10 +2755,19 @@ const noteRail = (() => {
     slot.active = active;
     slot.li.toggleAttribute('data-active', active);
     slot.card.toggleAttribute('data-offscreen', !active);
+    if (!active) {
+      slot.li.style.removeProperty('transform');
+      slot.li.style.removeProperty('opacity');
+      slot.card.style.removeProperty('opacity');
+      slot.transform = '';
+      slot.opacity = -1;
+    }
   }
 
   function paint() {
     const still = reduceMotion.matches;
+    const compositeLi = mobileComposite.matches;
+    const q = compositeLi ? 50 : 1000;
     const first = Math.floor(pos / stride) - slots.length / 2 + 1;
     for (let i = first; i < first + slots.length; i++) {
       const slot = slots[(i % slots.length + slots.length) % slots.length];
@@ -2763,11 +2784,21 @@ const noteRail = (() => {
         setText(slot.by, entry.author + tag);
         setText(slot.text, entry.content);
       }
-      slot.li.style.transform = `translate3d(${x}px, 0, 0) scale(${scale})`;
-      const opacity = Math.round(alpha * edgeFade(x, halfVw) * 1000) / 1000;
+      const transform = `translate3d(${x.toFixed(2)}px,0,0) scale(${scale.toFixed(4)})`;
+      if (slot.transform !== transform) {
+        slot.transform = transform;
+        slot.li.style.transform = transform;
+      }
+      const opacity = Math.round(clamp01(alpha * edgeFade(x, halfVw)) * q) / q;
       if (slot.opacity !== opacity) {
         slot.opacity = opacity;
-        slot.card.style.opacity = opacity;
+        if (compositeLi) {
+          if (slot.card.style.opacity) slot.card.style.removeProperty('opacity');
+          slot.li.style.opacity = opacity;
+        } else {
+          if (slot.li.style.opacity) slot.li.style.removeProperty('opacity');
+          slot.card.style.opacity = opacity;
+        }
       }
     }
   }
@@ -2779,10 +2810,17 @@ const noteRail = (() => {
       return;
     }
     lastNoteNow = now;
+    if (mobileComposite.matches && (gesture || navFrame || poolWheel.isMoving())) {
+      last = 0;
+      schedule();
+      return;
+    }
     const dt = last ? Math.min(.12, Math.max(0, (now - last) / 1000)) : 0;
     last = now;
-    pos += .22 * dt;
-    paint();
+    if (dt > 0) {
+      pos += .22 * dt;
+      paint();
+    }
     schedule();
   }
 
@@ -2810,14 +2848,23 @@ const noteRail = (() => {
     sync();
   });
   new ResizeObserver(() => { if (!rail.hidden && slots.length) measure(); }).observe(rail);
+  mobileComposite.addEventListener('change', () => {
+    for (const slot of slots) {
+      slot.li.style.removeProperty('opacity');
+      slot.card.style.removeProperty('opacity');
+      slot.opacity = -1;
+    }
+    if (!rail.hidden && !document.hidden && !stages.draw.hasAttribute('data-parked') && visible === 'draw') paint();
+  });
   document.addEventListener('visibilitychange', sync);
   reduceMotion.addEventListener('change', sync);
   return {
     sync, rehome,
     pump(now) { if (raf === -1 && now !== due) frame(now); },
     fade(value) {
+      if (Math.abs(alpha - value) < 1e-4) return;
       alpha = value;
-      if (!raf && !rail.hidden && !document.hidden && visible === 'draw') paint();
+      if (!rail.hidden && !document.hidden && visible === 'draw' && (!raf || (mobileComposite.matches && (gesture || navFrame || poolWheel.isMoving())))) paint();
     },
     update(items) {
       notes = items;
@@ -2840,7 +2887,7 @@ const poolWheel = (() => {
   let hideBefore = -1, hideAfter = Infinity, onExitDone = null;
   let scrubBase = null;
   let raf = 0, lastNow = 0, lastWheelNow = -1, snapTimer = 0, due = -1, layoutKnown = false;
-  let drag = null, announcedIdx = -1;
+  let drag = null, announcedIdx = -1, pendingFocusCard = null, pendingFocusFromRetire = false;
   let moving = false;
   let cardW = 261, vw = window.innerWidth || 1440;
 
@@ -2982,11 +3029,21 @@ const poolWheel = (() => {
 
   function retire(card) {
     if (!activeCards.delete(card)) return;
+    if (document.activeElement === card.btn) {
+      pendingFocusFromRetire = true;
+      if (!pendingFocusCard) {
+        const targetIdx = Math.max(0, Math.min(maxIndex(), Math.round(target)));
+        pendingFocusCard = orderedCards[targetIdx] || card;
+      }
+    }
     card.btn.setAttribute('data-offscreen', '');
     liquidGlass.parkSurface?.(card.btn);
     card.li.removeAttribute('data-active');
     card.li.style.removeProperty('transform');
+    card.li.style.removeProperty('opacity');
+    card.btn.style.removeProperty('opacity');
     card.transform = '';
+    card.alpha = -1;
     if (card.focal) {
       card.focal = false;
       card.btn.removeAttribute('data-focal');
@@ -3041,17 +3098,37 @@ const poolWheel = (() => {
         card.focal = focal;
         card.btn.toggleAttribute('data-focal', focal);
       }
+      const compositeLi = mobileComposite.matches;
+      const q = compositeLi ? 100 : 1000;
       const fade = reduceMotion.matches ? 1 : edgeFade(x, halfVw);
-      const alpha = parked ? 1 : Math.round(clamp01(enterAlpha * fade) * 1000) / 1000;
+      const alpha = parked ? 1 : Math.round(clamp01(enterAlpha * fade) * q) / q;
       if (card.alpha !== alpha) {
         card.alpha = alpha;
-        card.btn.style.opacity = alpha;
+        if (compositeLi) {
+          if (card.btn.style.opacity) card.btn.style.removeProperty('opacity');
+          card.li.style.opacity = alpha;
+        } else {
+          if (card.li.style.opacity) card.li.style.removeProperty('opacity');
+          card.btn.style.opacity = alpha;
+        }
       }
       // 相邻中心距始终大于卡宽，层叠顺序无需随位置变化。
       const transform = `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0) scale(${scale.toFixed(4)})`;
       if (card.transform !== transform) {
         card.transform = transform;
         card.li.style.transform = transform;
+      }
+    }
+
+    if (pendingFocusCard && activeCards.has(pendingFocusCard)) {
+      const nextCard = pendingFocusCard;
+      pendingFocusCard = null;
+      const allowRestore = poolList.contains(document.activeElement)
+        || (pendingFocusFromRetire && (!document.activeElement || document.activeElement === document.body));
+      pendingFocusFromRetire = false;
+      if (nextCard.index === Math.round(target) && visible === 'draw' &&
+          !stages.draw.inert && !stages.draw.hasAttribute('data-parked') && allowRestore) {
+        nextCard.btn.focus({ preventScroll: true });
       }
     }
 
@@ -3142,6 +3219,8 @@ const poolWheel = (() => {
     scrubBase = null;
     hideBefore = -1;
     hideAfter = Infinity;
+    pendingFocusCard = null;
+    pendingFocusFromRetire = false;
     if (drag) cancelDrag(false);
     setMoving(false);
   }
@@ -3178,6 +3257,8 @@ const poolWheel = (() => {
 
   // 复用滚轮自身轨道与同一套解析阻尼弹簧，将所有可见卡片顺滑滚出反方向边缘
   function exit(dir, done) {
+    pendingFocusCard = null;
+    pendingFocusFromRetire = false;
     clearTimeout(snapTimer);
     snapTimer = 0;
     if (drag) cancelDrag(false);
@@ -3251,6 +3332,8 @@ const poolWheel = (() => {
   }
 
   function focus(idx, immediate = false) {
+    pendingFocusCard = null;
+    pendingFocusFromRetire = false;
     const clamped = Math.max(0, Math.min(maxIndex(), idx));
     clearTimeout(snapTimer);
     snapTimer = 0;
@@ -3283,6 +3366,8 @@ const poolWheel = (() => {
     else if (e.deltaMode === 2) d *= 280;
     e.preventDefault();
     if (drag) return;
+    pendingFocusCard = null;
+    pendingFocusFromRetire = false;
     if (entering) absorbEntranceToPos();
 
     const hi = maxIndex();
@@ -3307,6 +3392,8 @@ const poolWheel = (() => {
 
   // 鼠标与触屏直接拖拽横向滚轮
   function onPointerDown(e) {
+    pendingFocusCard = null;
+    pendingFocusFromRetire = false;
     if (visible !== 'draw' || stages.draw.inert || detail.open || !e.isPrimary ||
         (e.pointerType === 'mouse' && e.button !== 0)) return;
     if (drag && drag.id !== e.pointerId) cancelDrag(true);
@@ -3423,18 +3510,44 @@ const poolWheel = (() => {
   }
 
   poolList.addEventListener('pointerdown', onPointerDown);
+  addEventListener('pointerdown', e => {
+    if (pendingFocusCard && !poolList.contains(e.target)) {
+      pendingFocusCard = null;
+      pendingFocusFromRetire = false;
+    }
+  }, true);
   addEventListener('pointermove', onPointerMove, true);
   addEventListener('pointerup', onPointerUp, true);
   addEventListener('pointercancel', e => { if (drag?.id === e.pointerId) cancelDrag(true); }, true);
   poolList.addEventListener('lostpointercapture', e => { if (drag?.id === e.pointerId) cancelDrag(true); });
   // 仅在纯键盘 Tab 聚焦（:focus-visible）某张卡片时自动将其旋至正中央，避免鼠标按压边缘卡触发误回滚
   poolList.addEventListener('focusin', e => {
+    pendingFocusCard = null;
+    pendingFocusFromRetire = false;
     const cardEl = e.target.closest?.('.draw-card');
     if (!cardEl || visible !== 'draw' || drag || !cardEl.matches(':focus-visible')) return;
     const entry = cards.get(cardEl.dataset.empty ? null : String(cardEl.dataset.poolId));
-    if (entry && Number.isFinite(entry.index)) focus(entry.index);
+    if (entry && Number.isFinite(entry.index) && entry.index !== Math.round(target)) focus(entry.index);
   });
-  addEventListener('blur', () => cancelDrag(true));
+  addEventListener('focusin', e => {
+    if (pendingFocusCard && !poolList.contains(e.target)) {
+      pendingFocusCard = null;
+      pendingFocusFromRetire = false;
+    }
+  });
+  addEventListener('blur', () => {
+    pendingFocusCard = null;
+    pendingFocusFromRetire = false;
+    cancelDrag(true);
+  });
+  mobileComposite.addEventListener('change', () => {
+    for (const card of cards.values()) {
+      card.li.style.removeProperty('opacity');
+      card.btn.style.removeProperty('opacity');
+      card.alpha = -1;
+    }
+    paint();
+  });
   addEventListener('resize', () => { if (window.innerWidth !== vw) layoutKnown = false; });
   new ResizeObserver(() => { measure(); layoutKnown = orderedCards.length > 0; paint(); }).observe(poolList);
 
@@ -3444,6 +3557,8 @@ const poolWheel = (() => {
     inOpeningView, isMoving: () => moving, isExiting: () => exiting,
     pump(now) { if (raf === -1 && now !== due) step(now); },
     settleImmediately() {
+      pendingFocusCard = null;
+      pendingFocusFromRetire = false;
       const idx = Math.max(0, Math.min(maxIndex(), Math.round(pos)));
       stop();
       pos = target = wheelRaw = idx;
@@ -3451,17 +3566,32 @@ const poolWheel = (() => {
       paint();
     },
     resetParked() {
+      pendingFocusCard = null;
+      pendingFocusFromRetire = false;
       stop();
       pos = target = wheelRaw = 0;
       vel = 0;
       paint();
     },
+    hasKeyboardFocus() {
+      return poolList.contains(document.activeElement)
+        || (Boolean(pendingFocusCard) && pendingFocusFromRetire && (!document.activeElement || document.activeElement === document.body));
+    },
     stepBy(delta) {
       const next = Math.max(0, Math.min(maxIndex(), Math.round(target) + delta));
       if (next === Math.round(target)) return false;
+      const inPool = poolList.contains(document.activeElement);
+      const fromRetire = !inPool && Boolean(pendingFocusCard) && pendingFocusFromRetire
+        && (!document.activeElement || document.activeElement === document.body);
       focus(next);
       const card = orderedCards[next];
-      if (card && poolList.contains(document.activeElement)) card.btn.focus({ preventScroll: true });
+      if (card && (inPool || fromRetire)) {
+        if (card.li.hasAttribute('data-active')) card.btn.focus({ preventScroll: true });
+        else {
+          pendingFocusCard = card;
+          pendingFocusFromRetire = fromRetire;
+        }
+      }
       return true;
     },
   };
@@ -3767,7 +3897,7 @@ tabs.forEach(tab => tab.addEventListener('click', () => switchView(tab.dataset.t
 document.addEventListener('keydown', e => {
   if (e.defaultPrevented || e.isComposing || detail.open || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
       e.target.closest?.('input, textarea, select, [contenteditable]')) return;
-  if (current === 'draw' && orderedCards.length > 1 && poolList.contains(document.activeElement)) {
+  if (current === 'draw' && orderedCards.length > 1 && poolWheel.hasKeyboardFocus()) {
     if (e.key === 'ArrowRight' && poolWheel.stepBy(1)) { e.preventDefault(); return; }
     if (e.key === 'ArrowLeft' && poolWheel.stepBy(-1)) { e.preventDefault(); return; }
   }
@@ -4701,8 +4831,8 @@ async function syncHero() {
   const portrait = src === portraitURL;
   const rect = portrait ? portraitRect : fullRect;
   const crop = getCrop(rect);
-  // 旋转后等待浏览器换源。不要用旧竖图的边界为横屏做折射。
-  if (reduceMotion.matches || !window.startRain || (portrait && crop[2] > 1440 / 3840 + .0001)) {
+  // 旋转后等待浏览器换源（与 max-aspect-ratio: 4/5 严丝合缝对齐）。不要用旧竖图的边界为横屏做折射。
+  if (reduceMotion.matches || !window.startRain || (portrait && (!portraitMedia.matches || crop[2] > 1728 / 3840 + .0005))) {
     showStill();
     if (img.complete) revealPage();
     return;
@@ -4715,9 +4845,14 @@ async function syncHero() {
   decoding = src;
   const mobile = portrait || isMobileDevice();
   const token = ++generation;
-  const bitmap = mobile ? null : await cachedHeroBitmap(src);
+  let bitmap = mobile ? null : await cachedHeroBitmap(src);
   try {
-    if (!bitmap) await img.decode();
+    if (!bitmap) {
+      await img.decode();
+      if (mobile && window.createImageBitmap) {
+        try { bitmap = await createImageBitmap(img); } catch {}
+      }
+    }
   } catch {
     if (token === generation) {
       showStill();
@@ -4729,18 +4864,24 @@ async function syncHero() {
   decoding = '';
   if (src !== img.currentSrc || !img.complete || !img.naturalWidth) { bitmap?.close(); return; }
   rainSrc = src;
-  rain = window.startRain(fx, img, {
-    bitmap, mobile, assetRect: rect, anchor: eyeX, crop: getCrop(rect),
-    camera: { hero: pose.hero, pan, tilt, zoom },
-    focus: clamp01(pose.hero),
-    beforeFrame: runBeforeRainFrame,
-    isAlreadyVisible: () => revealed,
-    powerPreference: mobile ? 'low-power' : 'high-performance',
-    maxDpr: mobile ? 1.75 : Infinity,
-    pixelBudget: mobile ? 960_000 : Infinity,
-    maxFps: mobile ? 60 : Infinity
-  });
-  bitmap?.close();
+  try {
+    rain = window.startRain(fx, img, {
+      bitmap, mobile, assetRect: rect, anchor: eyeX, crop: getCrop(rect),
+      camera: { hero: pose.hero, pan, tilt, zoom },
+      focus: clamp01(pose.hero),
+      beforeFrame: runBeforeRainFrame,
+      isAlreadyVisible: () => revealed,
+      powerPreference: mobile ? 'low-power' : 'high-performance',
+      maxDpr: mobile ? 1.5 : Infinity,
+      pixelBudget: mobile ? 620_000 : Infinity,
+      maxFps: mobile ? 60 : Infinity
+    });
+  } catch (err) {
+    console.warn('[rain-start]', err);
+    rain = null;
+  } finally {
+    bitmap?.close();
+  }
   if (!rain) {
     showStill();
     revealPage();
@@ -4769,6 +4910,7 @@ img.addEventListener('error', () => { showStill(); revealPage(); });
 fx.addEventListener('rain:lost', showStill);
 fx.addEventListener('webglcontextrestored', syncHero);
 reduceMotion.addEventListener('change', syncHero);
+portraitMedia.addEventListener('change', syncHero);
 new ResizeObserver(syncHero).observe(hero);
 syncHero();
 </script>

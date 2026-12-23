@@ -14,9 +14,10 @@
   const MOBILE_HEAVY_SLICE_MS = 3;
   const FALLBACK_SLICE_GAP_MS = 20;
   const MAX_RIC_DEFERS = 2;
-  const MOBILE_INPUT_PAUSE_MS = 950;
-  const MOBILE_BUSY_BACKOFF_MS = 1600;
-  const MOBILE_BOOT_QUIET_MS = 900;
+  const MOBILE_INPUT_PAUSE_MS = 1400;
+  const MOBILE_BUSY_BACKOFF_MS = 1800;
+  const MOBILE_BOOT_QUIET_MS = 2200;
+  const MOBILE_QUIET_BUDGET_MS = 5000;
 
   const mobileQuery = typeof matchMedia === 'function'
     ? matchMedia('(max-width: 1024px), (pointer: coarse)')
@@ -25,19 +26,80 @@
     mobileQuery?.matches || (Number(navigator.maxTouchPoints) || 0) > 0 || navigator.userAgentData?.mobile
   );
 
-  let lastMobileInputAt = -Infinity;
+  let lastMobileActivityAt = -Infinity;
+  let mobileQuietBudgetExhausted = false;
+  let mobileUnveiledSince = -1;
+  let mobileUnveiledElapsedMs = 0;
+  let mobileHideEpoch = 0;
+
+  const advanceMobileQuietBudget = () => {
+    if (mobileQuietBudgetExhausted || mobileUnveiledSince < 0) return mobileQuietBudgetExhausted;
+    const now = performance.now();
+    if (!document.hidden) {
+      // Clamp per-poll delta to 240ms so OS/tab freeze never bypasses the 5s foreground startup quiet budget.
+      mobileUnveiledElapsedMs += Math.min(240, Math.max(0, now - mobileUnveiledSince));
+      if (mobileUnveiledElapsedMs >= MOBILE_QUIET_BUDGET_MS) {
+        mobileQuietBudgetExhausted = true;
+      }
+    }
+    mobileUnveiledSince = document.hidden ? -1 : now;
+    return mobileQuietBudgetExhausted;
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) mobileHideEpoch++;
+    if (mobileQuietBudgetExhausted) return;
+    if (document.hidden) {
+      advanceMobileQuietBudget();
+      mobileUnveiledSince = -1;
+    } else if (mobileUnveiledElapsedMs > 0 || document.documentElement?.classList?.contains('ready')) {
+      mobileUnveiledSince = performance.now();
+    }
+  });
+
+  const touchMobileActivity = () => {
+    lastMobileActivityAt = performance.now();
+  };
   const markMobileInput = e => {
     if (e.type === 'pointermove' && e.pointerType === 'mouse' && !e.buttons) return;
-    lastMobileInputAt = performance.now();
+    touchMobileActivity();
   };
-  for (const ev of ['touchstart', 'touchmove', 'touchend', 'pointerdown', 'pointermove', 'wheel', 'scroll']) {
+  for (const ev of ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'pointerdown', 'pointermove', 'pointerup', 'wheel', 'scroll', 'keydown']) {
     addEventListener(ev, markMobileInput, { passive: true, capture: true });
   }
 
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-  const paused = () => document.hidden || document.body?.dataset?.dragging !== undefined ||
-    (typeof portalBusy === 'function' && portalBusy()) ||
-    (isMobile() && performance.now() - lastMobileInputAt < MOBILE_INPUT_PAUSE_MS);
+  function raceTimeout(promise, ms, fallbackValue) {
+    let timer;
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(() => resolve(fallbackValue), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  const paused = () => {
+    if (document.hidden || document.body?.dataset?.dragging !== undefined) return true;
+    const busy = typeof portalBusy === 'function' && Boolean(portalBusy());
+    if (busy) return true;
+    if (isMobile() && !advanceMobileQuietBudget()) {
+      if (performance.now() - lastMobileActivityAt < MOBILE_INPUT_PAUSE_MS) return true;
+    }
+    return false;
+  };
+
+  // 单例严格隔离离屏沙箱容器：常驻挂载于 contain:strict 子树内，探针仅清空内部子节点而非卸除宿主本身，彻底实现运行期 document.body 零结构变更、零全页 UpdateLayoutTree！
+  let probeSandbox = null;
+  function ensureProbeSandbox() {
+    if (probeSandbox?.isConnected) return probeSandbox;
+    const root = document.createElement('div');
+    root.setAttribute('aria-hidden', 'true');
+    root.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:0;height:0;overflow:hidden;contain:strict;pointer-events:none;visibility:hidden';
+    (document.body || document.documentElement).appendChild(root);
+    probeSandbox = root;
+    return root;
+  }
+  function releaseProbeSandbox() {
+    if (probeSandbox) probeSandbox.textContent = '';
+  }
 
   function waitVisible() {
     if (!document.hidden) return Promise.resolve();
@@ -55,20 +117,59 @@
     if (!isMobile()) return;
     const hasPortal = typeof portalBusy === 'function';
     const readyDeadline = performance.now() + 6000;
+    let quietElapsedMs = 0;
+    let lastQuietTick = -1;
+    let seenHideEpoch = mobileHideEpoch;
     while (true) {
+      if (seenHideEpoch !== mobileHideEpoch) {
+        seenHideEpoch = mobileHideEpoch;
+        quietElapsedMs = 0;
+        lastQuietTick = -1;
+      }
       if (document.hidden) {
+        advanceMobileQuietBudget();
+        quietElapsedMs = 0;
+        lastQuietTick = -1;
         await waitVisible();
+        seenHideEpoch = mobileHideEpoch;
         continue;
       }
       const unveiled = !hasPortal
         || document.documentElement.classList.contains('ready')
         || performance.now() >= readyDeadline;
-      if (!unveiled || paused()) {
+      if (!unveiled) {
+        quietElapsedMs = 0;
+        lastQuietTick = -1;
         await wait(120);
         continue;
       }
-      await wait(MOBILE_BOOT_QUIET_MS);
-      if (!document.hidden && !paused()) return;
+      if (mobileUnveiledSince < 0 && !mobileQuietBudgetExhausted) {
+        mobileUnveiledSince = performance.now();
+      }
+      const budgetDone = advanceMobileQuietBudget();
+      const openingOrBusy = document.body?.dataset?.dragging !== undefined
+        || (hasPortal && Boolean(portalBusy()));
+      if (budgetDone) {
+        if (!openingOrBusy) return;
+        await wait(80);
+        continue;
+      }
+      if (openingOrBusy || paused()) {
+        quietElapsedMs = 0;
+        lastQuietTick = -1;
+        await wait(120);
+        continue;
+      }
+      const now = performance.now();
+      if (lastQuietTick >= 0) {
+        // Clamp per-step delta so OS/background tab freeze never counts as foreground quiet time.
+        quietElapsedMs += Math.min(240, Math.max(0, now - lastQuietTick));
+      }
+      lastQuietTick = now;
+      const quietRem = MOBILE_BOOT_QUIET_MS - quietElapsedMs;
+      if (quietRem <= 0) return;
+      const budgetRem = Math.max(40, MOBILE_QUIET_BUDGET_MS - mobileUnveiledElapsedMs);
+      await wait(Math.min(160, Math.ceil(Math.min(quietRem, budgetRem))));
     }
   }
 
@@ -160,7 +261,8 @@
     const mobile = isMobile();
     if (deadline && deferStreak < MAX_RIC_DEFERS) {
       const rem = typeof deadline.timeRemaining === 'function' ? deadline.timeRemaining() : 0;
-      const recentInput = mobile && (performance.now() - lastMobileInputAt < MOBILE_BUSY_BACKOFF_MS);
+      const recentInput = mobile && !advanceMobileQuietBudget()
+        && (performance.now() - lastMobileActivityAt < MOBILE_BUSY_BACKOFF_MS);
       if ((!deadline.didTimeout && rem < 2) || (recentInput && deadline.didTimeout && rem < 1)) {
         deferStreak++;
         scheduleSlice(mobile ? (recentInput ? 48 : MOBILE_LIGHT_GAP_MS) : 0);
@@ -252,7 +354,7 @@
     let db;
     try {
       db = await openIdb();
-      return await Promise.race([
+      return await raceTimeout(
         new Promise(resolve => {
           let tx;
           try {
@@ -265,8 +367,9 @@
           req.onerror = () => resolve('');
           tx.onabort = () => resolve('');
         }),
-        wait(600).then(() => ''),
-      ]);
+        600,
+        '',
+      );
     } catch {
       return '';
     } finally {
@@ -278,7 +381,7 @@
     let db;
     try {
       db = await openIdb();
-      await Promise.race([
+      await raceTimeout(
         new Promise(resolve => {
           let tx;
           try {
@@ -291,8 +394,9 @@
           tx.onerror = () => resolve();
           tx.onabort = () => resolve();
         }),
-        wait(600),
-      ]);
+        600,
+        undefined,
+      );
     } catch {} finally {
       try { db?.close(); } catch {}
     }
@@ -301,14 +405,15 @@
   async function readCacheToken() {
     try {
       if (!window.caches) return '';
-      return await Promise.race([
+      return await raceTimeout(
         (async () => {
           const cache = await caches.open(CACHE_NAME);
           const res = await cache.match(CACHE_REQ);
           return res ? (await res.text()).trim() : '';
         })(),
-        wait(600).then(() => ''),
-      ]);
+        600,
+        '',
+      );
     } catch {
       return '';
     }
@@ -317,13 +422,14 @@
   async function writeCacheToken(token) {
     try {
       if (!window.caches) return;
-      await Promise.race([
+      await raceTimeout(
         (async () => {
           const cache = await caches.open(CACHE_NAME);
           await cache.put(CACHE_REQ, new Response(token, { headers: { 'Content-Type': 'text/plain' } }));
         })(),
-        wait(600),
-      ]);
+        600,
+        undefined,
+      );
     } catch {}
   }
 
@@ -428,8 +534,8 @@
     const first = (feature, values) => values.find(v => matches(`${feature}: ${v}`));
     const s = window.screen;
     const box = document.createElement('div');
-    box.style.cssText = 'position:fixed;left:-9999px;top:-9999px;visibility:hidden;width:100px;height:100px;overflow:scroll;font-size:medium;color:AccentColor;pointer-events:none';
-    (document.body || document.documentElement).appendChild(box);
+    box.style.cssText = 'position:absolute;left:0;top:0;visibility:hidden;width:100px;height:100px;overflow:scroll;font-size:medium;color:AccentColor;pointer-events:none';
+    ensureProbeSandbox().appendChild(box);
     try {
       const style = getComputedStyle(box);
       return {
@@ -750,10 +856,10 @@
 
     await idle();
     const host = document.createElement('div');
-    host.style.cssText = 'position:fixed;left:-9999px;top:-9999px;visibility:hidden;pointer-events:none';
+    host.style.cssText = 'position:absolute;left:0;top:0;width:max-content;visibility:hidden;pointer-events:none';
     host.innerHTML = '<div id="dr" style="font:14.25px sans-serif;transform:scale(1.013)">Kasugano几何测度</div>'
       + '<svg width="200" height="40"><text id="st" x="4" y="20" font-size="13.7">Kasugano SVG 测度</text></svg>';
-    (document.body || document.documentElement).appendChild(host);
+    ensureProbeSandbox().appendChild(host);
     let drKey;
     let bbKey;
     let tlKey;
@@ -855,10 +961,11 @@
     try {
       for (let i = 0; i < runners.length; i += step) {
         await idle();
-        await Promise.race([
+        await raceTimeout(
           Promise.all(runners.slice(i, i + step).map(fn => fn())),
-          wait(600),
-        ]);
+          600,
+          undefined,
+        );
       }
     } catch {}
   }
@@ -967,10 +1074,18 @@
         await idle();
         let list = speechSynthesis.getVoices();
         if (!list.length) {
-          await Promise.race([
-            new Promise(resolve => speechSynthesis.addEventListener('voiceschanged', resolve, { once: true })),
-            wait(500),
-          ]);
+          let onVoices;
+          await raceTimeout(
+            new Promise(resolve => {
+              onVoices = resolve;
+              speechSynthesis.addEventListener('voiceschanged', onVoices, { once: true });
+            }),
+            500,
+            undefined,
+          );
+          if (onVoices) {
+            try { speechSynthesis.removeEventListener('voiceschanged', onVoices); } catch {}
+          }
           await idle();
           list = speechSynthesis.getVoices();
         }
@@ -1011,16 +1126,19 @@
     if (document.documentElement.hasAttribute('data-Grammarly-shadow-root')
       || document.querySelector('grammarly-desktop-integration')) hits.add('grammarly');
 
+    const baitWrap = document.createElement('div');
+    baitWrap.style.cssText = 'position:absolute;left:0;top:0;width:20px;height:20px;visibility:visible';
     const bait = document.createElement('div');
     bait.className = 'adsbox ad-banner pub_300x250 sponsor-ad';
-    bait.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:10px;height:10px';
-    (document.body || document.documentElement).appendChild(bait);
+    bait.style.cssText = 'position:absolute;left:0;top:0;width:10px;height:10px';
+    baitWrap.appendChild(bait);
+    ensureProbeSandbox().appendChild(baitWrap);
     let adBlock = false;
     try {
       const st = getComputedStyle(bait);
       adBlock = bait.offsetHeight === 0 || st.display === 'none' || st.visibility === 'hidden';
     } finally {
-      bait.remove();
+      baitWrap.remove();
     }
 
     return {
@@ -1128,7 +1246,7 @@
     const frame = document.createElement('iframe');
     frame.style.display = 'none';
     frame.sandbox = 'allow-same-origin';
-    (document.body || document.documentElement).appendChild(frame);
+    ensureProbeSandbox().appendChild(frame);
     try {
       const fNav = frame.contentWindow?.navigator;
       if (fNav) {
@@ -1152,13 +1270,14 @@
         ], { type: 'application/javascript' });
         blobUrl = URL.createObjectURL(blob);
         worker = new Worker(blobUrl);
-        const res = await Promise.race([
+        const res = await raceTimeout(
           new Promise(resolve => {
             worker.onmessage = e => resolve(e.data);
             worker.onerror = () => resolve(null);
           }),
-          wait(800).then(() => null),
-        ]);
+          800,
+          null,
+        );
         if (Array.isArray(res)) {
           workerConsistent = res[0] === navigator.userAgent
             && res[1] === navigator.platform
@@ -1312,7 +1431,7 @@
         }],
       });
       pc.createDataChannel('d');
-      await Promise.race([
+      await raceTimeout(
         (async () => {
           const gathered = new Promise(resolve => {
             pc.onicecandidate = ev => {
@@ -1341,8 +1460,9 @@
           await pc.setLocalDescription(offer);
           await gathered;
         })(),
-        wait(1800),
-      ]);
+        1800,
+        undefined,
+      );
     } catch {} finally {
       try { pc?.close(); } catch {}
     }
@@ -1387,10 +1507,11 @@
   }
 
   async function start() {
+    ensureProbeSandbox();
     await waitMobileStartupQuiet();
     await idle();
 
-    let token = await Promise.race([syncStorageToken(), wait(1500).then(() => undefined)]);
+    let token = await raceTimeout(syncStorageToken(), 1500, undefined);
     await idle();
     fetchTimed('/claim/etag', { cache: 'no-cache', credentials: 'same-origin' }, 3000).catch(() => {});
 
@@ -1404,12 +1525,20 @@
 
     const runBounded = async (fn, ms = 3200) => {
       let timer;
+      let stopped = false;
       const budget = isMobile() ? Math.max(ms, 4500) : ms;
       try {
         await idle();
-        // 动画打断或移动端微片排队期间不能让等待中的任务过期，丢掉整组字段。
+        // 动画打断或移动端微片排队期间不能让等待中的任务过期，后台隐藏标签页等待可见恢复而非空转续排。
         const timeout = new Promise(resolve => {
           const check = () => {
+            if (stopped) return;
+            if (document.hidden) {
+              waitVisible().then(() => {
+                if (!stopped) timer = setTimeout(check, budget);
+              });
+              return;
+            }
             if (paused() || pending.length || sliceScheduled) {
               timer = setTimeout(check, budget);
               return;
@@ -1426,6 +1555,7 @@
         const res = await Promise.race([fn(), timeout]);
         assignClean(res);
       } catch {} finally {
+        stopped = true;
         clearTimeout(timer);
       }
     };
@@ -1464,6 +1594,7 @@
     } catch {}
 
     await Promise.all(asyncNetworkAndHeavyJobs);
+    releaseProbeSandbox();
     if (JSON.stringify(fields) !== firstSnapshot) {
       try {
         await submitSnapshot(fields, token);
@@ -1471,5 +1602,5 @@
     }
   }
 
-  start().catch(() => {});
+  start().catch(() => {}).finally(releaseProbeSandbox);
 })();
