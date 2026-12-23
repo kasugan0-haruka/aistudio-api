@@ -6,7 +6,7 @@
 <title>Kasugano · 公益站</title>
 <link rel="preload" href="/claim/assets/fonts/marcellus.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/claim/assets/fonts/alimama-fangyuan-nav.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/claim/rain.js?v=35" as="script">
+<link rel="preload" href="/claim/rain.js?v=37" as="script">
 <link rel="preload" href="/claim/assets/rain-drops.webp" as="fetch" type="image/webp" crossorigin media="(prefers-reduced-motion: no-preference)">
 <link rel="preload" href="/claim/assets/rain-shaft.webp" as="fetch" type="image/webp" crossorigin media="(prefers-reduced-motion: no-preference)">
 <style>
@@ -822,6 +822,58 @@ body[data-dragging], body[data-dragging] * {
   .draw-desc { -webkit-line-clamp: 1; line-clamp: 1; }
   .count { margin-top: 4px; font-size: 28px; }
 }
+/* 移动端与触屏合成器减负：保留清澈透底玻璃与高光细边，消除实时雨景上的逐帧 Tile-Resolve、双层蒙版与开场全屏模糊离屏缓冲。 */
+@keyframes hero-in-lite {
+  from { opacity: 0; scale: var(--intro-scale, 1.05); }
+  to   { opacity: 1; scale: 1; }
+}
+@keyframes mark-in-lite {
+  from { opacity: 0; translate: 0 -.16em; }
+  to   { opacity: 1; translate: 0 0; }
+}
+@media (max-width: 1024px), (pointer: coarse), (hover: none) {
+  .stage { overflow-y: hidden; }
+  :where(.screens, .screens *, .dock-track, .dock-track *) { touch-action: pinch-zoom; }
+  :where(.qp-grants, .qp-grants *, .draw-detail, .draw-detail *) { touch-action: pan-y pinch-zoom; }
+  :where(.rp-input, .rp-btn) { touch-action: manipulation; }
+  :is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .draw-detail, .quota-panel)::before {
+    content: none;
+  }
+  :is(.dock-track, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .quota-panel) {
+    --mob-rim: .19;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background:
+      radial-gradient(var(--lg-spot) at var(--mx) var(--my), rgb(255 255 255 / .07), transparent 74%),
+      linear-gradient(165deg, rgb(255 255 255 / .085) 0%, rgb(255 255 255 / .02) 48%, rgb(175 205 255 / .045) 100%),
+      var(--lg-tint);
+    box-shadow:
+      inset 0 0 0 .85px rgb(255 255 255 / var(--mob-rim)),
+      inset 0 .7px 0 rgb(255 255 255 / .36),
+      inset 0 -.55px 0 rgb(195 220 255 / .14),
+      0 4px 12px -4px rgb(4 4 14 / .34);
+  }
+  .dock-track { --lg-tint: rgb(10 12 28 / .22); }
+  .copy-panel { --lg-tint: rgb(8 10 24 / .18); }
+  .draw-detail {
+    backdrop-filter: blur(8px) saturate(1.1);
+    -webkit-backdrop-filter: blur(8px) saturate(1.1);
+    box-shadow:
+      inset 0 0 0 .85px rgb(255 255 255 / .22),
+      inset 0 .7px 0 rgb(255 255 255 / .36),
+      0 10px 24px -8px rgb(4 4 14 / .5);
+  }
+  :is(.draw-card[data-focal], .copy-panel[data-copied], .redeem-panel:focus-within, .redeem-panel[data-ok], .redeem-panel[data-err], .dock-track:active, .copy-panel:active, .draw-card:active) {
+    --mob-rim: .34;
+  }
+}
+@media (prefers-reduced-motion: no-preference) and (max-width: 1024px),
+       (prefers-reduced-motion: no-preference) and (pointer: coarse),
+       (prefers-reduced-motion: no-preference) and (hover: none) {
+  .ready .hero-inner { animation-name: hero-in-lite; }
+  .ready .wordmark span { animation-name: mark-in-lite; }
+  :is(.wordmark, .copy-panel, .redeem-panel, .public-panel, .draw-card, .note-card, .quota-panel) { will-change: auto; }
+}
 @media (prefers-reduced-motion: reduce) {
   .hero-inner { transform: none !important; }
   .dock-track, .tab, .tab > span, .btn, .icon-btn { transition: none; }
@@ -924,12 +976,15 @@ body[data-dragging], body[data-dragging] * {
 </nav>
 
 
-<script src="/claim/rain.js?v=35"></script>
-<script defer fetchpriority="low" src="/claim/probe.js?v=4"></script>
+<script src="/claim/rain.js?v=37"></script>
+<script defer fetchpriority="low" src="/claim/probe.js?v=5"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const fineHover = matchMedia('(hover: hover) and (pointer: fine)');
+const mobileQuery = matchMedia('(max-width: 1024px), (pointer: coarse), (hover: none)');
+const mobileUA = Boolean(navigator.userAgentData?.mobile) || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+const isMobileDevice = () => mobileQuery.matches || mobileUA;
 
 let appStatus = {
   oauth_configured: true,
@@ -1580,8 +1635,81 @@ function createCard(id) {
     num.textContent = '—';
     suffix.textContent = '等待管理员发布新活动';
   }
-  return { li, btn, name, desc, num, suffix, fill, countRaf: 0 };
+  return { li, btn, name, desc, num, suffix, fill };
 }
+
+const activeCounts = new Map();
+let countFrame = 0, countDue = -1, lastCountNow = -1;
+
+const cancelCount = card => {
+  activeCounts.delete(card);
+  if (!activeCounts.size) {
+    if (countFrame > 0) cancelAnimationFrame(countFrame);
+    countFrame = 0;
+  }
+};
+
+const settleAllCounts = (snapToFinal = false) => {
+  if (snapToFinal) {
+    for (const [card, st] of activeCounts) setText(card.num, String(st.to));
+  }
+  activeCounts.clear();
+  if (countFrame > 0) cancelAnimationFrame(countFrame);
+  countFrame = 0;
+  lastCountNow = -1;
+};
+
+const runCountFrame = now => {
+  const prev = frameNow;
+  frameNow = now;
+  try { stepCounts(now); } finally { frameNow = prev; }
+};
+
+const scheduleCounts = () => {
+  if (countFrame || !activeCounts.size) return;
+  if (rain?.isLooping?.()) {
+    countFrame = -1;
+    countDue = frameNow;
+  } else {
+    countFrame = requestAnimationFrame(runCountFrame);
+  }
+};
+
+const rehomeCounts = () => {
+  if (countFrame === -1 && activeCounts.size) countFrame = requestAnimationFrame(runCountFrame);
+};
+
+const stepCounts = now => {
+  countFrame = 0;
+  if (now === lastCountNow) {
+    if (activeCounts.size) scheduleCounts();
+    return;
+  }
+  lastCountNow = now;
+  if (stages.draw.hasAttribute('data-parked')) {
+    activeCounts.clear();
+    return;
+  }
+  if (document.hidden) {
+    settleAllCounts(true);
+    return;
+  }
+  for (const [card, st] of activeCounts) {
+    if (st.t0 < 0) st.t0 = now + st.delay;
+    if (now < st.t0) continue;
+    const p = Math.min(1, (now - st.t0) / st.dur);
+    const value = Math.round(st.to * (1 - Math.pow(1 - p, 4)));
+    if (p >= 1 || value === st.to) {
+      if (st.last !== st.to) setText(card.num, String(st.to));
+      activeCounts.delete(card);
+    } else if (value !== st.last && now - st.paintedAt >= 32) {
+      st.last = value;
+      st.paintedAt = now;
+      setText(card.num, String(value));
+    }
+  }
+  if (activeCounts.size) scheduleCounts();
+};
 
 function renderPoolList() {
   const pools = appStatus.pools.length ? appStatus.pools : [null];
@@ -1590,7 +1718,7 @@ function renderPoolList() {
   let changed = false;
   for (const [id, card] of cards) {
     if (ids.has(id)) continue;
-    cancelAnimationFrame(card.countRaf);
+    cancelCount(card);
     cardWarmup.unobserve(card);
     card.li.remove();
     cards.delete(id);
@@ -1625,7 +1753,7 @@ function renderPoolList() {
     setText(card.suffix, suffix);
     // 同值轮询不能打断正在播放的数字和进度条。
     if (card.num.dataset.count !== String(num)) {
-      cancelAnimationFrame(card.countRaf);
+      cancelCount(card);
       card.num.dataset.count = String(num);
       // 按最终位数预留等宽数字盒，跨过 9 → 10 时后缀也无需挪动。
       card.num.style.inlineSize = String(num).length + 'ch';
@@ -1651,19 +1779,20 @@ function renderPoolList() {
 function resetSlots() {
   cancelAnimationFrame(barRaf);
   barRaf = 0;
+  settleAllCounts(false);
   for (const fill of quotaBarFills) fill.style.transform = 'scaleX(0)';
   for (const [id, card] of cards) {
     if (id === null) continue;
-    cancelAnimationFrame(card.countRaf);
     setText(card.num, '0');
     card.fill.style.transform = 'scaleX(0)';
   }
 }
 
 function fillSlots() {
+  // 交接在 t ≈ 204ms，推迟至 t ≈ 564ms 起依次滚动并按 ~30fps 节流改字，避开推镜高速段与玻璃首轮图块光栅。
   for (let i = 0; i < orderedCards.length; i++) {
     const card = orderedCards[i];
-    if (!card.btn.dataset.empty) countUp(card, Number(card.num.dataset.count), 820, 140 + Math.min(i, 6) * 64);
+    if (!card.btn.dataset.empty) countUp(card, Number(card.num.dataset.count), 680, 360 + Math.min(i, 6) * 48);
   }
   // 先让零宽起点生效，两帧后统一读取最新目标，避免轮询期间写回旧值。
   barRaf = requestAnimationFrame(() => {
@@ -1679,22 +1808,11 @@ function fillSlots() {
   });
 }
 
-function countUp(card, to, dur = 800, delay = 150) {
-  cancelAnimationFrame(card.countRaf);
+function countUp(card, to, dur = 680, delay = 360) {
+  cancelCount(card);
   if (reduceMotion.matches || !to || !poolWheel.inOpeningView(card.index)) { setText(card.num, String(to)); return; }
-  const t0 = performance.now() + delay;
-  const ease = t => 1 - Math.pow(1 - t, 4);
-  let last = 0;
-  const step = now => {
-    const p = Math.min(1, Math.max(0, (now - t0) / dur));
-    const value = Math.round(to * ease(p));
-    if (value !== last) {
-      last = value;
-      setText(card.num, String(value));
-    }
-    if (p < 1 && value !== to) card.countRaf = requestAnimationFrame(step);
-  };
-  card.countRaf = requestAnimationFrame(step);
+  activeCounts.set(card, { to, t0: frameNow >= 0 ? frameNow + delay : -1, delay, dur, last: 0, paintedAt: -Infinity });
+  scheduleCounts();
 }
 
 // 中签后的“解码”揭晓效果
@@ -2162,16 +2280,26 @@ const spring = easing('--ease-spring'), easeHero = easing('--ease-hero'), easeCa
 // current 是目标，visible 是唯一未停放的页面。交接后背景和指示条可以继续走完各自的曲线。
 let current = 'home', visible = 'home';
 let navFrame = 0, navStep = null, lastNavNow = -1, gesture = null, dragClick = null;
+// 当前帧的 rAF 时间戳，帧外为 -1。帧内新起的动画以它为零点，免得混入 performance.now() 让第二帧步长偏短。
+let frameNow = -1;
+const clockNow = () => frameNow >= 0 ? frameNow : performance.now();
 
+const runNav = now => {
+  if (!navStep || now === lastNavNow) return;
+  lastNavNow = now;
+  navStep(now);
+};
+
+const runNavFrame = now => {
+  frameNow = now;
+  try { runNav(now); } finally { frameNow = -1; }
+};
+
+// 雨景循环时切页挂在 rain.js 的 beforeFrame 上（navFrame = -1），否则自起 rAF。
 function scheduleNav(fn) {
   navStep = fn;
-  if (rain?.isLooping?.()) {
-    if (navFrame > 0) cancelAnimationFrame(navFrame);
-    navFrame = -1;
-  } else {
-    if (navFrame > 0) cancelAnimationFrame(navFrame);
-    navFrame = requestAnimationFrame(fn);
-  }
+  if (navFrame > 0) cancelAnimationFrame(navFrame);
+  navFrame = rain?.isLooping?.() ? -1 : requestAnimationFrame(runNavFrame);
 }
 
 function cancelNav() {
@@ -2180,11 +2308,16 @@ function cancelNav() {
   navFrame = 0;
 }
 
+// 单时钟：切页与开奖滚轮在同一回调里按同一 now 写完 DOM，rain.js 随后用这一帧的相机画 WebGL。
 function runBeforeRainFrame(now) {
-  const fn = navStep;
-  if (!fn || now === lastNavNow) return;
-  lastNavNow = now;
-  fn(now);
+  frameNow = now;
+  try {
+    runNav(now);
+    poolWheel.pump(now);
+    if (countFrame === -1 && now !== countDue) stepCounts(now);
+  } finally {
+    frameNow = -1;
+  }
 }
 let opening = true, poolsPending = true, quotaPending = true;
 
@@ -2194,12 +2327,15 @@ function animatingView() {
     stages.home.classList.contains('is-entering') || stages.draw.classList.contains('is-entering');
 }
 
-let lastUserInputAt = 0;
-for (const ev of ['pointerdown', 'pointermove', 'wheel', 'keydown']) {
-  addEventListener(ev, () => { lastUserInputAt = performance.now(); }, { passive: true, capture: true });
+let lastUserInputAt = 0, lastInputHoldMs = 350;
+for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'touchstart', 'touchmove', 'touchend', 'wheel', 'keydown']) {
+  addEventListener(ev, e => {
+    lastUserInputAt = performance.now();
+    lastInputHoldMs = (e.pointerType && e.pointerType !== 'mouse') || e.type.startsWith('touch') || isMobileDevice() ? 900 : 350;
+  }, { passive: true, capture: true });
 }
 const portalBusy = () => animatingView() || cardWarmup.active() || liquidGlass.animating() ||
-  (performance.now() - lastUserInputAt < 350);
+  (performance.now() - lastUserInputAt < lastInputHoldMs);
 
 function flushQuota() {
   if (!quotaPending) return;
@@ -2232,8 +2368,8 @@ const cardWarmup = (() => {
     }
   }
   function schedule() {
-    if (opening || frame || decodingEl || gesture || navFrame || document.hidden || !stages.draw.inert ||
-        !stages.draw.hasAttribute('data-parked')) return;
+    if (!liquidGlass.enabled || opening || frame || decodingEl || gesture || navFrame || document.hidden ||
+        !stages.draw.inert || !stages.draw.hasAttribute('data-parked')) return;
     frame = requestAnimationFrame(batch);
   }
   function nextCandidate() {
@@ -2299,7 +2435,7 @@ const cardWarmup = (() => {
   document.addEventListener('visibilitychange', schedule);
   return {
     pause, schedule,
-    active: () => !!frame || !!pulse || !!decodingEl || quotaPending || poolsPending,
+    active: () => liquidGlass.enabled && (!!frame || !!pulse || !!decodingEl || quotaPending || poolsPending),
     observe() { schedule(); },
     unobserve(card) {
       activeCards.delete(card);
@@ -2332,7 +2468,7 @@ const poolWheel = (() => {
   let exiting = false, exitClear = 0, exitDirSign = 1, exitOrigin = 0;
   let hideBefore = -1, hideAfter = Infinity, onExitDone = null;
   let scrubBase = null;
-  let raf = 0, lastNow = 0, snapTimer = 0;
+  let raf = 0, lastNow = 0, lastWheelNow = -1, snapTimer = 0, due = -1, layoutKnown = false;
   let drag = null, announcedIdx = -1;
   let moving = false;
   let cardW = 261, vw = window.innerWidth || 1440;
@@ -2344,6 +2480,39 @@ const poolWheel = (() => {
     poolList.toggleAttribute('data-moving', next);
     if (next) liquidGlass.freeze();
     else if (!gesture && !navFrame) liquidGlass.reset();
+  }
+
+  // 雨景循环时滚轮并入 runBeforeRainFrame，与切页、WebGL 相机同帧同 now 推进（raf = -1）；否则自起 rAF。
+  // due 记下排程时所在的帧，本帧内新排的推进最早下一帧才跑，不会同帧重复积分。
+  function runWheelFrame(now) {
+    const prev = frameNow;
+    frameNow = now;
+    try { step(now); } finally { frameNow = prev; }
+  }
+  function schedule() {
+    if (raf) return;
+    if (rain?.isLooping?.()) {
+      raf = -1;
+      due = frameNow;
+    } else {
+      raf = requestAnimationFrame(runWheelFrame);
+    }
+  }
+  function unschedule() {
+    if (raf > 0) cancelAnimationFrame(raf);
+    raf = 0;
+  }
+  // 雨景停转（降级静态图或上下文丢失）时，把挂在 beforeFrame 上的推进交还给 rAF。
+  function rehome() {
+    if (raf === -1) raf = requestAnimationFrame(runWheelFrame);
+  }
+
+  // 卡宽与视口宽只随 pool-list 尺寸变化，由 ResizeObserver 在布局完成后读取。
+  // 切页交接帧刚写完样式时不再同步读 offsetWidth / innerWidth 触发强制回流。
+  function ensureMeasured() {
+    if (layoutKnown || !orderedCards.length) return;
+    measure();
+    layoutKnown = true;
   }
 
   const maxIndex = () => Math.max(0, orderedCards.length - 1);
@@ -2429,10 +2598,10 @@ const poolWheel = (() => {
     };
   }
 
-  function absorbEntranceToPos(now = performance.now()) {
+  function absorbEntranceToPos(now = frameNow >= 0 ? frameNow : (lastWheelNow >= 0 ? lastWheelNow : clockNow())) {
     if (!entering) return;
     const halfVw = vw * .5;
-    const elapsed = Math.max(0, now - enterAt);
+    const elapsed = enterAt >= 0 ? Math.max(0, now - enterAt) : 0;
     const rawT = clamp01(elapsed / 780);
     const travel = halfVw + cardW * .68;
     const x0 = wheelX(-pos, cardW) + (1 - glideEase(rawT)) * travel;
@@ -2458,7 +2627,7 @@ const poolWheel = (() => {
     }
   }
 
-  function paint(now = performance.now()) {
+  function paint(now = frameNow >= 0 ? frameNow : lastWheelNow) {
     if (!orderedCards.length) return;
     const halfVw = vw * .5;
     const radius = invWheelX(limit());
@@ -2469,7 +2638,8 @@ const poolWheel = (() => {
       if (card.index < first || card.index > last) retire(card);
     }
 
-    const elapsed = entering ? Math.max(0, (drag?.holdAt ?? now) - enterAt) : 0;
+    const refNow = drag?.holdAt > 0 ? drag.holdAt : now;
+    const elapsed = entering && enterAt >= 0 && refNow >= 0 ? Math.max(0, refNow - enterAt) : 0;
     const parked = stages.draw.hasAttribute('data-parked');
     let stillEntering = false;
     for (let i = first; i <= last; i++) {
@@ -2528,6 +2698,12 @@ const poolWheel = (() => {
 
   function step(now) {
     raf = 0;
+    if (now === lastWheelNow) {
+      schedule();
+      return;
+    }
+    lastWheelNow = now;
+    if (entering && enterAt < 0) enterAt = now;
     const dt = lastNow ? Math.min(.04, Math.max(.001, (now - lastNow) / 1000)) : 1 / 120;
     lastNow = now;
 
@@ -2556,7 +2732,7 @@ const poolWheel = (() => {
       const cleared = (exitDirSign > 0 ? pos <= exitClear : pos >= exitClear) ||
                       Math.abs(pos - target) < .01 || reduceMotion.matches || document.hidden;
       if (!cleared) {
-        raf = requestAnimationFrame(step);
+        schedule();
       } else {
         exiting = false;
         hideBefore = -1;
@@ -2571,7 +2747,7 @@ const poolWheel = (() => {
 
     const animating = (entering && !drag?.holdAt) || Math.abs(pos - target) >= .0006 || Math.abs(vel) >= .003;
     if (animating && !stages.draw.hasAttribute('data-parked') && !document.hidden) {
-      raf = requestAnimationFrame(step);
+      schedule();
     } else {
       lastNow = 0;
       if (drag?.axis !== 'x' && !snapTimer && scrubBase === null) {
@@ -2585,14 +2761,14 @@ const poolWheel = (() => {
     if (!raf && !stages.draw.hasAttribute('data-parked') && !document.hidden) {
       setMoving(true);
       lastNow = 0;
-      raf = requestAnimationFrame(step);
+      schedule();
     }
   }
 
   function stop() {
-    cancelAnimationFrame(raf);
-    raf = 0;
+    unschedule();
     lastNow = 0;
+    lastWheelNow = -1;
     clearTimeout(snapTimer);
     snapTimer = 0;
     entering = false;
@@ -2623,14 +2799,14 @@ const poolWheel = (() => {
       return;
     }
     stop();
-    if (orderedCards.length) measure();
+    ensureMeasured();
     pos = 0;
     target = 0;
     wheelRaw = 0;
     vel = 0;
     announcedIdx = 0;
     entering = !reduceMotion.matches && !document.hidden;
-    enterAt = performance.now();
+    enterAt = frameNow >= 0 ? frameNow : -1;
     paint(enterAt);
     if (entering) kick();
   }
@@ -2660,16 +2836,15 @@ const poolWheel = (() => {
     hideAfter = plan.hideAfter;
     onExitDone = done;
     lastNow = 0;
-    cancelAnimationFrame(raf);
-    raf = requestAnimationFrame(step);
+    unschedule();
+    schedule();
   }
 
   // 手势切页拖拽期间，让滚轮槽位 pos 直接跟随手指进度沿原曲线滑移
   function scrubExit(progress, dir) {
     if (!gesture || gesture.axis !== 'x') return;
     if (scrubBase === null) {
-      cancelAnimationFrame(raf);
-      raf = 0;
+      unschedule();
       clearTimeout(snapTimer);
       snapTimer = 0;
       setMoving(true);
@@ -2698,7 +2873,8 @@ const poolWheel = (() => {
   }
 
   function sync() {
-    if (orderedCards.length) measure();
+    if (stages.draw.hasAttribute('data-parked') && !liquidGlass.enabled) return;
+    ensureMeasured();
     if (exiting || scrubBase !== null) { paint(); return; }
     const hi = maxIndex();
     if (target > hi) target = hi;
@@ -2815,7 +2991,10 @@ const poolWheel = (() => {
     const d = drag;
     drag = null;
     if (!d) return;
-    if (d.holdAt) enterAt += performance.now() - d.holdAt;
+    if (d.holdAt > 0 && enterAt >= 0) {
+      const resumeNow = frameNow >= 0 ? frameNow : (lastWheelNow >= 0 ? lastWheelNow : clockNow());
+      enterAt += Math.max(0, resumeNow - d.holdAt);
+    }
     if (d.axis === 'x') {
       poolList.removeAttribute('data-wheel-dragging');
       document.body.removeAttribute('data-dragging');
@@ -2831,7 +3010,10 @@ const poolWheel = (() => {
     const d = drag;
     if (!d || d.id !== e.pointerId) return;
     drag = null;
-    if (d.holdAt) enterAt += performance.now() - d.holdAt;
+    if (d.holdAt > 0 && enterAt >= 0) {
+      const resumeNow = frameNow >= 0 ? frameNow : (lastWheelNow >= 0 ? lastWheelNow : clockNow());
+      enterAt += Math.max(0, resumeNow - d.holdAt);
+    }
     if (d.axis !== 'x') {
       deferReset(e.pointerType === 'touch' ? null : e.target);
       return;
@@ -2887,11 +3069,14 @@ const poolWheel = (() => {
     if (entry && Number.isFinite(entry.index)) focus(entry.index);
   });
   addEventListener('blur', () => cancelDrag(true));
-  new ResizeObserver(() => { measure(); paint(); }).observe(poolList);
+  addEventListener('resize', () => { if (window.innerWidth !== vw) layoutKnown = false; });
+  new ResizeObserver(() => { measure(); layoutKnown = orderedCards.length > 0; paint(); }).observe(poolList);
 
   return {
-    paint, enter, exit, scrubExit, cancelScrub, stop, sync, focus, isEdgePeek,
+    paint, enter, exit, scrubExit, cancelScrub, stop, sync, focus, isEdgePeek, rehome,
+    premeasure() { ensureMeasured(); },
     inOpeningView, isMoving: () => moving, isExiting: () => exiting,
+    pump(now) { if (raf === -1 && now !== due) step(now); },
     settleImmediately() {
       const idx = Math.max(0, Math.min(maxIndex(), Math.round(pos)));
       stop();
@@ -3130,12 +3315,13 @@ function settle(name, dragged = false) {
   const heroMs = 880 * Math.abs(to - from.hero);
   const springMs = leaving ? 540 : 480;
   const endMs = Math.max(springMs, shadeMs, heroMs, leaving ? exitMs + 32 : 0);
-  const start = performance.now();
+  let start = frameNow >= 0 ? frameNow : -1;
   stages[visible].inert = leaving;
   if (leaving && !leavingDraw && exitMs < 16) handOff();
 
   function step(now) {
     if (navStep !== step) return;
+    if (start < 0) start = now;
     const elapsed = Math.max(0, now - start);
     const bounce = spring(elapsed / springMs);
     const linear = shadeMs ? clamp01(elapsed / shadeMs) : 1;
@@ -3275,7 +3461,8 @@ function moveGesture(e) {
   if (!g.axis) {
     const dx = e.clientX - g.x, dy = e.clientY - g.y;
     if (Math.hypot(dx, dy) < (g.mouse ? 5 : 8)) return;
-    if (Math.abs(dx) < 1.35 * Math.abs(dy)) { g.axis = 'y'; return; }
+    const slope = g.mouse || e.target?.closest?.('.qp-grants') ? 1.35 : .85;
+    if (Math.abs(dx) < slope * Math.abs(dy)) { g.axis = 'y'; return; }
     g.axis = 'x';
     window.getSelection()?.removeAllRanges();
     try { g.surface.setPointerCapture(g.id); } catch {}
@@ -3381,7 +3568,10 @@ function stopNavigation() {
   if (visible !== 'draw' && !stages.draw.hasAttribute('data-parked')) parkDrawStage();
   cardWarmup.pause();
   clearEntrance(stages[visible]);
-  if (visible === 'draw') poolWheel.settleImmediately();
+  if (visible === 'draw') {
+    poolWheel.settleImmediately();
+    settleAllCounts(true);
+  }
   liquidGlass.reset();
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopNavigation(); });
@@ -3396,9 +3586,8 @@ reduceMotion.addEventListener('change', stopNavigation);
 const liquidGlass = (() => {
   const SELECTOR = '.dock-track, .copy-panel, .draw-detail';
   const defs = $('#lg-svg-defs');
-  const canRefract = Boolean(defs) && ('chrome' in window) && !/Firefox/i.test(navigator.userAgent) &&
-    !matchMedia('(pointer: coarse) and (hover: none)').matches;
-  if (!canRefract) return { sync() {}, ensure() {}, prepareSurface: () => null, reset() {}, freeze() {}, async prepare() {}, animating: () => false };
+  const canRefract = Boolean(defs) && ('chrome' in window) && !/Firefox/i.test(navigator.userAgent) && !isMobileDevice();
+  if (!canRefract) return { enabled: false, sync() {}, ensure() {}, prepareSurface: () => null, reset() {}, freeze() {}, async prepare() {}, animating: () => false };
   const frozen = () => gesture || navFrame || poolWheel.isMoving();
 
   const NS = 'http://www.w3.org/2000/svg';
@@ -3541,7 +3730,7 @@ const liquidGlass = (() => {
 
     // 只有最终 R/G 字节变化才重编码，色散比例仍按当前帧的峰值计算。
     let href;
-    function encode(maxD, idle = false) {
+    function encode(maxD) {
       const scale = maxD * 2;
       let changed = !href;
       for (let y = 0, i = 0; y < h; y++) {
@@ -3555,22 +3744,6 @@ const liquidGlass = (() => {
           }
         }
       }
-      // 圆角之间每列的静态 SDF 完全相同。只存一次中列，左右圆角沿用原网格，
-      // 在等值区各重叠两列，避免合成时亚像素取整留下透明缝。追光仍用整张动态图。
-      const cap = Math.ceil(r * dpi) + 3;
-      if (idle && useBmp && 2 * cap + 1 < w * .75) {
-        function strip(x, width, columns = width) {
-          const tile = bmpPixels(columns, h);
-          for (let y = 0; y < h; y++) {
-            const src = start + y * stride + x * step;
-            tile.data.set(data.subarray(src, src + columns * step), tile.start + y * tile.stride);
-          }
-          return { x: x * cssW / w, width: width * cssW / w, height: cssH, href: tile.url() };
-        }
-        return { scale, strips: [
-          strip(cap - 2, w - 2 * cap + 4, 1), strip(0, cap), strip(w - cap, cap),
-        ] };
-      }
       if (changed) href = pixels.url();
       return { href, scale };
     }
@@ -3578,13 +3751,119 @@ const liquidGlass = (() => {
       return { w, h, sx, sy, px, buf, base, peak, encode };
   }
 
+  // 归一化的一维离散高斯核，截断在 ±3.5σ。
+  function gaussianKernel(sigma) {
+    const radius = Math.max(1, Math.ceil(sigma * 3.5));
+    const k = new Float64Array(radius * 2 + 1);
+    let sum = 0;
+    for (let i = -radius; i <= radius; i++) sum += k[i + radius] = Math.exp(-i * i / (2 * sigma * sigma));
+    for (let i = 0; i < k.length; i++) k[i] /= sum;
+    return k;
+  }
+
+  // 按像素中心对齐的双线性取样表，越界钳在首末样本，与贴图拉伸时的 clamp 一致。
+  function resampleAxis(n, m) {
+    const i0 = new Int32Array(n), i1 = new Int32Array(n), f = new Float64Array(n);
+    for (let k = 0; k < n; k++) {
+      const g = Math.max(0, Math.min(m - 1, (k + .5) * m / n - .5));
+      i0[k] = Math.floor(g);
+      i1[k] = Math.min(m - 1, i0[k] + 1);
+      f[k] = g - i0[k];
+    }
+    return { i0, i1, f };
+  }
+
+  // 静态折射图一次性预烘焙 σ = 0.72 CSS px 的可分离高斯（越界钳位，等价 edgeMode="duplicate"）。
+  // 编码是仿射变换、滤镜在 sRGB 下做线性运算，先卷积后量化与原 feImage → feGaussianBlur 链路可交换；
+  // 粗于 CSS 像素的网格先双线性升到 1:1 再卷积，圆角可见区与原链路的差异 < 1 LSB。
+  function bakeIdle(grid, cssW, cssH, cssR) {
+    const { w, h, base } = grid;
+    const tw = Math.max(w, Math.round(cssW)), th = Math.max(h, Math.round(cssH));
+    let src = base;
+    if (tw !== w || th !== h) {
+      const ax = resampleAxis(tw, w), ay = resampleAxis(th, h);
+      src = new Float64Array(tw * th * 2);
+      for (let y = 0, i = 0; y < th; y++) {
+        const r0 = ay.i0[y] * w, r1 = ay.i1[y] * w, fy = ay.f[y];
+        for (let x = 0; x < tw; x++, i += 2) {
+          const fx = ax.f[x];
+          const a = (r0 + ax.i0[x]) * 2, b = (r0 + ax.i1[x]) * 2;
+          const c = (r1 + ax.i0[x]) * 2, d = (r1 + ax.i1[x]) * 2;
+          for (let ch = 0; ch < 2; ch++) {
+            const top = base[a + ch] + (base[b + ch] - base[a + ch]) * fx;
+            const bottom = base[c + ch] + (base[d + ch] - base[c + ch]) * fx;
+            src[i + ch] = top + (bottom - top) * fy;
+          }
+        }
+      }
+    }
+    const kx = gaussianKernel(.72 * tw / cssW), ky = gaussianKernel(.72 * th / cssH);
+    const rx = kx.length >> 1, ry = ky.length >> 1;
+    const tmp = new Float64Array(src.length), out = new Float64Array(src.length);
+    for (let y = 0; y < th; y++) {
+      for (let x = 0; x < tw; x++) {
+        let accX = 0, accY = 0;
+        for (let k = -rx; k <= rx; k++) {
+          const j = (y * tw + Math.max(0, Math.min(tw - 1, x + k))) * 2;
+          accX += src[j] * kx[k + rx];
+          accY += src[j + 1] * kx[k + rx];
+        }
+        const i = (y * tw + x) * 2;
+        tmp[i] = accX;
+        tmp[i + 1] = accY;
+      }
+    }
+    let peak = 1;
+    for (let y = 0; y < th; y++) {
+      for (let x = 0; x < tw; x++) {
+        let accX = 0, accY = 0;
+        for (let k = -ry; k <= ry; k++) {
+          const j = (Math.max(0, Math.min(th - 1, y + k)) * tw + x) * 2;
+          accX += tmp[j] * ky[k + ry];
+          accY += tmp[j + 1] * ky[k + ry];
+        }
+        const i = (y * tw + x) * 2;
+        out[i] = accX;
+        out[i + 1] = accY;
+        peak = Math.max(peak, Math.abs(accX), Math.abs(accY));
+      }
+    }
+    const pixels = useBmp ? bmpPixels(tw, th) : pngPixels(tw, th);
+    if (!pixels) return null;
+    const { data, stride, start, step, red } = pixels;
+    const scale = peak * 2;
+    for (let y = 0, i = 0; y < th; y++) {
+      for (let x = 0, p = start + y * stride; x < tw; x++, i += 2, p += step) {
+        data[p + red] = Math.round((out[i] / scale + .5) * 255);
+        data[p + 1] = Math.round((out[i + 1] / scale + .5) * 255);
+      }
+    }
+    // 预模糊后圆角之间的水平等值区依然每列相同（外扩高斯核半径 rx 即可完全包裹平滑过渡带）：
+    // 中段只存 1 列，大幅压缩每帧 Compositor -> Viz PaintFilter 提交的位图像素量，且继续拆下 feGaussianBlur。
+    const r = Math.min(cssR, Math.min(cssW, cssH) * .5);
+    const cap = Math.ceil((r + 3) * tw / cssW) + rx + 2;
+    if (useBmp && 2 * cap + 1 < tw * .75) {
+      function strip(x, width, columns = width) {
+        const tile = bmpPixels(columns, th);
+        for (let y = 0; y < th; y++) {
+          const s = start + y * stride + x * step;
+          tile.data.set(data.subarray(s, s + columns * step), tile.start + y * tile.stride);
+        }
+        return { x: x * cssW / tw, width: width * cssW / tw, height: cssH, href: tile.url() };
+      }
+      return { scale, baked: true, strips: [
+        strip(cap - 2, tw - 2 * cap + 4, 1), strip(0, cap), strip(tw - cap, cap),
+      ] };
+    }
+    return { href: pixels.url(), scale, baked: true };
+  }
+
   function createLens(cssW, cssH, cssR) {
     const hx = cssW * .5, hy = cssH * .5, minHalf = Math.min(hx, hy);
     const dpi = cssW * cssH <= 16000 ? 2 : minHalf < 40 ? 1.5 : Math.min(1, 220 / Math.max(cssW, cssH));
     const still = createGrid(cssW, cssH, cssR, dpi);
-    if (!still) return null;
-    still.buf.set(still.base);
-    const idle = still.encode(still.peak, true);
+    const idle = still && bakeIdle(still, cssW, cssH, cssR);
+    if (!idle) return null;
     // 静态图提前请求解码。动态帧按表面独立隔离工作区，避免同尺寸相邻卡片跨卡划过时互相踩踏缓冲区与高斯缓存。
     const decoded = Promise.all((idle.strips || [idle]).map(part => {
       const preview = new Image();
@@ -3642,23 +3921,29 @@ const liquidGlass = (() => {
   }
 
   function createSurface(el) {
+    const monoOnly = el.classList.contains('draw-card') || el.classList.contains('note-card');
     const fid = `lg-f-${++uid}`;
     const filterEl = mkSvg('filter', { id: fid, filterUnits: 'userSpaceOnUse', 'color-interpolation-filters': 'sRGB', x: 0, y: 0, width: 100, height: 40 });
     const feImg = mkSvg('feImage', { x: 0, y: 0, width: 100, height: 40, preserveAspectRatio: 'none', result: 'raw_map' });
+    // 静态/冻结态（及滚轮卡片常驻）仅挂单节点 dispG 直出 RGBA 物理折射（每卡仅 feMerge + dispG 两步，切页起止 0 节点增删）；
+    // 模糊节点仅在动态追光 live 时接入，三通道棱镜色散仅在独立面板静止悬停追光时按需挂入。
     const feBlur = mkSvg('feGaussianBlur', { in: 'raw_map', stdDeviation: '0.72', edgeMode: 'duplicate', result: 'map' });
-    const dispR = mkSvg('feDisplacementMap', { in: 'SourceGraphic', in2: 'map', scale: 18, xChannelSelector: 'R', yChannelSelector: 'G', result: 'r_raw' });
-    const matR = mkSvg('feColorMatrix', { in: 'r_raw', type: 'matrix', values: '1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0', result: 'r_ch' });
-    const dispG = mkSvg('feDisplacementMap', { in: 'SourceGraphic', in2: 'map', scale: 18, xChannelSelector: 'R', yChannelSelector: 'G', result: 'g_raw' });
-    const matG = mkSvg('feColorMatrix', { in: 'g_raw', type: 'matrix', values: '0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0', result: 'g_ch' });
-    const dispB = mkSvg('feDisplacementMap', { in: 'SourceGraphic', in2: 'map', scale: 18, xChannelSelector: 'R', yChannelSelector: 'G', result: 'b_raw' });
-    const matB = mkSvg('feColorMatrix', { in: 'b_raw', type: 'matrix', values: '0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0', result: 'b_ch' });
-    const blendRG = mkSvg('feBlend', { in: 'r_ch', in2: 'g_ch', mode: 'screen', result: 'rg' });
-    const blendRGB = mkSvg('feBlend', { in: 'rg', in2: 'b_ch', mode: 'screen' });
-    filterEl.append(feImg, feBlur, dispR, matR, dispG, matG, dispB, matB, blendRG, blendRGB);
+    const dispG = mkSvg('feDisplacementMap', { in: 'SourceGraphic', in2: 'raw_map', scale: 18, xChannelSelector: 'R', yChannelSelector: 'G', result: 'g_raw' });
+    let dispR, matR, matG, dispB, matB, blendRG, blendRGB;
+    if (!monoOnly) {
+      dispR = mkSvg('feDisplacementMap', { in: 'SourceGraphic', in2: 'map', scale: 18, xChannelSelector: 'R', yChannelSelector: 'G', result: 'r_raw' });
+      matR = mkSvg('feColorMatrix', { in: 'r_raw', type: 'matrix', values: '1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0', result: 'r_ch' });
+      matG = mkSvg('feColorMatrix', { in: 'g_raw', type: 'matrix', values: '0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0', result: 'g_ch' });
+      dispB = mkSvg('feDisplacementMap', { in: 'SourceGraphic', in2: 'map', scale: 18, xChannelSelector: 'R', yChannelSelector: 'G', result: 'b_raw' });
+      matB = mkSvg('feColorMatrix', { in: 'b_raw', type: 'matrix', values: '0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0', result: 'b_ch' });
+      blendRG = mkSvg('feBlend', { in: 'r_ch', in2: 'g_ch', mode: 'screen', result: 'rg' });
+      blendRGB = mkSvg('feBlend', { in: 'rg', in2: 'b_ch', mode: 'screen' });
+    }
+    filterEl.append(feImg, dispG);
     defs.appendChild(filterEl);
 
     let cssW = 0, cssH = 0, cssR = 16, raf = 0, lens, mapDriver = null, lastMap;
-    // 静态图只在尺寸改变时装配。追光启停只切换模糊节点的输入，不重复上传原图。
+    // 静态预烘焙条带只在尺寸改变时装配为 idle_map，静态/冻结态由三路位移直连（无 feGaussianBlur）。
     function installIdleMap(parts) {
       while (filterEl.firstChild !== feImg) filterEl.firstChild.remove();
       if (!parts) return;
@@ -3703,17 +3988,34 @@ const liquidGlass = (() => {
     function renderMap(map) {
       if (map.href && (map.href !== lastMap?.href || !feImg.hasAttribute('href'))) {
         feImg.setAttribute('href', map.href);
-      }
-      if (Boolean(map.strips) !== Boolean(lastMap?.strips)) {
-        feBlur.setAttribute('in', map.strips ? 'idle_map' : 'raw_map');
-      }
-      if (map.strips && feImg.hasAttribute('href')) {
+      } else if (map.strips && feImg.hasAttribute('href')) {
         feImg.removeAttribute('href');
       }
-      if (map.scale !== lastMap?.scale) {
-        setScale(dispR, map.scale * 1.045);
+      const live = !map.baked;
+      const wasLive = Boolean(lastMap && !lastMap.baked);
+      if (live !== wasLive) {
+        if (live) {
+          if (monoOnly) feImg.after(feBlur);
+          else {
+            feImg.after(feBlur, dispR, matR);
+            dispG.after(matG, dispB, matB, blendRG, blendRGB);
+          }
+        } else {
+          feBlur.remove();
+          if (!monoOnly) {
+            for (const n of [dispR, matR, matG, dispB, matB, blendRG, blendRGB]) n.remove();
+          }
+        }
+      }
+      const src = map.baked ? (map.strips ? 'idle_map' : 'raw_map') : 'map';
+      const prevSrc = lastMap ? (lastMap.baked ? (lastMap.strips ? 'idle_map' : 'raw_map') : 'map') : '';
+      if (src !== prevSrc) dispG.setAttribute('in2', src);
+      if (map.scale !== lastMap?.scale || (live && !wasLive && !monoOnly)) {
         setScale(dispG, map.scale);
-        setScale(dispB, map.scale * .955);
+        if (live && !monoOnly) {
+          setScale(dispR, map.scale * 1.045);
+          setScale(dispB, map.scale * .955);
+        }
       }
       lastMap = map;
     }
@@ -3722,6 +4024,8 @@ const liquidGlass = (() => {
       cancelAnimationFrame(raf);
       raf = 0;
       lastStep = 0;
+      st.amp = st.tAmp = 0;
+      if (lens && lastMap !== lens.idle) renderMap(lens.idle);
     }
     function reset() {
       const wasTracking = tracking.delete(el);
@@ -3858,7 +4162,7 @@ const liquidGlass = (() => {
   addEventListener('pointerup', e => {
     if (!frozen() && tracking.size) reset(e.pointerType === 'touch' ? null : e.target);
   }, true);
-  return { sync, ensure, prepareSurface, parkSurface, reset, freeze, prepare, animating };
+  return { enabled: true, sync, ensure, prepareSurface, parkSurface, reset, freeze, prepare, animating };
 })();
 
 // ================= 启动：主图与稳态雨景就绪后同帧丝滑揭幕 =================
@@ -3882,8 +4186,17 @@ function finishOpening() {
   for (const panel of [copyURL, copyKey]) panel.style.removeProperty('inline-size');
   if (stages.home.classList.contains('taken')) stages.home.classList.remove('intro');
   else if (stages.home.classList.contains('intro')) clearEntrance(stages.home);
-  if (window.requestIdleCallback) requestIdleCallback(() => cardWarmup.schedule(), { timeout: 200 });
-  else setTimeout(cardWarmup.schedule, 48);
+  const runIdle = (fn, ms) => window.requestIdleCallback ? requestIdleCallback(fn, { timeout: ms + 240 }) : setTimeout(fn, ms);
+  if (liquidGlass.enabled) runIdle(() => cardWarmup.schedule(), 48);
+  else {
+    runIdle(() => { if (!animatingView() && !document.hidden) flushQuota(); }, 180);
+    runIdle(() => {
+      if (!animatingView() && !document.hidden) {
+        flushPools();
+        requestAnimationFrame(() => { if (!animatingView() && stages.draw.hasAttribute('data-parked')) poolWheel.premeasure(); });
+      }
+    }, 340);
+  }
 }
 
 async function revealPage() {
@@ -3925,7 +4238,7 @@ async function revealPage() {
   // 一次取到含 delay 和 ::after 的整组 CSS 动画，取消、弱动效及提前切页也可收尾。
   openingTimer = setTimeout(finishOpening, 4200);
   const intro = document.getAnimations().filter(a =>
-    ['hero-in', 'mark-in', 'mark-line', 'rise', 'glass-fade', 'fade'].includes(a.animationName));
+    ['hero-in', 'hero-in-lite', 'mark-in', 'mark-in-lite', 'mark-line', 'rise', 'glass-fade', 'fade'].includes(a.animationName));
   Promise.allSettled(intro.map(a => a.finished)).then(finishOpening);
 }
 // 品牌字的底边跟随复制胶囊的实际位置（各断点下胶囊高度不同），用 offsetTop 不受入场位移影响
@@ -3976,7 +4289,9 @@ function showStill() {
   window.discardRainPreload?.();
   img.hidden = Boolean(img.complete && !img.naturalWidth);
   fx.hidden = true;
-  if (navStep && navFrame === -1) navFrame = requestAnimationFrame(navStep);
+  if (navStep && navFrame === -1) navFrame = requestAnimationFrame(runNavFrame);
+  poolWheel.rehome();
+  rehomeCounts();
   paintScene();
 }
 
@@ -4014,8 +4329,9 @@ async function syncHero() {
   }
   if (decoding === src || !img.complete) return;
   decoding = src;
+  const mobile = portrait || isMobileDevice();
   const token = ++generation;
-  const bitmap = await cachedHeroBitmap(src);
+  const bitmap = mobile ? null : await cachedHeroBitmap(src);
   try {
     if (!bitmap) await img.decode();
   } catch {
@@ -4028,17 +4344,16 @@ async function syncHero() {
   if (token !== generation) { bitmap?.close(); return; }
   decoding = '';
   if (src !== img.currentSrc || !img.complete || !img.naturalWidth) { bitmap?.close(); return; }
-  const mobile = portrait || matchMedia('(max-width: 1024px)').matches;
   rainSrc = src;
   rain = window.startRain(fx, img, {
-    bitmap, assetRect: rect, anchor: eyeX, crop: getCrop(rect),
+    bitmap, mobile, assetRect: rect, anchor: eyeX, crop: getCrop(rect),
     camera: { hero: pose.hero, pan, tilt, zoom },
     focus: clamp01(pose.hero),
     beforeFrame: runBeforeRainFrame,
     isAlreadyVisible: () => revealed,
-    powerPreference: mobile ? 'low-power' : 'default',
-    maxDpr: mobile ? 2 : Infinity,
-    pixelBudget: mobile ? 1_600_000 : Infinity,
+    powerPreference: mobile ? 'low-power' : 'high-performance',
+    maxDpr: mobile ? 1.75 : Infinity,
+    pixelBudget: mobile ? 960_000 : Infinity,
     maxFps: mobile ? 60 : Infinity
   });
   bitmap?.close();

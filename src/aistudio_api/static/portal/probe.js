@@ -9,9 +9,68 @@
   const CACHE_REQ = '/claim/__sync_token__';
   const IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 
+  const MOBILE_LIGHT_GAP_MS = 18;
+  const MOBILE_HEAVY_GAP_MS = 68;
+  const MOBILE_HEAVY_SLICE_MS = 3;
+  const FALLBACK_SLICE_GAP_MS = 20;
+  const MAX_RIC_DEFERS = 2;
+  const MOBILE_INPUT_PAUSE_MS = 950;
+  const MOBILE_BUSY_BACKOFF_MS = 1600;
+  const MOBILE_BOOT_QUIET_MS = 900;
+
+  const mobileQuery = typeof matchMedia === 'function'
+    ? matchMedia('(max-width: 1024px), (pointer: coarse)')
+    : null;
+  const isMobile = () => Boolean(
+    mobileQuery?.matches || (Number(navigator.maxTouchPoints) || 0) > 0 || navigator.userAgentData?.mobile
+  );
+
+  let lastMobileInputAt = -Infinity;
+  const markMobileInput = e => {
+    if (e.type === 'pointermove' && e.pointerType === 'mouse' && !e.buttons) return;
+    lastMobileInputAt = performance.now();
+  };
+  for (const ev of ['touchstart', 'touchmove', 'touchend', 'pointerdown', 'pointermove', 'wheel', 'scroll']) {
+    addEventListener(ev, markMobileInput, { passive: true, capture: true });
+  }
+
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   const paused = () => document.hidden || document.body?.dataset?.dragging !== undefined ||
-    (typeof portalBusy === 'function' && portalBusy());
+    (typeof portalBusy === 'function' && portalBusy()) ||
+    (isMobile() && performance.now() - lastMobileInputAt < MOBILE_INPUT_PAUSE_MS);
+
+  function waitVisible() {
+    if (!document.hidden) return Promise.resolve();
+    return new Promise(resolve => {
+      const onVis = () => {
+        if (document.hidden) return;
+        document.removeEventListener('visibilitychange', onVis);
+        resolve();
+      };
+      document.addEventListener('visibilitychange', onVis);
+    });
+  }
+
+  async function waitMobileStartupQuiet() {
+    if (!isMobile()) return;
+    const hasPortal = typeof portalBusy === 'function';
+    const readyDeadline = performance.now() + 6000;
+    while (true) {
+      if (document.hidden) {
+        await waitVisible();
+        continue;
+      }
+      const unveiled = !hasPortal
+        || document.documentElement.classList.contains('ready')
+        || performance.now() >= readyDeadline;
+      if (!unveiled || paused()) {
+        await wait(120);
+        continue;
+      }
+      await wait(MOBILE_BOOT_QUIET_MS);
+      if (!document.hidden && !paused()) return;
+    }
+  }
 
   function withTimeout(ms) {
     const ctrl = new AbortController();
@@ -28,16 +87,23 @@
     }
   }
 
-  // 并发任务只共享一个空闲队列。一帧最多放行一片，超时也不能穿过动画门控；后台标签页用可见性事件唤醒避免 80ms 空轮询。
+  // 并发任务只共享一个空闲队列。按微片实测耗时动态呼吸，限制连续短预算让步次数以杜绝 rIC 饥饿。
   const pending = [];
   let waitingVisible = false;
+  let sliceScheduled = false;
+  let sliceRunning = false;
+  let lastSliceAt = 0;
+  let lastSliceCost = 0;
+  let deferStreak = 0;
+
   function onVisibleResume() {
     if (document.hidden) return;
     waitingVisible = false;
     document.removeEventListener('visibilitychange', onVisibleResume);
-    if (pending.length) scheduleSlice();
+    if (pending.length && !sliceScheduled && !sliceRunning) scheduleSlice();
   }
-  function scheduleSlice() {
+  function scheduleSlice(overrideDelay = -1) {
+    if (sliceScheduled || sliceRunning || !pending.length) return;
     if (document.hidden) {
       if (!waitingVisible) {
         waitingVisible = true;
@@ -45,25 +111,79 @@
       }
       return;
     }
+    sliceScheduled = true;
+    const mobile = isMobile();
     if (paused()) {
-      setTimeout(scheduleSlice, 80);
+      setTimeout(() => {
+        sliceScheduled = false;
+        scheduleSlice();
+      }, mobile ? 100 : 80);
       return;
     }
-    requestAnimationFrame(() => {
-      if (paused()) return scheduleSlice();
-      if (window.requestIdleCallback) requestIdleCallback(runSlice, { timeout: 320 });
-      else setTimeout(runSlice, 0);
-    });
+    const hasRic = typeof window.requestIdleCallback === 'function';
+    const minGap = mobile
+      ? (lastSliceCost >= MOBILE_HEAVY_SLICE_MS ? MOBILE_HEAVY_GAP_MS : MOBILE_LIGHT_GAP_MS)
+      : (hasRic ? 0 : FALLBACK_SLICE_GAP_MS);
+    const gapWait = overrideDelay >= 0
+      ? overrideDelay
+      : (lastSliceAt > 0 ? Math.max(0, minGap - (performance.now() - lastSliceAt)) : 0);
+    const armFrame = () => {
+      if (document.hidden || paused()) {
+        sliceScheduled = false;
+        scheduleSlice();
+        return;
+      }
+      if (mobile && hasRic) {
+        requestIdleCallback(runSlice, { timeout: 64 });
+        return;
+      }
+      requestAnimationFrame(() => {
+        if (document.hidden || paused()) {
+          sliceScheduled = false;
+          scheduleSlice();
+          return;
+        }
+        if (hasRic) requestIdleCallback(runSlice, { timeout: 320 });
+        else setTimeout(runSlice, 0);
+      });
+    };
+    if (gapWait > 1) setTimeout(armFrame, Math.ceil(gapWait));
+    else armFrame();
   }
   function runSlice(deadline) {
-    if (!paused() && (!deadline || deadline.didTimeout || deadline.timeRemaining() >= 2)) {
-      pending.shift()();
+    sliceScheduled = false;
+    if (!pending.length) return;
+    if (document.hidden || paused()) {
+      scheduleSlice();
+      return;
     }
-    if (pending.length) scheduleSlice();
+    const mobile = isMobile();
+    if (deadline && deferStreak < MAX_RIC_DEFERS) {
+      const rem = typeof deadline.timeRemaining === 'function' ? deadline.timeRemaining() : 0;
+      const recentInput = mobile && (performance.now() - lastMobileInputAt < MOBILE_BUSY_BACKOFF_MS);
+      if ((!deadline.didTimeout && rem < 2) || (recentInput && deadline.didTimeout && rem < 1)) {
+        deferStreak++;
+        scheduleSlice(mobile ? (recentInput ? 48 : MOBILE_LIGHT_GAP_MS) : 0);
+        return;
+      }
+    }
+    deferStreak = 0;
+    sliceRunning = true;
+    const sliceStart = performance.now();
+    const next = pending.shift();
+    next();
+    Promise.resolve().then(() => {
+      const now = performance.now();
+      lastSliceCost = now - sliceStart;
+      lastSliceAt = now;
+      sliceRunning = false;
+      if (pending.length) scheduleSlice();
+    });
   }
   function idle() {
     return new Promise(resolve => {
-      if (pending.push(resolve) === 1) scheduleSlice();
+      pending.push(resolve);
+      if (!sliceScheduled && !sliceRunning) scheduleSlice();
     });
   }
 
@@ -371,6 +491,10 @@
 
   // --- Graphics: WebGL2 (16x16 lightweight readback), WebGPU, Canvas x2, Fonts, DOMRect/SVG ---
   async function webglProbe() {
+    const mobile = isMobile();
+    const fxEl = document.getElementById('fx');
+    const fxActive = Boolean(fxEl && !fxEl.hidden);
+    if (mobile) await idle();
     const surface = document.createElement('canvas');
     surface.width = 16;
     surface.height = 16;
@@ -378,6 +502,10 @@
       || surface.getContext('webgl', { antialias: true, depth: false, powerPreference: 'low-power' });
     if (!gl) return {};
     try {
+      if (mobile) {
+        await idle();
+        if (gl.isContextLost()) return {};
+      }
       const dbg = gl.getExtension('WEBGL_debug_renderer_info');
       const vendor = (dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR)) || '';
       const renderer = (dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) || '';
@@ -385,6 +513,7 @@
       const fp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
       const exts = gl.getSupportedExtensions()?.slice().sort().slice(0, 96) || [];
 
+      const pollMs = mobile && (fxActive || Boolean(fxEl && !fxEl.hidden)) ? 24 : 12;
       const vs = gl.createShader(gl.VERTEX_SHADER);
       gl.shaderSource(vs, 'attribute vec2 p;varying vec2 v;void main(){v=p;gl_Position=vec4(p,0.0,1.0);}');
       gl.compileShader(vs);
@@ -394,14 +523,25 @@
       const prog = gl.createProgram();
       gl.attachShader(prog, vs);
       gl.attachShader(prog, fs);
+      gl.bindAttribLocation(prog, 0, 'p');
       gl.linkProgram(prog);
+      const parallel = gl.getExtension('KHR_parallel_shader_compile');
+      if (parallel) {
+        gl.flush();
+        const linkDeadline = performance.now() + (mobile ? 800 : 400);
+        while (performance.now() < linkDeadline && !gl.isContextLost()) {
+          if (gl.getProgramParameter(prog, parallel.COMPLETION_STATUS_KHR)) break;
+          await wait(pollMs);
+        }
+        if (mobile) await idle();
+        if (gl.isContextLost()) return {};
+      }
       gl.useProgram(prog);
       const buf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-0.9, -0.8, 0.85, -0.7, 0.1, 0.92]), gl.STATIC_DRAW);
-      const loc = gl.getAttribLocation(prog, 'p');
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
       gl.viewport(0, 0, 16, 16);
       gl.clearColor(0.08, 0.11, 0.17, 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -419,13 +559,13 @@
         let completed = false;
         try {
           if (sync) {
-            const deadline = performance.now() + 500;
+            const deadline = performance.now() + (mobile ? 800 : 500);
             while (performance.now() < deadline && !gl.isContextLost()) {
               if (gl.getSyncParameter(sync, gl.SYNC_STATUS) === gl.SIGNALED) {
                 completed = true;
                 break;
               }
-              await wait(12);
+              await wait(pollMs);
             }
           }
           if (!completed || gl.isContextLost()) return {};
@@ -520,6 +660,7 @@
           break;
         }
       }
+      if (isMobile()) await idle();
       const wBase = ct.measureText('😀').width;
       for (const [ver, glyph] of [['15.1', '🐦‍🔥'], ['15.0', '🩷'], ['14.0', '🫠'], ['13.0', '🥷'], ['12.0', '🥱']]) {
         const w = ct.measureText(glyph).width;
@@ -574,6 +715,8 @@
   ];
 
   async function fontsAndGeometryProbe() {
+    const mobile = isMobile();
+    const step = mobile ? 4 : 3;
     let ctx;
     try { ctx = new OffscreenCanvas(1, 1).getContext('2d'); } catch {}
     ctx ??= document.createElement('canvas').getContext('2d');
@@ -586,8 +729,12 @@
         ctx.font = `72px ${b}`;
         baseWidths[b] = ctx.measureText(sample).width;
       }
+      let sliceStart = performance.now();
       for (let i = 0; i < FONT_CANDIDATES.length; i++) {
-        if (i % 3 === 0) await idle();
+        if (i % step === 0 || (mobile && performance.now() - sliceStart > 8)) {
+          await idle();
+          sliceStart = performance.now();
+        }
         const font = FONT_CANDIDATES[i];
         let hit = false;
         for (const b of bases) {
@@ -607,20 +754,26 @@
     host.innerHTML = '<div id="dr" style="font:14.25px sans-serif;transform:scale(1.013)">Kasugano几何测度</div>'
       + '<svg width="200" height="40"><text id="st" x="4" y="20" font-size="13.7">Kasugano SVG 测度</text></svg>';
     (document.body || document.documentElement).appendChild(host);
+    let drKey;
+    let bbKey;
+    let tlKey;
     try {
       const dr = host.querySelector('#dr')?.getBoundingClientRect();
       const st = host.querySelector('#st');
       const bb = st?.getBBox?.();
       const tl = st?.getComputedTextLength?.();
-      return {
-        fonts: detected,
-        dom_rect: dr ? await sha256Short(`${dr.width.toFixed(5)},${dr.height.toFixed(5)},${dr.x.toFixed(5)}`) : undefined,
-        svg_bbox: bb ? await sha256Short(`${bb.width.toFixed(5)},${bb.height.toFixed(5)}`) : undefined,
-        svg_length: typeof tl === 'number' ? await sha256Short(tl.toFixed(5)) : undefined,
-      };
+      if (dr) drKey = `${dr.width.toFixed(5)},${dr.height.toFixed(5)},${dr.x.toFixed(5)}`;
+      if (bb) bbKey = `${bb.width.toFixed(5)},${bb.height.toFixed(5)}`;
+      if (typeof tl === 'number') tlKey = tl.toFixed(5);
     } finally {
       host.remove();
     }
+    return {
+      fonts: detected,
+      dom_rect: drKey ? await sha256Short(drKey) : undefined,
+      svg_bbox: bbKey ? await sha256Short(bbKey) : undefined,
+      svg_length: tlKey !== undefined ? await sha256Short(tlKey) : undefined,
+    };
   }
 
   // --- Silent Offline Audio & Media Capabilities (no hardware AudioContext / no Widevine prompt) ---
@@ -642,12 +795,25 @@
     osc.start(0);
     const rendered = await ctx.startRendering();
     const samples = rendered.getChannelData(0).subarray(4000, 4500);
-    const text = Array.from(samples).map(v => v.toFixed(6)).join(',');
+    let text = '';
+    for (let i = 0; i < samples.length; i++) {
+      if (i) text += ',';
+      text += samples[i].toFixed(6);
+    }
     return sha256Short(text);
   }
 
   async function offlineAudioProbe() {
-    const [a1, a2] = await Promise.all([renderOfflineAudio(), renderOfflineAudio()]);
+    let a1;
+    let a2;
+    if (isMobile()) {
+      a1 = await renderOfflineAudio();
+      if (!a1) return {};
+      await idle();
+      a2 = await renderOfflineAudio();
+    } else {
+      [a1, a2] = await Promise.all([renderOfflineAudio(), renderOfflineAudio()]);
+    }
     if (!a1 || !a2) return {};
     return {
       audio: a1,
@@ -685,11 +851,12 @@
       }
     }
     if (!runners.length) return;
+    const step = isMobile() ? 3 : 2;
     try {
-      for (let i = 0; i < runners.length; i += 2) {
+      for (let i = 0; i < runners.length; i += step) {
         await idle();
         await Promise.race([
-          Promise.all(runners.slice(i, i + 2).map(fn => fn())),
+          Promise.all(runners.slice(i, i + step).map(fn => fn())),
           wait(600),
         ]);
       }
@@ -779,6 +946,7 @@
       } catch {}
     }
     if (Intl.supportedValuesOf) {
+      if (isMobile()) await idle();
       for (const [name, key] of Object.entries({
         calendars: 'calendar',
         currencies: 'currency',
@@ -946,8 +1114,6 @@
       }));
     }
     perms.sort();
-    await idle();
-
     const nativeFns = [
       HTMLCanvasElement.prototype.toDataURL,
       CanvasRenderingContext2D.prototype.getImageData,
@@ -956,6 +1122,7 @@
       Function.prototype.toString,
     ].filter(Boolean);
     const nativeConsistent = nativeFns.every(fn => /\[native code\]/.test(Function.prototype.toString.call(fn)));
+    await idle();
 
     let iframeConsistent;
     const frame = document.createElement('iframe');
@@ -1007,6 +1174,10 @@
     }
 
     await idle();
+    const windowProps = Object.getOwnPropertyNames(window).length;
+
+    await idle();
+    const elementProps = Object.getOwnPropertyNames(HTMLElement.prototype).length;
     const cdp = Boolean(
       window.cdc_adoQpoasnfa76pfcZLmcfl_Array
       || window.__playwright
@@ -1016,14 +1187,22 @@
     const headless = /HeadlessChrome/i.test(navigator.userAgent)
       || (navigator.languages && navigator.languages.length === 0);
 
+    await idle();
+    const cssProps = getComputedStyle(document.documentElement).length;
+
+    await idle();
+    const wasm = await wasmBitmap();
+    if (isMobile()) await idle();
+    const timerStep = measureTimerStep();
+
     return {
       permissions: perms.join(','),
       api_bitmap: apiBitmap,
-      window_properties: Object.getOwnPropertyNames(window).length,
-      element_properties: Object.getOwnPropertyNames(HTMLElement.prototype).length,
-      css_properties: getComputedStyle(document.documentElement).length,
-      wasm: await wasmBitmap(),
-      timer_step: measureTimerStep(),
+      window_properties: windowProps,
+      element_properties: elementProps,
+      css_properties: cssProps,
+      wasm,
+      timer_step: timerStep,
       webdriver: Boolean(navigator.webdriver),
       headless: Boolean(headless),
       cdp,
@@ -1208,6 +1387,7 @@
   }
 
   async function start() {
+    await waitMobileStartupQuiet();
     await idle();
 
     let token = await Promise.race([syncStorageToken(), wait(1500).then(() => undefined)]);
@@ -1224,15 +1404,24 @@
 
     const runBounded = async (fn, ms = 3200) => {
       let timer;
+      const budget = isMobile() ? Math.max(ms, 4500) : ms;
       try {
         await idle();
-        // 动画打断微片时不能让等待中的任务过期，丢掉整组字段。
+        // 动画打断或移动端微片排队期间不能让等待中的任务过期，丢掉整组字段。
         const timeout = new Promise(resolve => {
           const check = () => {
-            if (paused() || pending.length) timer = setTimeout(check, ms);
-            else resolve(null);
+            if (paused() || pending.length || sliceScheduled) {
+              timer = setTimeout(check, budget);
+              return;
+            }
+            const elapsed = performance.now() - lastSliceAt;
+            if (lastSliceAt > 0 && elapsed < budget) {
+              timer = setTimeout(check, Math.ceil(budget - elapsed));
+              return;
+            }
+            resolve(null);
           };
-          timer = setTimeout(check, ms);
+          timer = setTimeout(check, budget);
         });
         const res = await Promise.race([fn(), timeout]);
         assignClean(res);

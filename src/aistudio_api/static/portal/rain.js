@@ -10,19 +10,12 @@
   // All UVs use a top-left origin (as do the unflipped HTML images).
   // Both passes project in the original world. Convert only at the final sample,
   // after applying refraction, so a half-width asset doesn't halve the bend.
-  // When focus > 0 (Page 2 draw view), apply a two-part DI colorist & anime ocular VFX pass:
-  // 1) Skin-immune Left + Bottom L-zone high-chroma restraint: low-chroma skin, blush, sclera and hair
-  //    (C <= 0.085) remain 100% untouched everywhere, while competing high-saturation neon patches on
-  //    the left and bottom gently step back in chroma so the girl's complexion stays pure and radiant.
-  // 2) Right-eye jewel fire + anime quivering specular highlights ("颤动式高光波动"): multi-harmonic
-  //    3-7 Hz micro-tremor catchlight displacement, pulsing corneal star-glint corona around (0.6345, 0.4590),
-  //    and trembling liquid-crystal waves along facet ridges and the lower concave water crescent.
-  const buildSampleHero = detailPass => `
-    uniform vec4 assetRect;
-    uniform int useRightEye;
-    uniform float focus;
-    uniform vec2 irisPulse; // x: simultaneous whole-iris saturation pulse [0..1], y: per-burst color seed * 1.7
-
+  // Page 2 steady-state color grading (focus = 1, irisPulse = 0, lod = 0: L-zone high-chroma
+  // restraint + ocular Oklab detailPass + obsidian lash anchor + jewel baseline chroma) is
+  // pre-baked once into gradedHero (texture unit 3) with a full hardware mipchain, eliminating
+  // per-frame full-screen/particle Oklab + dual-tap detailPass overhead, sub-pixel detailPass
+  // zoom ringing, and background-vs-droplet ocular clarity seams.
+  const colorMathGLSL = `
     vec3 srgbToLinear(vec3 c) {
       c = clamp(c, 0.0, 1.0);
       vec3 lo = c / 12.92;
@@ -60,42 +53,61 @@
         -1.2684380046 * (l_ * l_ * l_) + 2.6097574011 * (m_ * m_ * m_) - 0.3413193965 * (s_ * s_ * s_),
         -0.0041960863 * (l_ * l_ * l_) - 0.7034186147 * (m_ * m_ * m_) + 1.7076147010 * (s_ * s_ * s_)
       );
-    }
+    }`;
 
-    vec4 gradeHero(vec2 worldUV) {
-      vec2 texUV = (worldUV - assetRect.xy) / assetRect.zw;
-      vec4 base = textureLod(hero, texUV, lod);
-      if (focus <= 0.001) return base;
+  // hero is uploaded with UNPACK_FLIP_Y_WEBGL = false (image row 0 at texture memory row 0 / texUV.y = 0).
+  // In an FBO attachment, texUV = (0, 0) corresponds to NDC (-1, -1), so bakeVS must NOT flip Y.
+  const bakeVS = `#version 300 es
+    uniform vec4 assetRect;
+    out vec2 texUV;
+    out vec2 worldUV;
+    void main() {
+      vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+      texUV = p;
+      worldUV = assetRect.xy + p * assetRect.zw;
+      gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+    }`;
 
+  const bakeFS = `#version 300 es
+    precision highp float;
+    precision highp sampler2D;
+    uniform sampler2D hero;
+    uniform int useRightEye;
+    in vec2 texUV;
+    in vec2 worldUV;
+    out vec4 color;
+    ${colorMathGLSL}
+    void main() {
+      vec4 base = textureLod(hero, texUV, 0.0);
       bool fullDesktop = useRightEye != 0;
       vec2 eyeCenter = fullDesktop ? vec2(0.6388, 0.5098) : vec2(0.3738, 0.5048);
-      vec2 eyeRadii  = vec2(0.0520, 0.0740);
-      vec2 rel = (worldUV - eyeCenter) / eyeRadii;
+      vec2 rel = (worldUV - eyeCenter) / vec2(0.0520, 0.0740);
       float d2 = dot(rel, rel);
 
-      // Spatial L-zone mask (Left + Bottom, plus subtle far-right margin) outside the focal eye
       float leftZone = fullDesktop ? (1.0 - smoothstep(0.32, 0.55, worldUV.x)) : 0.0;
       float bottomZone = smoothstep(0.54, 0.74, worldUV.y);
       float edgeMargin = fullDesktop ? (0.24 * smoothstep(0.76, 0.92, worldUV.x)) : 0.0;
       float lZone = max(1.0 - (1.0 - leftZone) * (1.0 - bottomZone), edgeMargin);
       float d = d2 < 2.25 ? sqrt(d2) : 2.0;
       float eyeProtect = d2 < 2.25 ? (1.0 - smoothstep(0.95, 1.50, d)) : 0.0;
-      float zoneWeight = lZone * (1.0 - eyeProtect) * focus;
+      float zoneWeight = lZone * (1.0 - eyeProtect);
 
-      // Fast exit when pixel is neither in the iris envelope (d < 1.14) nor in the Left/Bottom L-zone
-      if (d2 >= 1.2996 && zoneWeight <= 0.002) return base;
-      // Verified 4-FMA zero-pow Oklab chroma upper-bound pre-filter (0 false negatives for C > 0.085, cuts 65% Oklab work)
+      if (d2 >= 1.2996 && zoneWeight <= 0.002) {
+        color = base;
+        return;
+      }
       float rgbMax = max(base.r, max(base.g, base.b));
       vec2 rgBg = vec2(base.r - base.g, base.b - base.g);
       vec2 abProxy = vec2(0.24272 * rgBg.x + 0.06485 * rgBg.y, 0.09024 * rgBg.x - 0.30702 * rgBg.y);
-      if (d2 >= 1.2996 && dot(abProxy, abProxy) < 0.00385 * (0.32 + rgbMax)) return base;
+      if (d2 >= 1.2996 && dot(abProxy, abProxy) < 0.00385 * (0.32 + rgbMax)) {
+        color = base;
+        return;
+      }
 
       vec3 baseLin = srgbToLinear(base.rgb);
       vec3 lab = linearToOklab(baseLin);
       float C = length(lab.yz);
 
-      // 1. Skin-immune Left + Bottom high-chroma restraint:
-      //    Skin, blush, sclera and hair (C <= 0.085) get 0.0 suppression so the girl stays radiant!
       bool lModified = false;
       if (zoneWeight > 0.002) {
         float highChromaQ = smoothstep(0.085, 0.162, C);
@@ -106,19 +118,15 @@
           lModified = true;
         }
         if (d2 >= 1.2996) {
-          if (!lModified) return base;
-          return vec4(linearToSrgb(max(vec3(0.0), oklabToLinear(lab))), base.a);
+          color = lModified ? vec4(linearToSrgb(max(vec3(0.0), oklabToLinear(lab))), base.a) : base;
+          return;
         }
       }
 
-      // 2. Right-Eye Full-Iris (Center-to-Edge) Constant-V Chromatic Micro-Twitch:
-      //    irisWin stays at full 1.0 out to d = 0.95 (covering 100% of the outer iris rim segments!),
-      //    while tightening chromaQ outside d > 0.92 so outer sclera & skin remain untouched.
-      float irisWin = 1.0 - smoothstep(0.95, 1.14, d);
-      float w = irisWin * focus;
+      float w = 1.0 - smoothstep(0.95, 1.14, d);
       if (w <= 0.001) {
-        if (!lModified) return base;
-        return vec4(linearToSrgb(max(vec3(0.0), oklabToLinear(lab))), base.a);
+        color = lModified ? vec4(linearToSrgb(max(vec3(0.0), oklabToLinear(lab))), base.a) : base;
+        return;
       }
 
       float innerIris = 1.0 - smoothstep(0.90, 1.06, d);
@@ -126,21 +134,18 @@
       float catchMask = smoothstep(0.86, 0.93, lab.x) * (1.0 - smoothstep(0.030, 0.058, C));
       float limbalRing = smoothstep(0.72, 0.94, d) * (1.0 - smoothstep(0.96, 1.08, d));
 
-      ${detailPass ? `
-      vec3 blurLin = srgbToLinear(textureLod(hero, texUV, lod + 1.8).rgb);
+      vec3 blurLin = srgbToLinear(textureLod(hero, texUV, 1.8).rgb);
       vec3 blurLab = linearToOklab(blurLin);
       float detailL = clamp(lab.x - blurLab.x, -0.16, 0.16);
       vec2 detailAB = clamp(lab.yz - blurLab.yz, vec2(-0.075), vec2(0.075));
       float clarityW = w * mix(0.28, 0.80, chromaQ) * (1.0 - 0.65 * catchMask);
       lab.x  += detailL * clarityW;
-      lab.yz += detailAB * (clarityW * 0.65);` : ''}
+      lab.yz += detailAB * (clarityW * 0.65);
 
-      // Steady ocular depth: crisp obsidian lashes/pupil & gentle pastel midtone anchor (time-invariant!)
       float darkQ = smoothstep(0.02, 0.16, lab.x) * (1.0 - smoothstep(0.26, 0.44, lab.x));
       float pastelAnchor = smoothstep(0.66, 0.88, lab.x) * (1.0 - catchMask);
       lab.x -= (0.056 * darkQ + 0.032 * limbalRing * chromaQ + 0.032 * pastelAnchor * chromaQ) * w;
 
-      // Baseline jewel color: use post-clarity detailC for true unit hue direction and [5/4] Pade tanh
       vec3 steadyLab = lab;
       float detailC = length(lab.yz);
       if (detailC > 1e-4 && chromaQ > 0.001) {
@@ -153,44 +158,107 @@
         steadyLab.yz = (lab.yz / detailC) * baseC;
       }
       vec3 rawSteadyLin = max(vec3(0.0), oklabToLinear(steadyLab));
-      vec3 steadyLin = mix(rawSteadyLin, clamp(rawSteadyLin, 0.003, 0.965), w);
-
-      // Lock exact peak brilliance V0 = max(R,G,B) of the resting facet (Okhsv constant-Value law):
-      // Shimmer NEVER raises max(R,G,B) above V0 and NEVER raises min(R,G,B), so 0% flashlight is possible!
-      float V0 = clamp(max(max(steadyLin.r, steadyLin.g), steadyLin.b), 0.006, 0.965);
-
-      // Simultaneous whole-iris pure-saturation & opalescent hue pulse (half amplitude, full rim coverage!)
-      float emitMask = chromaQ * (1.0 - catchMask) * w;
-      vec3 finalLin = steadyLin;
-      if (emitMask > 0.002 && detailC > 1e-4 && irisPulse.x > 0.002) {
-        float sAmt = clamp(irisPulse.x * emitMask, 0.0, 1.0);
-        float hueAngle = atan(steadyLab.z, steadyLab.y);
-        // Exact 50% amplitude of the v25 stained-glass filter across 100% of the iris (center to outer edge!)
-        float polarity = sin(irisPulse.y + hueAngle * 0.6);
-        float dTheta = 0.26 * polarity;
-        float dt2 = dTheta * dTheta;
-        float sn = dTheta * (1.0 - dt2 * 0.16605);
-        float cs = 1.0 - dt2 * (0.5 - dt2 * 0.0415);
-        vec2 abScaled = steadyLab.yz * 2.35;
-        vec2 vividAB = vec2(abScaled.x * cs - abScaled.y * sn, abScaled.x * sn + abScaled.y * cs);
-        vec3 candLin = max(vec3(0.002), oklabToLinear(vec3(steadyLab.x, vividAB)));
-
-        float candMin = min(min(candLin.r, candLin.g), candLin.b);
-        candLin = max(vec3(0.002), candLin - vec3(candMin * 0.72));
-
-        // Enforce strict Constant-Peak-Brilliance (max(R,G,B) === V0) and blend at exact half amplitude (0.46 * sAmt)!
-        float candPeak = max(1e-4, max(max(candLin.r, candLin.g), candLin.b));
-        candLin *= V0 / candPeak;
-        finalLin = mix(steadyLin, candLin, 0.46 * sAmt);
-      }
+      vec3 finalLin = mix(rawSteadyLin, clamp(rawSteadyLin, 0.003, 0.965), w);
 
       if (catchMask > 0.001) {
         vec3 sparkle = min(vec3(1.0), baseLin * 1.12 + 0.024);
         finalLin = mix(finalLin, sparkle, catchMask * w);
       }
 
-      return vec4(linearToSrgb(finalLin), base.a);
+      color = vec4(linearToSrgb(finalLin), base.a);
     }`;
+
+  const buildSampleHero = forParticle => {
+    const sample0 = forParticle ? 'SAMPLE_HERO0(texUV, gX, gY, sampLod)' : 'textureLod(hero, texUV, lod)';
+    const sample1 = forParticle ? 'SAMPLE_HERO1(texUV, gX, gY, sampLod)' : 'textureLod(gradedHero, texUV, lod)';
+    const header = forParticle ? `
+    #ifdef MOBILE_GPU
+      #define SAMPLE_HERO0(uv, gx, gy, l) textureLod(hero, uv, l)
+      #define SAMPLE_HERO1(uv, gx, gy, l) textureLod(gradedHero, uv, l)
+    #else
+      #define SAMPLE_HERO0(uv, gx, gy, l) textureGrad(hero, uv, gx, gy)
+      #define SAMPLE_HERO1(uv, gx, gy, l) textureGrad(gradedHero, uv, gx, gy)
+    #endif` : '';
+    const sig = forParticle
+      ? 'vec4 gradeHeroParticle(vec2 worldUV, vec2 texUV, vec2 gX, vec2 gY, float sampLod)'
+      : 'vec4 gradeHero(vec2 worldUV)';
+    const initTexUV = forParticle ? '' : 'vec2 texUV = (worldUV - assetRect.xy) / assetRect.zw;';
+    return `
+    uniform sampler2D gradedHero;
+    uniform vec4 assetRect;
+    uniform int useRightEye;
+    uniform float focus;
+    uniform vec2 irisPulse; // x: simultaneous whole-iris saturation pulse [0..1], y: per-burst color seed * 1.7
+    ${colorMathGLSL}
+    ${header}
+
+    ${sig} {
+      ${initTexUV}
+      if (focus <= 0.001) return ${sample0};
+      bool fullDesktop = useRightEye != 0;
+      vec2 eyeCenter = fullDesktop ? vec2(0.6388, 0.5098) : vec2(0.3738, 0.5048);
+      if (irisPulse.x <= 0.002 || focus <= 0.005) {
+        if (focus >= 0.999) return ${sample1};
+        // Exact 0.000-LSB single-texture region where gradedHero === hero across all mip levels
+        vec2 relSkip = (worldUV - eyeCenter) / vec2(0.0520, 0.0740);
+        if (dot(relSkip, relSkip) >= 1.60 && worldUV.y <= 0.530 &&
+            (!fullDesktop || (worldUV.x >= 0.560 && worldUV.x <= 0.750))) {
+          return ${sample0};
+        }
+        return mix(${sample0}, ${sample1}, focus);
+      }
+
+      vec4 c1 = ${sample1};
+      vec2 rel = (worldUV - eyeCenter) / vec2(0.0520, 0.0740);
+      float d2 = dot(rel, rel);
+      if (d2 >= 1.2996) {
+        return focus >= 0.999 ? c1 : mix(${sample0}, c1, focus);
+      }
+      float d = sqrt(d2);
+      float irisWin = 1.0 - smoothstep(0.95, 1.14, d);
+      if (irisWin <= 0.002) {
+        return focus >= 0.999 ? c1 : mix(${sample0}, c1, focus);
+      }
+
+      vec4 c0 = ${sample0};
+      vec3 baseLin = srgbToLinear(c0.rgb);
+      vec3 baseLab = linearToOklab(baseLin);
+      float C = length(baseLab.yz);
+      float innerIris = 1.0 - smoothstep(0.90, 1.06, d);
+      float chromaQ = smoothstep(mix(0.062, 0.036, innerIris), mix(0.098, 0.068, innerIris), C);
+      float catchMask = smoothstep(0.86, 0.93, baseLab.x) * (1.0 - smoothstep(0.030, 0.058, C));
+      float emitMask = chromaQ * (1.0 - catchMask) * irisWin;
+      if (emitMask <= 0.002) {
+        return focus >= 0.999 ? c1 : mix(c0, c1, focus);
+      }
+
+      vec3 c1Lin = srgbToLinear(c1.rgb);
+      vec3 steadyLab = linearToOklab(c1Lin);
+      float detailC = length(steadyLab.yz);
+      if (detailC <= 1e-4) {
+        return focus >= 0.999 ? c1 : mix(c0, c1, focus);
+      }
+
+      // Lock exact resting peak brilliance V0 = max(R,G,B) (Okhsv constant-Value law, 0% flashlight)
+      float V0 = clamp(max(max(c1Lin.r, c1Lin.g), c1Lin.b), 0.006, 0.965);
+      float sAmt = clamp(irisPulse.x * emitMask, 0.0, 1.0);
+      float hueAngle = atan(steadyLab.z, steadyLab.y);
+      float dTheta = 0.26 * sin(irisPulse.y + hueAngle * 0.6);
+      float dt2 = dTheta * dTheta;
+      float sn = dTheta * (1.0 - dt2 * 0.16605);
+      float cs = 1.0 - dt2 * (0.5 - dt2 * 0.0415);
+      vec2 abScaled = steadyLab.yz * 2.35;
+      vec2 vividAB = vec2(abScaled.x * cs - abScaled.y * sn, abScaled.x * sn + abScaled.y * cs);
+      vec3 candLin = max(vec3(0.002), oklabToLinear(vec3(steadyLab.x, vividAB)));
+      float candMin = min(min(candLin.r, candLin.g), candLin.b);
+      candLin = max(vec3(0.002), candLin - vec3(candMin * 0.72));
+      float candPeak = max(1e-4, max(max(candLin.r, candLin.g), candLin.b));
+      candLin *= V0 / candPeak;
+
+      vec4 pulsed1 = vec4(linearToSrgb(mix(c1Lin, candLin, 0.46 * sAmt)), c1.a);
+      return focus >= 0.999 ? pulsed1 : mix(c0, pulsed1, focus);
+    }`;
+  };
 
   const backgroundVS = `#version 300 es
     uniform vec4 crop;
@@ -208,7 +276,7 @@
     uniform float lod;
     in vec2 uv;
     out vec4 color;
-    ${buildSampleHero(true)}
+    ${buildSampleHero(false)}
     void main() {
       color = gradeHero(uv);
     }`;
@@ -265,7 +333,6 @@
 
     void main() {
       vec2 st = vec2(gl_VertexID & 1, gl_VertexID >> 1);
-      vec2 local = st - .5;
       vec2 pos;
       #ifdef TRAIL
         // Spread births evenly over three seconds. When eyeLag > 0, dualTrail=1 evaluates
@@ -292,8 +359,7 @@
         float f = age / 3.;
         float speed = v0 + 240. * age;
         // World-space emitter: scale the spawn box, not the falling quad.
-        pos = vec2(x, 2160. - 1214.703 - 500. + y * 2.66768);
-        pos.y += (v0 + 120. * age) * age;
+        vec2 basePos = vec2(x, 2160. - 1214.703 - 500. + y * 2.66768 + (v0 + 120. * age) * age);
         float size = mix(50., 200., randomValue(s)) * .5 * mix(.5, 1., f);
         // The JSON omits the renderer defaults. Calibration against 4K
         // desktop frames gives ~3.35 px for the moving core; the transparent
@@ -302,8 +368,22 @@
         // ComputeParticleTrailTangents + ComputeParticlePosition. The shaft
         // is 1:2, centered on the particle, with UV y=0 at the moving head.
         float stretch = clamp(speed * .1, 1., 10.);
-        pos -= local * vec2(w * widthScale, size * .25 * 2. * stretch * lengthScale);
-        uv = st;
+        vec2 quadSize = vec2(w * widthScale, size * .25 * 2. * stretch * lengthScale);
+        // Lossless tight UV envelope around active shaft mask (x in [27..222]/256 with mip margin)
+        const vec4 shaftBox = vec4(0.0820, 0.0, 0.8945, 1.0);
+        vec2 midLocal = .5 * (shaftBox.xy + shaftBox.zw) - .5;
+        vec2 halfSpan = .5 * (shaftBox.zw - shaftBox.xy);
+        // Instance-uniform viewport frustum cull (identical across all 4 quad vertices, zero torn triangles)
+        vec2 cUV = (basePos - midLocal * quadSize) / scene;
+        vec2 hUV = (halfSpan * quadSize) / scene;
+        if (cUV.x + hUV.x <= crop.x || cUV.x - hUV.x >= crop.x + crop.z ||
+            cUV.y + hUV.y <= crop.y || cUV.y - hUV.y >= crop.y + crop.w) {
+          gl_Position = vec4(2,2,2,1);
+          return;
+        }
+        vec2 stCrop = mix(shaftBox.xy, shaftBox.zw, st);
+        pos = basePos - (stCrop - .5) * quadSize;
+        uv = stCrop;
         opacity = min(1., min(f / .3, (1. - f) / .5));
         axis = vec2(-1., 0.);
       #else
@@ -338,13 +418,36 @@
         // dv/dt = g - drag*v. Use the integral directly, even after a frame skip.
         float terminal = 5. * .5 / 2.;
         y += terminal * motionAge + (v0 - terminal) * .5 * (1. - exp(-2. * motionAge));
+        // Per-frame lossless tight UV envelopes around active droplet normals (with >= 4-texel mip margin)
+        const vec4 dropBoxes[5] = vec4[5](
+          vec4(0.0508, 0.1055, 0.8828, 0.8867),
+          vec4(0.0000, 0.0000, 0.9336, 1.0000),
+          vec4(0.0000, 0.0000, 1.0000, 1.0000),
+          vec4(0.0234, 0.0000, 1.0000, 1.0000),
+          vec4(0.0000, 0.0000, 1.0000, 0.9805)
+        );
+        vec4 uvBox = dropBoxes[int(frame)];
+        vec2 midLocal = .5 * (uvBox.xy + uvBox.zw) - .5;
+        vec2 halfSpan = .5 * (uvBox.zw - uvBox.xy);
         axis = vec2(cos(angle), sin(angle));
         vec2 down = vec2(-axis.y, axis.x);
         // Measured local sprite edge = half the overridden size, BEFORE XY scaling.
-        vec2 delta = (axis * local.x + down * local.y) * (size * .5 * widthScale);
-        pos = vec2(x, 2160. - 1148.35242 + y * 1.18549)
-            + delta * vec2(2.02020, 1.18549);
-        uv = vec2((frame + st.x) * .2, st.y);
+        float halfEdge = size * .5 * widthScale;
+        vec2 basisU = vec2(axis.x * 2.02020, axis.y * 1.18549) * halfEdge;
+        vec2 basisV = vec2(down.x * 2.02020, down.y * 1.18549) * halfEdge;
+        vec2 basePos = vec2(x, 2160. - 1148.35242 + y * 1.18549);
+        // Instance-uniform rotated AABB frustum cull (eliminates ~42%-48% off-screen particles at VS stage)
+        vec2 cUV = (basePos + basisU * midLocal.x + basisV * midLocal.y) / scene;
+        vec2 hUV = (abs(basisU) * halfSpan.x + abs(basisV) * halfSpan.y) / scene;
+        if (cUV.x + hUV.x <= crop.x || cUV.x - hUV.x >= crop.x + crop.z ||
+            cUV.y + hUV.y <= crop.y || cUV.y - hUV.y >= crop.y + crop.w) {
+          gl_Position = vec4(2., 2., 2., 1.);
+          return;
+        }
+        vec2 stCrop = mix(uvBox.xy, uvBox.zw, st);
+        vec2 local = stCrop - .5;
+        pos = basePos + basisU * local.x + basisV * local.y;
+        uv = vec2((frame + stCrop.x) * .2, stCrop.y);
       #endif
       // Tangents are normalized before applying refract amount, regardless of size.
       axis *= .05 * strength * opacity;
@@ -357,38 +460,85 @@
     precision highp float;
     precision highp sampler2D;
     uniform sampler2D hero, atlas;
+    uniform vec2 texSize;
     uniform float lod, rainGain;
     in vec2 uv;
     in vec2 sceneUV;
     flat in vec2 axis;
     flat in float opacity;
     out vec4 color;
-    ${buildSampleHero(false)}
+    ${buildSampleHero(true)}
     void main() {
-      #ifdef TRAIL
-        // light_shafts_0 is RG88. ConvertTextureFormat = .rrrg, R is white.
-        float mask = texture(atlas, uv).r;
-        float alpha = opacity * mask * rainGain;
-        if (alpha <= 0.002) discard;
-        vec2 normal = vec2(1., mask * 2. - 1.);
+      #ifdef MOBILE_GPU
+        // Mobile TBDR GPU fast path: early discard before normal math & single-cycle analytical textureLod
+        // (avoids 1/4~1/8 throughput dFdx/dFdy + textureGrad penalty on mobile tile shaders).
+        #ifdef TRAIL
+          if (opacity * rainGain <= 0.004) discard;
+          float mask = texture(atlas, uv).r;
+          float alpha = opacity * mask * rainGain;
+          if (alpha <= 0.004) discard;
+          vec2 normal = vec2(1.0, mask * 2.0 - 1.0);
+          vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
+          float dropLod = lod + (1.0 - mask) * 0.85;
+        #else
+          float alpha = opacity * rainGain;
+          if (alpha <= 0.004) discard;
+          vec2 raw = texture(atlas, uv).rg - (128.5 / 255.0);
+          float r2 = dot(raw, raw);
+          const float dz = 2.05 / 255.0;
+          if (r2 <= dz * dz) discard;
+          vec2 normal = raw * ((1.0 - dz * inversesqrt(r2)) * (2.0 / (1.0 - 2.0 * dz)));
+          vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
+          if (dot(offset, offset) < 6e-8) discard;
+          float dropLod = lod + smoothstep(0.012, 0.16, r2) * 1.55;
+        #endif
+        vec2 worldUV = sceneUV + offset;
+        vec2 texUV = (worldUV - assetRect.xy) / assetRect.zw;
+        color = vec4(gradeHeroParticle(worldUV, texUV, vec2(0.0), vec2(0.0), dropLod).rgb, alpha);
       #else
-        // rain-drops.webp VP8L stores neutral flat exteriors across {128,129}x{128,129} (center 128.5/255).
-        // Radial deadzone (2.05 LSB) discards flat quad exteriors with C^0 rescale.
-        float alpha = opacity * rainGain;
+        #ifdef TRAIL
+          // light_shafts_0 is RG88. ConvertTextureFormat = .rrrg, R is white.
+          float mask = texture(atlas, uv).r;
+          float alpha = opacity * mask * rainGain;
+          vec2 normal = vec2(1.0, mask * 2.0 - 1.0);
+        #else
+          // rain-drops.webp VP8L stores neutral flat exteriors across {128,129}x{128,129} (center 128.5/255).
+          // C^1 smooth radial deadzone (dz = 2.05 LSB, knee = 0.45 LSB) keeps normal & its 1st derivative
+          // continuous and NaN-free across all 2x2 quad helper lanes before taking dFdx/dFdy.
+          float alpha = opacity * rainGain;
+          vec2 raw = texture(atlas, uv).rg - (128.5 / 255.0);
+          float r2 = dot(raw, raw);
+          const float dz = 2.05 / 255.0;
+          const float knee = 0.45 / 255.0;
+          const float uMax = 0.5 - dz;
+          const float normGain = (uMax + knee) / (uMax * uMax);
+          float u = max(0.0, sqrt(r2) - dz);
+          float smoothMag = ((u * u) / (u + knee)) * normGain;
+          vec2 normal = raw * (smoothMag * inversesqrt(max(r2, 1e-12)));
+        #endif
+        vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
+        vec2 worldUV = sceneUV + offset;
+        vec2 texUV = (worldUV - assetRect.xy) / assetRect.zw;
+        // Evaluate screen-space refracted Jacobian derivatives in strictly uniform control flow before any discard.
+        vec2 rawGX = dFdx(texUV);
+        vec2 rawGY = dFdy(texUV);
+
         if (alpha <= 0.002) discard;
-        vec2 raw = texture(atlas, uv).rg - (128.5 / 255.0);
-        float r2 = dot(raw, raw);
-        const float dz = 2.05 / 255.0;
-        if (r2 <= dz * dz) discard;
-        vec2 normal = raw * ((1.0 - dz * inversesqrt(r2)) * (2.0 / (1.0 - 2.0 * dz)));
+        #ifndef TRAIL
+          if (r2 <= dz * dz || dot(offset, offset) < 6e-8) discard;
+        #endif
+
+        // Match baseLod (-0.5 mip bias -> 0.7071x) in flat droplet centers so interiors stay razor-sharp (Mip 0 at 4K),
+        // smoothly rising to full 1.0x isotropic Nyquist footprint on curved meniscus rims (clamped against atlas creases).
+        vec2 spanXY = vec2(length(rawGX * texSize), length(rawGY * texSize));
+        float maxRaw = max(spanXY.x, spanXY.y);
+        float gradScale = mix(0.70710678, 1.0, smoothstep(1.05, 2.2, maxRaw));
+        float maxSpan = exp2(lod + 4.25);
+        vec2 gX = rawGX * (spanXY.x * gradScale > maxSpan ? (maxSpan / spanXY.x) : gradScale);
+        vec2 gY = rawGY * (spanXY.y * gradScale > maxSpan ? (maxSpan / spanXY.y) : gradScale);
+
+        color = vec4(gradeHeroParticle(worldUV, texUV, gX, gY, lod).rgb, alpha);
       #endif
-      vec2 offset = axis * normal.x + vec2(-axis.y, axis.x) * normal.y;
-      #ifndef TRAIL
-        if (dot(offset, offset) < 6e-8) discard;
-      #endif
-      // The scene's copybackground samples the clean image, not other droplets.
-      // Fix the background LOD so steep changes in refraction don't blur the image.
-      color = vec4(gradeHero(sceneUV + offset).rgb, alpha);
     }`;
 
   // Only birth events touch the CPU. The earliest expiry sits at the root of
@@ -532,8 +682,9 @@
       assetRect, anchor, crop: initialCrop, maxDpr = Infinity, pixelBudget = Infinity,
       maxFps = Infinity, dropStrength = 1, streakStrength = 1,
       dropSize = 1, streakWidth = 1, streakLength = 1,
-      powerPreference = 'default'
+      powerPreference = 'default', mobile = false
     } = opts;
+    const isMobile = Boolean(mobile);
 
     let gl;
     try {
@@ -556,6 +707,7 @@
     const textureWidth = img.naturalWidth, textureHeight = img.naturalHeight;
     const frameInterval = 1000 / maxFps;
     let bg, beads, streaks, buffer, emitter, trails, span;
+    let gradedHeroTex = null, bakedUseRight = -1;
     let baseCrop = initialCrop.slice(), baseLod = 0;
     const viewCrop = new Float32Array(initialCrop);
     let camHero = Number(opts.camera?.hero) || 0;
@@ -570,6 +722,30 @@
     let singlesSinceDouble = 1, lastColorSign = 1;
     let waitUntil = 0, shadersReady = false, mapsReady = false, fadeIn = false;
     const parallelCompile = gl.getExtension('KHR_parallel_shader_compile');
+
+    function compileTransientProgram(vs, fs) {
+      const p = gl.createProgram();
+      const shaders = [];
+      for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, source);
+        gl.compileShader(sh);
+        gl.attachShader(p, sh);
+        shaders.push(sh);
+      }
+      gl.linkProgram(p);
+      return { p, shaders, released: false };
+    }
+
+    function releaseTransientProgram(raw) {
+      if (!raw || raw.released) return;
+      raw.released = true;
+      if (!gl.isContextLost()) {
+        for (const sh of raw.shaders) gl.deleteShader(sh);
+        gl.deleteProgram(raw.p);
+      }
+      raw.shaders.length = 0;
+    }
 
     function compileProgram(vs, fs) {
       const p = gl.createProgram();
@@ -600,7 +776,9 @@
         u[name] = gl.getUniformLocation(p, name);
       }
       gl.uniform1i(u.hero, 0);
+      if (u.gradedHero) gl.uniform1i(u.gradedHero, 3);
       gl.uniform4fv(u.assetRect, assetRect);
+      if (u.texSize) gl.uniform2f(u.texSize, textureWidth, textureHeight);
       return { p, u };
     }
 
@@ -612,6 +790,8 @@
       if (unit === 0) {
         gl.texImage2D(gl.TEXTURE_2D, 0, format, gl.RGBA, gl.UNSIGNED_BYTE, opts.bitmap || img);
         gl.generateMipmap(gl.TEXTURE_2D);
+      } else if (unit === 3) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, format, textureWidth, textureHeight, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       } else {
         // Eight original mip levels, stacked vertically by decode_rain.py.
         const channels = format === gl.RG8 ? gl.RG : gl.RED;
@@ -624,34 +804,109 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return tex;
+    }
+
+    function computeUseRight() {
+      const sFull = Math.max(.25, 1 + camZoom);
+      const rightAtFocus = baseCrop[0] + baseCrop[2] * (.5 + (.5 - camPan * .01) / sFull);
+      const thresh = bakedUseRight === 1 ? .657 : bakedUseRight === 0 ? .663 : .66;
+      return rightAtFocus > thresh ? 1 : 0;
+    }
+
+    function bakeGradedHero(useRight, precompiled = null) {
+      const raw = precompiled || compileTransientProgram(bakeVS, bakeFS);
+      const fbo = gl.createFramebuffer();
+      const blendWasOn = gl.isEnabled(gl.BLEND);
+      try {
+        if (!fbo) throw Error('gradedHero FBO alloc failed');
+        const ok = gl.getProgramParameter(raw.p, gl.LINK_STATUS);
+        if (!ok) {
+          const err = [gl.getProgramInfoLog(raw.p), ...raw.shaders.map(s => gl.getShaderInfoLog(s))].join('\n');
+          throw Error(err);
+        }
+        for (const sh of raw.shaders) gl.deleteShader(sh);
+        raw.shaders.length = 0;
+
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gradedHeroTex, 0);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+          throw Error('gradedHero bake FBO incomplete');
+        }
+        gl.viewport(0, 0, textureWidth, textureHeight);
+        if (blendWasOn) gl.disable(gl.BLEND);
+        gl.useProgram(raw.p);
+        gl.uniform1i(gl.getUniformLocation(raw.p, 'hero'), 0);
+        gl.uniform4fv(gl.getUniformLocation(raw.p, 'assetRect'), assetRect);
+        gl.uniform1i(gl.getUniformLocation(raw.p, 'useRightEye'), useRight);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, gradedHeroTex);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        bakedUseRight = useRight;
+      } finally {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        if (fbo) gl.deleteFramebuffer(fbo);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, gradedHeroTex);
+        if (blendWasOn) gl.enable(gl.BLEND);
+        if (canvas.width > 0 && canvas.height > 0) {
+          gl.viewport(0, 0, canvas.width, canvas.height);
+        }
+        gl.useProgram(null);
+        releaseTransientProgram(raw);
+      }
     }
 
     function fitEmitters() {
-      // Stable boxes anchored to the iris. Browser chrome resizing within one
-      // box only moves the camera. Keep the larger box until the next source.
-      const local = assetRect[2] < 1;
+      // Stable boxes anchored to the iris / visible crop. Browser chrome resizing within
+      // one bucket only moves the camera, avoiding unnecessary emitter resets.
+      const subAsset = assetRect[2] < 1;
       const width = baseCrop[2] * 3840;
-      const next = !local ? 0 : width <= 1152 && span !== 1440 ? 1152 : 1440;
-      if (span === next) return;
+      let next = 0;
+      if (subAsset) {
+        next = width <= 1152 && span !== 1440 ? 1152 : 1440;
+      } else if (isMobile) {
+        next = width <= 1600 && span !== 2560 && span !== 3840 ? 1600
+          : width <= 2560 && span !== 3840 ? 2560 : 3840;
+      }
+      const centreX = subAsset
+        ? (assetRect[0] + assetRect[2] * anchor) * 3840 + (.5 - anchor) * next
+        : (baseCrop[0] + baseCrop[2] * .5) * 3840;
+      if (span === next) {
+        if (isMobile && !subAsset && next < 3840) {
+          gl.useProgram(beads.p);
+          gl.uniform2f(beads.u.spawnX, centreX, next + 88 * dropSize);
+          gl.useProgram(streaks.p);
+          gl.uniform2f(streaks.u.spawnX, centreX, next + 20 * streakWidth);
+        }
+        return;
+      }
       span = next;
-      const centre = (assetRect[0] + assetRect[2] * anchor) * 3840 + (.5 - anchor) * span;
+      const bounded = subAsset || (isMobile && next < 3840);
       // Only sprite radii need to extend past the box. Optical bleed is
       // already present in the texture, not part of the emission area.
-      const dropWidth = local ? span + 88 * dropSize : dropSpan;
-      const trailWidth = local ? span + 20 * streakWidth : trailSpan;
-      const drops = Math.ceil(fullDrops * (dropWidth / dropSpan));
-      trails = Math.ceil(fullTrails * (trailWidth / trailSpan));
-      emitter = makeEmitter(drops, 400 * dropWidth / dropSpan);
-      // Pre-roll 60s once during init so all 5,000 droplets start near steady-state age/lifespan distribution on Frame 0
+      const dropWidth = bounded ? span + 88 * dropSize : dropSpan;
+      const trailWidth = bounded ? span + 20 * streakWidth : trailSpan;
+      const dropDensity = isMobile ? .58 : 1;
+      const trailDensity = isMobile ? .65 : 1;
+      const drops = Math.max(1, Math.ceil(fullDrops * (dropWidth / dropSpan) * dropDensity));
+      trails = Math.max(1, Math.ceil(fullTrails * (trailWidth / trailSpan) * trailDensity));
+      emitter = makeEmitter(drops, 400 * (dropWidth / dropSpan) * dropDensity);
+      // Pre-roll 60s once during init so all droplets start near steady-state age/lifespan distribution on Frame 0
       emitter.emit(DROP_PREROLL);
       emitterDirty = true;
       elapsed = 0;
       eyeFreezeRate = eyeLag = 0;
       lastBeadTime = lastStreakTime = lastStreakEpoch = lastEyeLag = lastDualTrail = -1;
       gl.useProgram(beads.p);
-      gl.uniform2f(beads.u.spawnX, local ? centre : 1897.10767, dropWidth);
+      gl.uniform2f(beads.u.spawnX, bounded ? centreX : 1897.10767, dropWidth);
       gl.useProgram(streaks.p);
-      gl.uniform2f(streaks.u.spawnX, local ? centre : 1933.1748, trailWidth);
+      gl.uniform2f(streaks.u.spawnX, bounded ? centreX : 1933.1748, trailWidth);
       gl.uniform1f(streaks.u.trailCount, trails);
     }
 
@@ -669,9 +924,10 @@
     function syncView() {
       if (!viewDirty && !focusDirty) return;
       const viewLod = updateViewCrop();
-      const sFull = Math.max(.25, 1 + camZoom);
-      const rightAtFocus = baseCrop[0] + baseCrop[2] * (.5 + (.5 - camPan * .01) / sFull);
-      const useRight = rightAtFocus > .66 ? 1 : 0;
+      const useRight = computeUseRight();
+      if (gradedHeroTex && useRight !== bakedUseRight) {
+        bakeGradedHero(useRight);
+      }
       for (const { p, u } of [bg, beads, streaks]) {
         gl.useProgram(p);
         if (viewDirty) {
@@ -723,10 +979,7 @@
             canvas.height === Math.max(1, Math.round(ch * dpr))) return;
       }
       dirty = true;
-      if (shadersReady && !mapsReady) {
-        resize();
-        paintBase();
-      }
+      if (shadersReady && !mapsReady) safePaintBase(true);
     }
 
     // Wave intervals doubled (1.36s ~ 5.92s) while preserving 3-band randomness; beatDur (~79ms), echoGap (~26ms)
@@ -822,13 +1075,23 @@
       if (!m) camActiveUntil = 0;
       camMotion = m;
       applyFocusValue(focusVal);
-      if (shadersReady && !mapsReady && (viewDirty || focusDirty)) paintBase();
+      if (shadersReady && !mapsReady && (viewDirty || focusDirty)) safePaintBase();
     }
 
     function setFocus(next) {
       if (stopped) return;
       applyFocusValue(next);
-      if (shadersReady && !mapsReady && focusDirty) paintBase();
+      if (shadersReady && !mapsReady && focusDirty) safePaintBase();
+    }
+
+    function safePaintBase(needResize = false) {
+      try {
+        if (needResize) resize();
+        paintBase();
+      } catch (err) {
+        console.warn('[rain-base]', err);
+        lost();
+      }
     }
 
     function paintBase(pulse = evalIrisPulse(), pulseChanged = true) {
@@ -918,7 +1181,11 @@
     function frame(now) {
       raf = 0;
       if (stopped || document.hidden) return;
-      opts.beforeFrame?.(now);
+      try {
+        opts.beforeFrame?.(now);
+      } catch (err) {
+        console.warn('[rain-beforeFrame]', err);
+      }
       if (stopped || document.hidden) return;
       const forced = dirty || viewDirty || focusDirty || fadeIn || Boolean(activeBurst);
       if (!forced && now + .5 < waitUntil) {
@@ -973,9 +1240,12 @@
       gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
       texture(0, img, gl.RGBA8);
       gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
-      const version = '#version 300 es\n';
+      gradedHeroTex = texture(3, null, gl.RGBA8);
+      const version = '#version 300 es\n' + (isMobile ? '#define MOBILE_GPU\n' : '');
       const trail = version + '#define TRAIL\n';
-      // Kick off all three HLSL compiles in parallel on ANGLE worker threads before querying status
+      // Kick off all four HLSL compiles (including one-shot bake) in parallel on ANGLE worker threads
+      const rawBake = compileTransientProgram(bakeVS, bakeFS);
+      cleanup.push(() => releaseTransientProgram(rawBake));
       const rawBg = compileProgram(backgroundVS, backgroundFS);
       const rawBeads = compileProgram(version + particleVS, version + particleFS);
       const rawStreaks = compileProgram(trail + particleVS, trail + particleFS);
@@ -997,13 +1267,14 @@
 
       const baseReady = (async () => {
         if (parallelCompile) {
-          const progs = [rawBg.p, rawBeads.p, rawStreaks.p];
+          const progs = [rawBake.p, rawBg.p, rawBeads.p, rawStreaks.p];
           while (!stopped) {
             if (progs.every(p => gl.getProgramParameter(p, parallelCompile.COMPLETION_STATUS_KHR))) break;
             await nextTick();
           }
         }
-        if (stopped) return false;
+        if (stopped || gl.isContextLost()) return false;
+        bakeGradedHero(computeUseRight(), rawBake);
         bg = finalizeProgram(rawBg);
         beads = finalizeProgram(rawBeads);
         gl.uniform1i(beads.u.atlas, 1);
@@ -1071,7 +1342,14 @@
         });
       return {
         stop, setCrop, setFocus, setCamera,
-        flushFrame: () => { if (mapsReady && !stopped) drawRainFrame(0, performance.now()); },
+        flushFrame: () => {
+          try {
+            if (mapsReady && !stopped) drawRainFrame(0, performance.now());
+          } catch (err) {
+            console.warn('[rain-flush]', err);
+            lost();
+          }
+        },
         isLooping: () => mapsReady && !stopped && !document.hidden,
         baseReady, ready,
       };
