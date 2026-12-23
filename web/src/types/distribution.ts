@@ -1161,3 +1161,69 @@ export interface PublicNote extends Required<PublicNoteInput> {
   created_at: number
   updated_at: number
 }
+
+export type PublicClaimWindow = 'quota_day' | '24h' | '7d' | 'all'
+
+export interface PublicClaimModelTotal {
+  model: string
+  amount: number
+}
+
+export interface PublicClaimFullRound {
+  round_index: number
+  amount: number
+  claim_count: number
+  started_at: number
+  ended_at: number
+  duration_sec: number
+  fast_full: boolean
+  streak: number
+  continues_prev_full: boolean
+  in_consecutive_full: boolean
+}
+
+export interface PublicClaimEventItem {
+  id: number
+  model: string
+  amount: number
+  claimed_at: number
+  interval_prev_sec: number | null
+  full_round_index: number | null
+  fast_full: boolean
+  in_consecutive_full: boolean
+  continues_prev_full: boolean
+}
+
+export interface PublicClaimUserGroup {
+  discord_id: string
+  display_name: string
+  discord_username: string
+  total_amount: number
+  claim_count: number
+  first_claimed_at: number
+  last_claimed_at: number
+  min_interval_sec: number | null
+  full_round_count: number
+  fast_full_count: number
+  consecutive_full_count: number
+  max_consecutive_full: number
+  has_fast_full: boolean
+  has_consecutive_full: boolean
+  is_red_flagged: boolean
+  models: PublicClaimModelTotal[]
+  full_rounds: PublicClaimFullRound[]
+  claims: PublicClaimEventItem[]
+}
+
+export interface PublicClaimsResponse {
+  window: PublicClaimWindow
+  window_start: number
+  as_of: number
+  user_count: number
+  total_claims: number
+  total_amount: number
+  red_flagged_user_count: number
+  fast_full_user_count: number
+  consecutive_full_user_count: number
+  users: PublicClaimUserGroup[]
+}

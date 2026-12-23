@@ -17,10 +17,17 @@ import {
   TrendingUp,
 } from 'lucide-vue-next'
 
-const props = defineProps<{
-  payload: IssuancePreviewPayload
-  contextLabel?: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    payload: IssuancePreviewPayload
+    contextLabel?: string
+    sticky?: boolean
+  }>(),
+  {
+    contextLabel: undefined,
+    sticky: true,
+  }
+)
 
 const preview = ref<IssuancePreviewResponse | null>(null)
 const loading = ref(false)
@@ -105,7 +112,10 @@ defineExpose({ refresh: runPreview })
 </script>
 
 <template>
-  <div class="bg-white border border-gray-200/90 rounded-2xl p-5 shadow-xs space-y-4 sticky top-20">
+  <div
+    class="bg-white border border-gray-200/90 rounded-2xl p-5 shadow-xs space-y-4"
+    :class="props.sticky ? 'sticky top-20' : ''"
+  >
     <!-- Card Header -->
     <div class="flex items-center justify-between gap-2 pb-3 border-b border-gray-100">
       <div class="flex items-center gap-2">

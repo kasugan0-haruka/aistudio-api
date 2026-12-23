@@ -359,6 +359,15 @@ def clear_public_credit(req: public_pool.Clear):
     return get_public_pool()
 
 
+@router.get("/public-pool/claims")
+def get_public_claims(
+    window: public_pool.ClaimWindow = "quota_day",
+    q: str = "",
+    model: str = "",
+):
+    return public_pool.list_claims(window, q=q, model=model)
+
+
 @router.get("/public-pool/notes")
 def get_public_notes(q: str = "", status: public_pool.NoteStatus = "all"):
     return {"items": public_pool.list_notes(q, status)}

@@ -9,6 +9,7 @@ import { beijingDatetimeLocalToIso, buildBeijingQuickPreset } from '@/utils/beij
 import { baseModels } from '@/utils/distributionModels.ts'
 import Button from '@/components/ui/Button.vue'
 import IssuancePreviewCard from './IssuancePreviewCard.vue'
+import PublicClaimsPanel from './PublicClaimsPanel.vue'
 import PublicNotesPanel from './PublicNotesPanel.vue'
 
 const props = defineProps<{ catalog: AvailableModelsCatalog | null }>()
@@ -246,11 +247,13 @@ async function clear(name: string) {
         </Button>
       </form>
     </div>
-    <div class="xl:col-span-5">
+    <div class="xl:col-span-5 space-y-5 min-w-0">
       <IssuancePreviewCard
         :payload="preview"
+        :sticky="false"
         context-label="添额后公共池将计入已发未用额度"
       />
+      <PublicClaimsPanel :models="names" />
     </div>
     <PublicNotesPanel
       class="panel xl:col-span-12"

@@ -3,6 +3,8 @@ import type {
   AvailableModelsCatalog,
   ClearNotes,
   NoteStatus,
+  PublicClaimWindow,
+  PublicClaimsResponse,
   PublicNote,
   PublicNoteInput,
   PublicPool,
@@ -92,6 +94,10 @@ export const distributionApi = {
   clearPublicCredit: (model: string) => request<PublicPool>('/api/distribution/public-pool/clear', {
     method: 'POST', body: JSON.stringify({ model }),
   }),
+  getPublicClaims: (window: PublicClaimWindow = 'quota_day', q = '', model = '') =>
+    request<PublicClaimsResponse>(
+      '/api/distribution/public-pool/claims' + buildQueryString({ window, q, model })
+    ),
   getPublicNotes: (q = '', status: NoteStatus = 'all') =>
     request<{ items: PublicNote[] }>(notesUrl + buildQueryString({ q, status })),
   addPublicNote: (note: PublicNoteInput) =>

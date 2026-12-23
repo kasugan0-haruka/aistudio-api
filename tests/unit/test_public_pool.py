@@ -650,3 +650,106 @@ def test_frontend_defaults_and_zero():
         encoding="utf8"
     )
     assert "请先选择开放模型以预演容量影响" in preview
+
+
+@pytest.mark.asyncio
+async def test_list_claims_grouping_intervals_no_ip_and_red_flags(player):
+    other_uid = "222333444555666777"
+    normal_uid = "333444555666777888"
+    db.upsert_verified_user(
+        discord_id=other_uid, username="runner", display_name="连抢选手"
+    )
+    db.ensure_user_personal_token(discord_id=other_uid)
+    db.upsert_verified_user(
+        discord_id=normal_uid, username="casual", display_name="散领玩家"
+    )
+    db.ensure_user_personal_token(discord_id=normal_uid)
+
+    base = lottery.quota_day_end(time.time()) - 7200
+    pool.add(pool.Credit(model=C, amount=200, expires_at=base + 86400))
+    pool.add(pool.Credit(model=H, amount=200, expires_at=base + 86400))
+
+    # UID 1: 1 分钟内抢满 10 次 (0s, 1.5s, 3.0s, 5.0s -> 耗时 5.0s <= 60s)
+    # 随后隔 700s 只领了 1 次未抢满，再隔 700s 慢速抢满 10 次 (耗时 120s > 60s) -> 不构成连续抢满
+    for offset, amt, mdl in [
+        (0.0, 3, C),
+        (1.5, 3, C),
+        (3.0, 3, H),
+        (5.0, 1, H),
+        (705.0, 1, C),
+        (1405.0, 3, C),
+        (1450.0, 3, C),
+        (1500.0, 3, C),
+        (1525.0, 1, C),
+    ]:
+        pool.claim(
+            UID,
+            pool.Claim(model=mdl, amount=amt),
+            client_ip="198.51.100.9",
+            now_ts=base + offset,
+        )
+
+    # UID 2 (other_uid): 两轮慢速抢满 (每轮耗时 90s > 60s)，但两轮紧邻无散领 -> 触发「连续两次抢满」红标，不触发「1分钟抢满」
+    for offset, amt in [
+        (10.0, 3),
+        (40.0, 3),
+        (70.0, 3),
+        (100.0, 1),
+        (750.0, 3),
+        (780.0, 3),
+        (810.0, 3),
+        (840.0, 1),
+    ]:
+        pool.claim(
+            other_uid,
+            pool.Claim(model=C, amount=amt),
+            client_ip="203.0.113.7",
+            now_ts=base + offset,
+        )
+
+    # UID 3 (normal_uid): 随用随领 2 笔共 6 次 -> 无任何红标
+    pool.claim(normal_uid, pool.Claim(model=H, amount=3), now_ts=base + 20.0)
+    pool.claim(normal_uid, pool.Claim(model=H, amount=3), now_ts=base + 920.0)
+
+    res = pool.list_claims("quota_day", now_ts=base + 2000.0)
+    assert res["user_count"] == 3
+    assert res["total_amount"] == 21 + 20 + 6
+    assert res["red_flagged_user_count"] == 2
+    assert res["fast_full_user_count"] == 1
+    assert res["consecutive_full_user_count"] == 1
+
+    by_uid = {u["discord_id"]: u for u in res["users"]}
+
+    u1 = by_uid[UID]
+    assert u1["total_amount"] == 21 and u1["claim_count"] == 9
+    assert u1["has_fast_full"] is True and u1["fast_full_count"] == 1
+    assert u1["has_consecutive_full"] is False and u1["max_consecutive_full"] == 0
+    assert u1["is_red_flagged"] is True
+    assert u1["min_interval_sec"] == 1.5
+    # 严禁暴露 IP 字段
+    assert all("claim_ip" not in item and "ip" not in item for item in u1["claims"])
+    # 倒序核验间隔：最后两笔是 1525.0 与 1500.0 -> 间隔 25.0s；最早一笔 interval_prev_sec 为 None
+    assert u1["claims"][0]["interval_prev_sec"] == 25.0
+    assert u1["claims"][-1]["interval_prev_sec"] is None
+
+    u2 = by_uid[other_uid]
+    assert u2["has_fast_full"] is False
+    assert u2["has_consecutive_full"] is True
+    assert u2["consecutive_full_count"] == 1
+    assert u2["max_consecutive_full"] == 2
+    assert u2["is_red_flagged"] is True
+    # 第二轮首笔 (750.0, 倒序下标 3) 应标记 continues_prev_full=True，且距上一轮末笔 (100.0) 间隔 650.0s
+    boundary_claim = next(c for c in u2["claims"] if c["claimed_at"] == base + 750.0)
+    assert boundary_claim["continues_prev_full"] is True
+    assert boundary_claim["interval_prev_sec"] == 650.0
+
+    u3 = by_uid[normal_uid]
+    assert u3["is_red_flagged"] is False
+    assert u3["claims"][0]["interval_prev_sec"] == 900.0
+
+    # 验证查询过滤与 HTTP 路由契约
+    filtered = routes_distribution.get_public_claims(
+        window="all", q="连抢选手", model=C
+    )
+    assert filtered["user_count"] == 1
+    assert filtered["users"][0]["discord_id"] == other_uid

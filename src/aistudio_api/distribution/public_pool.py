@@ -15,8 +15,13 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 from aistudio_api.application.model_catalog import ModelCatalog
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
-from . import enforcer, ge_channel, issuance, lottery
+from . import call_journal, enforcer, ge_channel, issuance, lottery
 from .store import distribution_store as db
+
+CLAIM_QUOTA_LIMIT = 10
+CLAIM_WINDOW_SECONDS = 600
+FAST_FULL_SECONDS = 60.0
+ClaimWindow = Literal["quota_day", "24h", "7d", "all"]
 
 
 def _model(raw: str) -> str:
@@ -158,7 +163,7 @@ def _personal(conn, uid, now):
 
 
 def _claim_quota(conn, uid, now):
-    limit, window = 10, 600
+    limit, window = CLAIM_QUOTA_LIMIT, CLAIM_WINDOW_SECONDS
     used, first = (0, None)
     if conn and uid:
         used, first = conn.execute(
@@ -273,7 +278,9 @@ def _candidates(rows, models):
     pg = {enforcer.base_model_id(str(row["baseModelId"])) for row in catalog}
     # A balance or an explicit grant must not reintroduce a hidden PG model.
     hidden = {name.lower() for name in catalog.index} - pg
-    names = pg | set(models) | ge_channel.cached_model_ids() | set(db.external_upstreams)
+    names = (
+        pg | set(models) | ge_channel.cached_model_ids() | set(db.external_upstreams)
+    )
     for row in rows:
         names.update([*row["allowed_models"], *row["model_quotas"]])
     result = set()
@@ -475,6 +482,225 @@ def donate(uid: str, req: Donation):
                 break
     if req.model.startswith("ge/"):
         ge_channel.sync_keys_to_ge()
+
+
+def _analyze_user_claims(uid: str, meta: dict[str, str], rows: list) -> dict:
+    asc_items: list[dict] = []
+    model_totals: dict[str, int] = {}
+    total_amount = 0
+    prev_ts: float | None = None
+    min_gap: float | None = None
+
+    for row in rows:
+        ts = float(row["claimed_at"])
+        amt = int(row["amount"])
+        mdl = str(row["model"])
+        gap = max(0.0, ts - prev_ts) if prev_ts is not None else None
+        if gap is not None:
+            min_gap = gap if min_gap is None else min(min_gap, gap)
+        total_amount += amt
+        model_totals[mdl] = model_totals.get(mdl, 0) + amt
+        asc_items.append(
+            {
+                "id": int(row["id"]),
+                "model": mdl,
+                "amount": amt,
+                "claimed_at": ts,
+                "interval_prev_sec": round(gap, 2) if gap is not None else None,
+                "full_round_index": None,
+                "fast_full": False,
+                "in_consecutive_full": False,
+                "continues_prev_full": False,
+            }
+        )
+        prev_ts = ts
+
+    rounds: list[dict] = []
+    last_full_end = -1
+    for j, cur in enumerate(asc_items):
+        cur_ts = float(cur["claimed_at"])
+        acc = 0
+        start_idx: int | None = None
+        for k in range(j, last_full_end, -1):
+            if cur_ts - float(asc_items[k]["claimed_at"]) >= CLAIM_WINDOW_SECONDS:
+                break
+            acc += int(asc_items[k]["amount"])
+            if acc >= CLAIM_QUOTA_LIMIT:
+                start_idx = k
+                break
+        if start_idx is None:
+            continue
+
+        duration = max(0.0, cur_ts - float(asc_items[start_idx]["claimed_at"]))
+        fast_full = duration <= FAST_FULL_SECONDS
+        continues_prev = last_full_end >= 0 and all(
+            float(asc_items[m + 1]["claimed_at"]) - float(asc_items[m]["claimed_at"])
+            < CLAIM_WINDOW_SECONDS
+            for m in range(last_full_end + 1, start_idx)
+        )
+        streak = (int(rounds[-1]["streak"]) + 1) if continues_prev else 1
+        round_index = len(rounds) + 1
+        round_info = {
+            "round_index": round_index,
+            "start_idx": start_idx,
+            "end_idx": j,
+            "amount": acc,
+            "claim_count": j - start_idx + 1,
+            "started_at": float(asc_items[start_idx]["claimed_at"]),
+            "ended_at": cur_ts,
+            "duration_sec": round(duration, 2),
+            "fast_full": fast_full,
+            "streak": streak,
+            "continues_prev_full": continues_prev,
+            "in_consecutive_full": continues_prev,
+        }
+        if continues_prev:
+            rounds[-1]["in_consecutive_full"] = True
+        rounds.append(round_info)
+        last_full_end = j
+
+    rounds_by_index: dict[int, dict] = {}
+    for r_info in rounds:
+        s_idx = int(r_info["start_idx"])
+        e_idx = int(r_info["end_idx"])
+        r_idx = int(r_info["round_index"])
+        is_fast = bool(r_info["fast_full"])
+        in_consec = bool(r_info["in_consecutive_full"])
+        cont_prev = bool(r_info["continues_prev_full"])
+        rounds_by_index[r_idx] = {
+            "round_index": r_idx,
+            "amount": int(r_info["amount"]),
+            "claim_count": int(r_info["claim_count"]),
+            "started_at": float(r_info["started_at"]),
+            "ended_at": float(r_info["ended_at"]),
+            "duration_sec": float(r_info["duration_sec"]),
+            "fast_full": is_fast,
+            "streak": int(r_info["streak"]),
+            "continues_prev_full": cont_prev,
+            "in_consecutive_full": in_consec,
+        }
+        for idx in range(s_idx, e_idx + 1):
+            asc_items[idx]["full_round_index"] = r_idx
+            asc_items[idx]["fast_full"] = is_fast
+            asc_items[idx]["in_consecutive_full"] = in_consec
+        if cont_prev:
+            asc_items[s_idx]["continues_prev_full"] = True
+
+    fast_full_count = sum(1 for r_info in rounds if r_info["fast_full"])
+    consecutive_full_count = sum(
+        1 for r_info in rounds if r_info["continues_prev_full"]
+    )
+    max_consecutive_full = max((int(r_info["streak"]) for r_info in rounds), default=0)
+    if max_consecutive_full < 2:
+        max_consecutive_full = 0
+
+    models_breakdown = [
+        {"model": mdl, "amount": amt}
+        for mdl, amt in sorted(model_totals.items(), key=lambda x: (-x[1], x[0]))
+    ]
+    claims_desc = list(reversed(asc_items))
+
+    return {
+        "discord_id": uid,
+        "display_name": meta["display_name"],
+        "discord_username": meta["discord_username"],
+        "total_amount": total_amount,
+        "claim_count": len(asc_items),
+        "first_claimed_at": float(asc_items[0]["claimed_at"]),
+        "last_claimed_at": float(asc_items[-1]["claimed_at"]),
+        "min_interval_sec": round(min_gap, 2) if min_gap is not None else None,
+        "full_round_count": len(rounds),
+        "fast_full_count": fast_full_count,
+        "consecutive_full_count": consecutive_full_count,
+        "max_consecutive_full": max_consecutive_full,
+        "has_fast_full": fast_full_count > 0,
+        "has_consecutive_full": consecutive_full_count > 0,
+        "is_red_flagged": fast_full_count > 0 or consecutive_full_count > 0,
+        "models": models_breakdown,
+        "full_rounds": list(rounds_by_index.values()),
+        "claims": claims_desc,
+    }
+
+
+def list_claims(
+    window: ClaimWindow = "quota_day",
+    *,
+    q: str = "",
+    model: str = "",
+    now_ts: float | None = None,
+) -> dict:
+    now = time.time() if now_ts is None else now_ts
+    start_ts = call_journal.window_start(window, now)
+    query_text = q.strip().casefold()
+    model_filter = _model(model) if model.strip() else ""
+
+    grouped_rows: dict[str, list] = {}
+    user_meta: dict[str, dict[str, str]] = {}
+
+    with db.connect() as conn:
+        rows = conn.execute(
+            """SELECT c.id, c.discord_id, c.model, c.amount, c.claimed_at,
+                      u.display_name, u.username, t.name AS token_name
+               FROM public_claims c
+               LEFT JOIN verified_users u ON u.discord_id = c.discord_id
+               LEFT JOIN managed_tokens t ON t.discord_id = c.discord_id AND t.source = 'user'
+               WHERE c.claimed_at >= ?
+               ORDER BY c.discord_id, c.claimed_at ASC, c.id ASC""",
+            (start_ts,),
+        ).fetchall()
+
+    for row in rows:
+        uid = str(row["discord_id"])
+        grouped_rows.setdefault(uid, []).append(row)
+        if uid not in user_meta:
+            disp = str(row["display_name"] or "").strip()
+            uname = str(row["username"] or "").strip()
+            tname = str(row["token_name"] or "").strip()
+            user_meta[uid] = {
+                "display_name": disp or uname or tname or f"玩家({uid[-4:]})",
+                "discord_username": uname,
+            }
+
+    users = [
+        _analyze_user_claims(uid, user_meta[uid], u_rows)
+        for uid, u_rows in grouped_rows.items()
+    ]
+
+    if model_filter:
+        users = [
+            u for u in users if any(m["model"] == model_filter for m in u["models"])
+        ]
+    if query_text:
+        users = [
+            u
+            for u in users
+            if query_text in str(u["display_name"]).casefold()
+            or query_text in str(u["discord_username"]).casefold()
+            or query_text in str(u["discord_id"]).casefold()
+        ]
+
+    users.sort(
+        key=lambda u: (
+            -int(u["total_amount"]),
+            -float(u["last_claimed_at"]),
+            str(u["discord_id"]),
+        )
+    )
+
+    return {
+        "window": window,
+        "window_start": start_ts,
+        "as_of": now,
+        "user_count": len(users),
+        "total_claims": sum(int(u["claim_count"]) for u in users),
+        "total_amount": sum(int(u["total_amount"]) for u in users),
+        "red_flagged_user_count": sum(1 for u in users if u["is_red_flagged"]),
+        "fast_full_user_count": sum(1 for u in users if u["has_fast_full"]),
+        "consecutive_full_user_count": sum(
+            1 for u in users if u["has_consecutive_full"]
+        ),
+        "users": users,
+    }
 
 
 def _balances(conn, now):
