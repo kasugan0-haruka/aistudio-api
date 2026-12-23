@@ -196,8 +196,8 @@ export function rawValue(value: unknown): string {
 
 export function slotLabel(slot: RpSlotItem, masked: boolean) {
   return [
-    'Flow #' + (slot.flow_id ?? '—'),
-    slot.state === 'active' ? '活跃' : slot.state === 'pending' ? '待归流' : '',
+    slot.flow_id != null && 'Flow #' + slot.flow_id,
+    slot.flow_id != null && (slot.state === 'active' ? '活跃' : slot.state === 'pending' ? '待归流' : ''),
     time(slot.updated_at || slot.captured_at, { withSeconds: true }),
     !masked && slot.model, slot.http_status != null && 'HTTP ' + slot.http_status,
     slot.has_body ? '请求在留' : '请求淘汰', slot.has_output ? '回复在留' : '无回复原文',
@@ -207,6 +207,22 @@ export function slotLabel(slot: RpSlotItem, masked: boolean) {
 
 // Match the common font exclusions in evidence/snapshots.py.
 const commonFonts = new Set([
+  'youyuan',
+  'lisu',
+  'fzshuti',
+  'fzyaoti',
+  'stcaiyun',
+  'sthupo',
+  'stxinwei',
+  'stzhongsong',
+  'harmonyos sans sc',
+  'misans',
+  'oppo sans',
+  'alibaba puhuiti',
+  'source han sans sc',
+  'source han serif sc',
+  'noto sans cjk sc',
+  'noto serif cjk sc',
   'arial',
   'dengxian',
   'microsoft jhenghei',

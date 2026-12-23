@@ -82,42 +82,127 @@ def _messages(sample: dict) -> list[t.Message]:
 
 
 def _align(
-    a: list[t.Message], b: list[t.Message], highlights: dict[tuple[int, int], str]
+    a: list[t.Message],
+    b: list[t.Message],
+    highlights: dict[tuple[int, int], str],
+    left: dict,
+    right: dict,
 ) -> list[dict]:
-    def keys(rows: list[t.Message]) -> list[str]:
-        return [m.role + ":" + s.digest(t.skeleton(m.text)[0]).hex() for m in rows]
+    # Echo rows have priority even if an ordinary input is an exact LCS match.
+    left_hits = {i for i, j in highlights if j == -2}
+    right_hits = {j for i, j in highlights if i == -2}
+    if right_hits:
+        a = [m for m in a if m.index != -2]
+    if left_hits:
+        b = [m for m in b if m.index != -2]
+
+    def keys(
+        rows: list[t.Message], words: dict, reserved: set[int], side: str
+    ) -> list[str]:
+        return [
+            side
+            if m.index in reserved or m.index == -2
+            else s.digest(words[m.index][0]).hex()
+            for m in rows
+        ]
 
     result = []
     x, y = 0, 0
-    for i, j in [*_lcs(keys(a), keys(b)), (len(a), len(b))]:
+    matches = _lcs(
+        keys(a, left, left_hits, "left"), keys(b, right, right_hits, "right")
+    )
+    for i, j in [*matches, (len(a), len(b))]:
         while x < i or y < j:
-            left = a[x].index if x < i else None
-            right = b[y].index if y < j else None
-            tag = "modified" if x < i and y < j else "single_side"
-            if left is not None and right is not None:
-                tag = highlights.get((left, right), tag)
-            result.append({"left": left, "right": right, "classification": tag})
-            x += int(x < i)
-            y += int(y < j)
-        if i < len(a):
-            pair = a[i].index, b[j].index
+            lhs = a[x].index if x < i else None
+            rhs = b[y].index if y < j else None
+            if lhs in left_hits:
+                rhs = -2
+                x += 1
+            elif rhs in right_hits:
+                lhs = -2
+                y += 1
+            else:
+                x += int(x < i)
+                y += int(y < j)
+            tag = "single_side" if lhs is None or rhs is None else "modified"
             result.append(
                 {
-                    "left": pair[0],
-                    "right": pair[1],
-                    "classification": highlights.get(pair, "static_overlap"),
+                    "left": lhs,
+                    "right": rhs,
+                    "classification": highlights.get((lhs, rhs), tag),
+                }
+            )
+        if i < len(a):
+            result.append(
+                {
+                    "left": a[i].index,
+                    "right": b[j].index,
+                    "classification": "static_overlap",
                 }
             )
         x, y = i + 1, j + 1
     return result
 
 
-def _blocks(messages: list[t.Message]) -> dict[tuple[int, bytes], list[t.Block]]:
-    data: dict[tuple[int, bytes], list[t.Block]] = {}
-    for m in messages:
-        for block in t.blocks(m, output=m.index == -2, windows=False):
-            data.setdefault((block.kind, block.key), []).append(block)
-    return data
+def _echoes(
+    source: dict,
+    target: dict,
+    origin: dict,
+    turn: dict,
+    receiver: rules.Player,
+    facts: rules.Facts,
+) -> Iterator[tuple[str, list, list]]:
+    if -2 not in source or origin["end"] >= turn["at"] or not origin["ok"]:
+        return
+    novel = {
+        h
+        for h, *_ in origin["out_anchors"]
+        if 1 <= facts.count(t.OUTPUT_ANCHOR, h) <= 2
+        and receiver.generated.get(h, float("inf")) >= turn["at"]
+    }
+    if not novel:
+        return
+    out, offsets = source[-2]
+    anchors = {}
+    for pos, key in t.winnow(out):
+        if key.hex() in novel:
+            anchors.setdefault(out[pos : pos + t.K], (pos, key.hex()))
+    if not anchors:
+        return
+    for idx, (word, positions) in target.items():
+        if idx == -2:
+            continue
+        # With a repetitive output one digest may have many possible starts.
+        if (at := word.find(out)) >= 0:
+            key = (
+                origin["out_anchors"][0][0]
+                if origin["out_anchors"]
+                else next(iter(anchors.values()))[1]
+            )
+            yield (
+                key,
+                [-2, offsets[0], offsets[-1] + 1],
+                [idx, positions[at], positions[at + len(out) - 1] + 1],
+            )
+            continue
+        covered = 0
+        for pos in range(len(word) - t.K + 1):
+            if pos < covered or not (match := anchors.get(word[pos : pos + t.K])):
+                continue
+            i, key = match
+            j, u, v = pos, i + t.K, pos + t.K
+            while i and j and out[i - 1] == word[j - 1]:
+                i -= 1
+                j -= 1
+            while u < len(out) and v < len(word) and out[u] == word[v]:
+                u += 1
+                v += 1
+            covered = v
+            yield (
+                key,
+                [-2, offsets[i], offsets[u - 1] + 1],
+                [idx, positions[j], positions[v - 1] + 1],
+            )
 
 
 def compare_payloads(
@@ -139,79 +224,36 @@ def compare_payloads(
         ta = next((r for r in a.turns if r["id"] == left["request_id"]), None)
         tb = next((r for r in b.turns if r["id"] == right["request_id"]), None)
         highlights: dict[tuple[int, int], str] = {}
-        growth: set[str] = set()
-        if ta and tb and ta["active"] and tb["active"]:
-            for source, target, first, second in ((a, b, ta, tb), (b, a, tb, ta)):
-                matches: set[tuple[int, int, str]] = set()
-                rules._conversation(source, target, facts, {}, matches)
-                growth.update(
-                    h
-                    for f, g, h in matches
-                    if f == first["flow"] and g == second["flow"]
-                )
-        lroles = {m.index: m.role for m in x}
-        rroles = {m.index: m.role for m in y}
-        ax, by = _blocks(x), _blocks(y)
+        ax = {m.index: t.skeleton(m.text) for m in x}
+        by = {m.index: t.skeleton(m.text) for m in y}
         intervals = []
-        n = facts.n(("request_text",))
-        for kind, key in ax.keys() & by.keys():
-            count = facts.count(kind, key.hex())
-            ls, rs = ax[kind, key], by[kind, key]
-            groups: dict[str, tuple[set[t.Block], set[t.Block]]] = {}
-            for lhs in ls:
-                for rhs in rs:
-                    i, j = lhs.index, rhs.index
-                    tag = "static_overlap"
-                    if (
-                        kind == t.PARAGRAPH
-                        and ta
-                        and tb
-                        and (
-                            (
-                                i == -2
-                                and j >= 0
-                                and rroles[j] == "assistant"
-                                and rules.gateway_echo(ta, tb, b, key.hex(), facts)
-                            )
-                            or (
-                                j == -2
-                                and i >= 0
-                                and lroles[i] == "assistant"
-                                and rules.gateway_echo(tb, ta, a, key.hex(), facts)
-                            )
-                        )
-                    ):
-                        tag = "gateway_echo"
-                    elif (
-                        kind in (t.MESSAGE, t.SHORT)
-                        and key.hex() in growth
-                        and i >= 0
-                        and j >= 0
-                        and lroles[i] == rroles[j]
-                        and lroles[i] in ("user", "assistant")
-                    ):
-                        tag = "dynamic_growth"
-                    if tag != "static_overlap":
-                        highlights[i, j] = tag
-                    lset, rset = groups.setdefault(tag, (set(), set()))
-                    lset.add(lhs)
-                    rset.add(rhs)
-            for tag, (lset, rset) in groups.items():
-                intervals.append(
-                    {
-                        "kind": kind,
-                        "k": count,
-                        "n": n,
-                        "N": len(facts.masks),
-                        "left": [v.location() for v in ls if v in lset],
-                        "right": [v.location() for v in rs if v in rset],
-                        "classification": tag,
-                    }
-                )
+        if ta and tb:
+            for source, target, origin, turn, receiver, reverse in (
+                (ax, by, ta, tb, b, False),
+                (by, ax, tb, ta, a, True),
+            ):
+                if (right if reverse else left)["out_flags"] & 2:
+                    continue
+                for key, out, inp in _echoes(
+                    source, target, origin, turn, receiver, facts
+                ):
+                    lhs, rhs = (inp, out) if reverse else (out, inp)
+                    highlights[lhs[0], rhs[0]] = "gateway_echo"
+                    intervals.append(
+                        {
+                            "kind": t.OUTPUT_ANCHOR,
+                            "k": facts.count(t.OUTPUT_ANCHOR, key),
+                            "n": facts.n(("output_text",)),
+                            "N": len(facts.masks),
+                            "left": [lhs],
+                            "right": [rhs],
+                            "classification": "gateway_echo",
+                        }
+                    )
         return {
             "left": left,
             "right": right,
-            "alignment": _align(x, y, highlights),
+            "alignment": _align(x, y, highlights, ax, by),
             "intervals": intervals,
             "blocks": [
                 {k: i[k] for k in ("kind", "k", "n", "N", "classification")}

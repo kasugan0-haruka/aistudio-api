@@ -1,37 +1,74 @@
 import type { HitKind, RpComparison, RpLocation, RpPayload, Side } from '@/types/distribution.ts'
 
-export const labels = {
-  gateway_echo: '网关独有回声跨号续聊',
-  dynamic_growth: '中途生长对话吻合',
+export const labels: Record<string, string> = {
+  gateway_echo: '网关回复文本复用',
   static_overlap: '静态卡面 / 公版预设重叠',
   modified: '局部改写 / Swipe 分支',
   single_side: '单侧独有轮次',
 }
 
-export const tones = {
+export const tones: Record<string, string> = {
   gateway_echo: 'bg-emerald-200 text-emerald-950',
-  dynamic_growth: 'bg-cyan-200 text-cyan-950',
   static_overlap: 'bg-slate-200 text-slate-800',
   modified: 'bg-amber-200 text-amber-950',
   single_side: 'bg-violet-100 text-violet-900',
 }
 
 export const blockNames: Record<number, string> = {
-  200: '消息骨架', 201: '短消息', 202: '段落', 203: '双轮', 204: '三轮', 205: '滑动窗口',
+  210: '网关生成指纹',
 }
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
-// Keep whitespace, thought placeholders and part separators in sync with evidence/text.py.
+function thought(value: Record<string, unknown>) {
+  return Boolean(value.thought || value.is_thought || value.isThought)
+}
+
+// JS defaults to UTF-16 ordering. Python sorts Unicode code points, even for keys.
+function compareKeys(a: string, b: string) {
+  const x = Array.from(a), y = Array.from(b)
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const diff = x[i].codePointAt(0)! - y[i].codePointAt(0)!
+    if (diff) return diff
+  }
+  return x.length - y.length
+}
+
+function leaves(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value.map(leaves).filter(Boolean).join('\n')
+  if (!record(value)) return ''
+  return Object.keys(value).sort(compareKeys).map(k => leaves(value[k])).filter(Boolean).join('\n')
+}
+
+function argumentsText(value: unknown): string {
+  if (typeof value !== 'string') return leaves(value)
+  try { return leaves(JSON.parse(value)) } catch { return value }
+}
+
+// Keep flattened messages and code-point offsets in sync with evidence/text.py.
 function content(value: unknown): string {
   if (typeof value === 'string') return value
-  if (Array.isArray(value)) {
-    return value.filter(v => typeof v === 'string' || record(v)).map(content).join('\n')
+  if (Array.isArray(value)) return value.map(content).filter(Boolean).join('\n')
+  if (!record(value) || thought(value)) return ''
+  const parts = [content(value.text), content(value.content), content(value.parts)]
+  if (Array.isArray(value.tool_calls)) {
+    for (const item of value.tool_calls) {
+      if (!record(item) || thought(item)) continue
+      const fn = item.function
+      if (record(fn) && !thought(fn)) parts.push(argumentsText(fn.arguments))
+    }
   }
-  if (!record(value) || value.thought || value.is_thought || value.isThought) return ''
-  return content(value.text ?? value.content ?? value.parts)
+  for (const key of ['functionCall', 'function_call', 'functionResponse', 'function_response']) {
+    const obj = value[key]
+    if (!record(obj) || thought(obj)) continue
+    parts.push(argumentsText(key === 'functionCall' || key === 'function_call'
+      ? obj.args ?? obj.arguments
+      : obj.response ?? obj.content ?? obj.output))
+  }
+  return parts.filter(Boolean).join('\n')
 }
 
 export function message(payload: RpPayload, index: number) {
@@ -118,10 +155,9 @@ export function differences(left: string, right: string) {
   return changes
 }
 
-const kinds: HitKind[] = ['static_overlap', 'dynamic_growth', 'gateway_echo']
+const kinds: HitKind[] = ['static_overlap', 'gateway_echo']
 export function segments(chars: string[], offset: number, hits: Hit[], diff?: Uint8Array, focus?: Hit) {
   const marks = new Uint8Array(chars.length)
-  // When a paragraph overlaps a message skeleton the more specific signal wins.
   for (const h of hits) {
     const rank = kinds.indexOf(h.kind) + 1
     const end = Math.min(chars.length, h.end - offset)

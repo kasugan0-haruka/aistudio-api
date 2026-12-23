@@ -13,7 +13,11 @@ const privacy = usePrivacyStore()
 const chosen = ref<Record<Side,string>>({left:'',right:''})
 const retry = ref(0)
 const recommended = computed(() => {
-  const first = props.data.recommendations[0]
+  const first = props.data.recommendations.find(pair =>
+    sides.every(side => props.data.rp_slots[side].some(slot =>
+      (slot.has_body || slot.has_output) && slot.request_id === pair[props.pair[side === 'left' ? 'left_player_id' : 'right_player_id']]
+    ))
+  )
   return {
     left: first?.[props.pair.left_player_id] || '',
     right: first?.[props.pair.right_player_id] || '',
@@ -23,8 +27,8 @@ watch(() => props.data, () => {
   function select(side: Side) {
     const slots = props.data.rp_slots[side].filter(slot => slot.has_body || slot.has_output)
     const has = (id: string) => slots.some(slot => slot.request_id === id)
-    if (has(chosen.value[side])) return chosen.value[side]
-    return has(recommended.value[side]) ? recommended.value[side] : slots[0]?.request_id || ''
+    if (has(recommended.value[side])) return recommended.value[side]
+    return has(chosen.value[side]) ? chosen.value[side] : slots[0]?.request_id || ''
   }
   const next = { left: select('left'), right: select('right') }
   if (next.left === chosen.value.left && next.right === chosen.value.right) retry.value++

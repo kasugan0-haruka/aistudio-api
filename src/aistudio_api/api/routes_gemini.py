@@ -116,7 +116,12 @@ def _expand_cached_request(
     req: GeminiGenerateContentRequest,
 ) -> tuple[GeminiGenerateContentRequest, int | None]:
     try:
-        return cached_content_store.expand_into_request(req)
+        expanded, tokens = cached_content_store.expand_into_request(req)
+        if req.cachedContent or tokens is not None:
+            call_journal.bind_expanded_input(
+                expanded.model_dump(mode="json", by_alias=True, exclude_none=True)
+            )
+        return expanded, tokens
     except LookupError as exc:
         raise HTTPException(
             404, detail={"message": str(exc), "type": "not_found"}

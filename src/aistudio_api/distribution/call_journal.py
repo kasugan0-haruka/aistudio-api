@@ -108,6 +108,11 @@ def bind(request, model, payload, stream):
         _active[event["request_id"]] = event
 
 
+def bind_expanded_input(payload: dict) -> None:
+    if (event := _current.get()) and event.get("discord_id"):
+        event["_expanded_payload"] = payload
+
+
 def inflight():
     with _lock:
         return [
@@ -291,6 +296,8 @@ def save_sample(uid: str, event: dict, payload: dict) -> None:
             "_out_flags",
         )
     }
+    if expanded := event.get("_expanded_payload"):
+        metadata["_expanded_payload"] = cleaner.clean(expanded)
     size = len(schema.encode(clean).encode()) + len(schema.encode(metadata).encode())
     archiver.submit(lambda c: prepare(c, uid, metadata, clean, markers), size)
 

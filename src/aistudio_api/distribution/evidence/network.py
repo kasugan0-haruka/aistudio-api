@@ -23,7 +23,9 @@ IP_FIELDS = (
     *TRACES,
 )
 _cloud = re.compile(
-    r"cloud|aliyun|amazon|aws|vultr|digitalocean|hosting|datacenter|tencent|idc|阿里云|腾讯云|华为云|机房|数据中心|AS(?:45102|45090|16509|13335)\b",
+    r"cloud|aliyun|amazon|aws|vultr|digitalocean|hosting|datacenter|tencent|idc|阿里云|腾讯云|华为云|机房|数据中心|"
+    r"linode|akamai|cloudflare|warp|oracle|hetzner|contabo|choopa|dmit|bandwagon|bwh|racknerd|sharktech|"
+    r"AS(?:45102|45090|16509|13335|63949|20940|31898|24940|51167|20473|906|25820|35916|14061|16276|8075|15169)\b",
     re.I,
 )
 _fixed = re.compile(
@@ -80,11 +82,22 @@ def ptr(ip: str) -> str:
         return host
 
 
+_CLOUD_NETS = tuple(
+    ipaddress.ip_network(net)
+    for net in ("2a09:bac0::/29", "2606:4700::/32", "162.158.0.0/15", "172.64.0.0/13")
+)
+
+
 def classify(data: dict, ip: str, host: str = "") -> str:
     direct = ip == data.get("cn_direct_ip")
     country = "CN" if direct else data.get("country", "")
-    info = f"{host} {data.get('isp', '') if direct else ''}"
-    if _cloud.search(info):
+    local = direct or (ip == data.get("ipv6") and not data.get("cn_direct_ip"))
+    info = f"{host} {data.get('isp', '') if local else ''}"
+    try:
+        addr = ipaddress.ip_address(ip.split("/")[0])
+    except ValueError:
+        addr = None
+    if _cloud.search(info) or (addr and any(addr in net for net in _CLOUD_NETS)):
         return "cloud"
     if _education.search(info):
         return "education"
