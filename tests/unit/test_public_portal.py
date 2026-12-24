@@ -53,7 +53,12 @@ def test_portal_quota_groups():
     assert.equal(shortModelName('gemini-3.8-flash'), '3.8-flash')
     assert.equal(shortModelName('claude-opus-4-6-20250514'), 'opus-4-6')
     """
-    subprocess.run(["node", "-"], input=logic + "\n" + short_fn + script, encoding="utf8", check=True)
+    subprocess.run(
+        ["node", "-"],
+        input=logic + "\n" + short_fn + script,
+        encoding="utf8",
+        check=True,
+    )
 
 
 @pytest.fixture
@@ -152,7 +157,9 @@ def test_portal_notes_panel_and_mobile_glass(portal):
     assert "carbon × 3" in first_text
     assert "gemini-4-carbon" not in first_text
     assert "云" * 19 + "0" in first_text
-    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    page.evaluate(
+        "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    )
     # Reduced-motion mode: overflow notes remain keyboard & scroll reachable, and double-prepend preserves scrollTop anchor
     assert page.evaluate("""async () => {
       const vp = document.getElementById('notes-viewport')
@@ -323,15 +330,38 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
         status = {
             "verified": True,
             "authenticated": True,
-            "pools": [{"id": "p1", "title": "测试池", "mode": "instant", "status": "open", "winner_count": 10, "remaining_slots": 5}],
+            "pools": [
+                {
+                    "id": "p1",
+                    "title": "测试池",
+                    "mode": "instant",
+                    "status": "open",
+                    "winner_count": 10,
+                    "remaining_slots": 5,
+                }
+            ],
             "public_pool": {
                 "enabled": True,
                 "models": [{"model": "gemini-4-carbon", "remaining": 4}],
                 "claim_quota": {"remaining": 3, "limit": 10},
                 "donatable": [],
-                "notes": [{"id": 1, "author": "旅人", "model": "gemini-4-carbon", "amount": 2, "content": "手机端不渲染"}],
+                "notes": [
+                    {
+                        "id": 1,
+                        "author": "旅人",
+                        "model": "gemini-4-carbon",
+                        "amount": 2,
+                        "content": "手机端不渲染",
+                    }
+                ],
             },
-            "active_keys": [{"source": "user", "allowed_models": ["gemini-4-carbon"], "quota_requests": 2}],
+            "active_keys": [
+                {
+                    "source": "user",
+                    "allowed_models": ["gemini-4-carbon"],
+                    "quota_requests": 2,
+                }
+            ],
         }
 
         def handle(route):
@@ -344,7 +374,12 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
                 rel = url.split("/claim/", 1)[1]
                 fp = (portal_dir / rel).resolve()
                 if fp.is_file() and portal_dir.resolve() in fp.parents:
-                    route.fulfill(path=fp, content_type=mime.get(fp.suffix.lower(), "application/octet-stream"))
+                    route.fulfill(
+                        path=fp,
+                        content_type=mime.get(
+                            fp.suffix.lower(), "application/octet-stream"
+                        ),
+                    )
                     return
                 route.abort()
             else:
@@ -358,13 +393,25 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
                 timeout=6000,
             )
             page.locator("#tab-draw").click()
-            page.wait_for_function("document.querySelector('#quota-panel .qp-grant') !== null")
-            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            page.wait_for_function(
+                "document.querySelector('#quota-panel .qp-grant') !== null"
+            )
+            page.evaluate(
+                "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+            )
             res = page.evaluate("""() => {
               const qp = document.querySelector('#quota-panel')
               const card = document.querySelector('.draw-card')
               const li = card?.closest('li')
               const fx = document.getElementById('fx')
+              const rootStyle = getComputedStyle(document.documentElement)
+              const cardStyle = card ? getComputedStyle(card) : null
+              const cardRect = card ? card.getBoundingClientRect() : null
+              const hiddenParts = card
+                ? ['.draw-arrow', '.draw-desc', '.count', '.line-bar'].every(
+                    sel => getComputedStyle(card.querySelector(sel)).display === 'none'
+                  )
+                : false
               return {
                 noWindowChrome: !('chrome' in window),
                 mobileUaAttr: document.documentElement.hasAttribute('data-mobile-ua'),
@@ -372,7 +419,19 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
                 notesDisplay: getComputedStyle(document.getElementById('notes-panel')).display,
                 notesChildren: document.getElementById('notes-track').childElementCount,
                 qpFilter: getComputedStyle(qp).backdropFilter || '',
-                cardFilter: card ? (getComputedStyle(card).backdropFilter || '') : '',
+                cardFilter: cardStyle ? (cardStyle.backdropFilter || '') : '',
+                cardBgImage: cardStyle ? (cardStyle.backgroundImage || '') : '',
+                cardRimContent: card ? getComputedStyle(card, '::before').content : 'none',
+                cardHeight: cardRect ? cardRect.height : 0,
+                cardTitle: card?.querySelector('.draw-name')?.textContent || '',
+                cardRatio: card?.querySelector('.draw-ratio')?.textContent || '',
+                cardRatioDisplay: card ? getComputedStyle(card.querySelector('.draw-ratio')).display : 'none',
+                hiddenParts,
+                glassBakedAttr: document.documentElement.dataset.glassBaked || '',
+                surfaceVar: rootStyle.getPropertyValue('--mobile-glass-surface').trim(),
+                activeSurfaceVar: rootStyle.getPropertyValue('--mobile-glass-surface-active').trim(),
+                backdropVar: rootStyle.getPropertyValue('--mobile-glass-backdrop').trim(),
+                bakeState: window.bakeMobileDrawGlass?.getState?.() || null,
                 liOpacity: li ? li.style.opacity : '',
                 rimContent: getComputedStyle(qp, '::before').content,
                 webglReady: Boolean(fx && !fx.hidden && fx.width > 0 && fx.height > 0),
@@ -381,9 +440,364 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
             }""")
             assert res["noWindowChrome"] is True
             assert res["mobileUaAttr"] is True
-            assert res["notesHidden"] is True and res["notesDisplay"] == "none" and res["notesChildren"] == 0
-            assert "url(" in res["qpFilter"] and "url(" in res["cardFilter"]
+            assert (
+                res["notesHidden"] is True
+                and res["notesDisplay"] == "none"
+                and res["notesChildren"] == 0
+            )
+            assert "url(" in res["qpFilter"]
+            assert res["cardFilter"] == "none"
+            assert 'url("data:image/' in res["cardBgImage"]
+            assert res["cardRimContent"] != "none"
+            assert 40 <= res["cardHeight"] <= 72
+            assert res["cardTitle"] == "测试池" and res["cardRatio"] == "5/10"
+            assert res["cardRatioDisplay"] == "block" and res["hiddenParts"] is True
+            assert res["glassBakedAttr"] == "1"
+            assert 'url("data:image/' in res["surfaceVar"]
+            assert 'url("data:image/' in res["activeSurfaceVar"]
+            assert 'url("data:image/' in res["backdropVar"]
+            assert (
+                res["bakeState"]
+                and res["bakeState"]["baked"] is True
+                and res["bakeState"]["hasBackdrop"] is True
+            )
             assert res["liOpacity"] == "" and res["rimContent"] != "none"
             assert res["webglReady"] is True and res["rainLooping"] is True
+        finally:
+            browser.close()
+
+
+def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
+    playwright = pytest.importorskip("playwright.sync_api")
+    portal_dir = PORTAL.parent
+    mime = {
+        ".html": "text/html; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".webp": "image/webp",
+        ".jpg": "image/jpeg",
+        ".woff2": "font/woff2",
+    }
+    with playwright.sync_playwright() as pw:
+        chrome = Path(pw.chromium.executable_path)
+        if not chrome.exists():
+            chrome = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+        if not chrome.exists():
+            pytest.skip("Chromium required for portal rendering")
+        browser = pw.chromium.launch(
+            executable_path=chrome, headless=True, args=["--use-angle=d3d11"]
+        )
+        ctx = browser.new_context(
+            viewport={"width": 390, "height": 844},
+            device_scale_factor=2,
+            is_mobile=True,
+            has_touch=True,
+        )
+        page = ctx.new_page()
+        page.set_default_timeout(5000)
+        pools = [
+            {
+                "id": "p-instant",
+                "title": "即开体验池 · 超长标题测试用于验证单行优雅截断不会撑破细长卡片高度",
+                "description": "手机端不应显示这段说明",
+                "mode": "instant",
+                "status": "open",
+                "winner_count": 20,
+                "remaining_slots": 7,
+            },
+            {
+                "id": "p-scheduled",
+                "title": "定时开奖池",
+                "mode": "scheduled",
+                "status": "open",
+                "winner_count": 12,
+                "signup_count": 5,
+            },
+            {
+                "id": "p-won",
+                "title": "已中奖活动",
+                "mode": "scheduled",
+                "status": "drawn",
+                "winner_count": 8,
+                "won_count": 8,
+                "my_entry": {"status": "won"},
+            },
+            {
+                "id": "p-empty-instant",
+                "title": "已抢完池",
+                "mode": "instant",
+                "status": "open",
+                "winner_count": 6,
+                "remaining_slots": 0,
+            },
+            *[
+                {
+                    "id": f"p-extra-{i}",
+                    "title": f"纵向滚动测试池 #{i}",
+                    "mode": "instant",
+                    "status": "open",
+                    "winner_count": 10 + i,
+                    "remaining_slots": i,
+                }
+                for i in range(1, 9)
+            ],
+        ]
+        status = {
+            "verified": True,
+            "authenticated": True,
+            "pools": pools,
+            "public_pool": {
+                "enabled": True,
+                "models": [{"model": "gemini-4-carbon", "remaining": 4}],
+                "claim_quota": {"remaining": 3, "limit": 10},
+                "donatable": [],
+                "notes": [
+                    {
+                        "id": 1,
+                        "author": "旅人",
+                        "model": "gemini-4-carbon",
+                        "amount": 2,
+                        "content": "桌面端留言恢复校验",
+                    }
+                ],
+            },
+            "active_keys": [
+                {
+                    "source": "user",
+                    "allowed_models": ["gemini-4-carbon"],
+                    "quota_requests": 2,
+                }
+            ],
+        }
+
+        def handle(route):
+            url = route.request.url.split("?", 1)[0]
+            if url == "http://portal.test/claim":
+                route.fulfill(path=PORTAL, content_type=mime[".html"])
+            elif url.endswith("/claim/status"):
+                route.fulfill(json=status)
+            elif "/claim/" in url:
+                rel = url.split("/claim/", 1)[1]
+                fp = (portal_dir / rel).resolve()
+                if fp.is_file() and portal_dir.resolve() in fp.parents:
+                    route.fulfill(
+                        path=fp,
+                        content_type=mime.get(
+                            fp.suffix.lower(), "application/octet-stream"
+                        ),
+                    )
+                    return
+                route.abort()
+            else:
+                route.abort()
+
+        page.route("**/*", handle)
+        try:
+            page.goto("http://portal.test/claim")
+            page.wait_for_function(
+                "document.documentElement.classList.contains('ready') && Boolean(rain?.isLooping?.())",
+                timeout=6000,
+            )
+            page.locator("#tab-draw").click()
+            page.wait_for_function(
+                "document.querySelectorAll('#pool-list .draw-card').length === 12"
+            )
+            page.evaluate(
+                "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+            )
+
+            mobile_info = page.evaluate("""() => {
+              const list = document.getElementById('pool-list')
+              const listStyle = getComputedStyle(list)
+              const leftRect = document.getElementById('draw-left').getBoundingClientRect()
+              const listRect = list.getBoundingClientRect()
+              const dockRect = document.querySelector('.dock').getBoundingClientRect()
+              const items = [...list.querySelectorAll(':scope > li')]
+              const cards = items.map(li => li.querySelector('.draw-card'))
+              const rects = cards.slice(0, 6).map(el => el.getBoundingClientRect())
+              const stackedVertically = rects.every((r, idx) =>
+                idx === 0 || (r.top >= rects[idx - 1].bottom - 0.5 && Math.abs(r.left - rects[0].left) < 1 && Math.abs(r.width - rects[0].width) < 1)
+              )
+              const firstStyle = getComputedStyle(cards[0])
+              const deepItemStyle = getComputedStyle(items[7])
+              return {
+                overflowY: listStyle.overflowY,
+                overscrollY: listStyle.overscrollBehaviorY,
+                touchAction: listStyle.touchAction,
+                scrollable: list.scrollHeight > list.clientHeight + 20,
+                initialOverflowAttr: list.dataset.overflow || '',
+                boundsOk: leftRect.bottom <= listRect.top + 0.5 && listRect.bottom <= dockRect.top + 0.5,
+                stackedVertically,
+                maxCardHeight: Math.max(...rects.map(r => r.height)),
+                ratios: cards.slice(0, 4).map(c => c.querySelector('.draw-ratio').textContent),
+                wonAttr: cards[2].dataset.won || '',
+                endedAttrs: [cards[0].dataset.ended || '', cards[2].dataset.ended || '', cards[3].dataset.ended || ''],
+                hiddenDesktopParts: cards.slice(0, 4).every(c =>
+                  ['.draw-arrow', '.draw-desc', '.count', '.line-bar'].every(
+                    sel => getComputedStyle(c.querySelector(sel)).display === 'none'
+                  )
+                ),
+                cardContain: firstStyle.contain,
+                cardBackdrop: firstStyle.backdropFilter,
+                deepContentVisibility: deepItemStyle.contentVisibility,
+                viewRoleDesc: document.getElementById('view-draw').getAttribute('aria-roledescription'),
+              }
+            }""")
+            assert mobile_info["overflowY"] == "auto"
+            assert mobile_info["overscrollY"] == "contain"
+            assert "pan-y" in mobile_info["touchAction"]
+            assert mobile_info["scrollable"] is True
+            assert mobile_info["initialOverflowAttr"] == "bottom"
+            assert mobile_info["boundsOk"] is True
+            assert mobile_info["stackedVertically"] is True
+            assert mobile_info["maxCardHeight"] <= 72
+            assert mobile_info["ratios"] == ["7/20", "5/12", "8/8", "0/6"]
+            assert mobile_info["wonAttr"] == "1"
+            assert mobile_info["endedAttrs"] == ["", "1", "1"]
+            assert mobile_info["hiddenDesktopParts"] is True
+            assert mobile_info["cardContain"] == "content" or all(
+                tok in mobile_info["cardContain"]
+                for tok in ("layout", "paint", "style")
+            )
+            assert mobile_info["cardBackdrop"] == "none"
+            assert mobile_info["deepContentVisibility"] == "auto"
+            assert mobile_info["viewRoleDesc"] is None
+
+            # Wait for tab transition camera animation to settle before verifying scroll-time WebGL throttling
+            page.wait_for_function("!animatingView()", timeout=4000)
+
+            # Verify smooth vertical scrolling updates overflow hints, throttles rain WebGL, and recovers after scroll ends
+            scroll_info = page.evaluate("""async () => {
+              const list = document.getElementById('pool-list')
+              const before = window.bakeMobileDrawGlass.getState()
+              let sawActive = false
+              let sawAttr = false
+              let sawBusy = false
+              let midOverflow = ''
+              list.scrollTo({ top: 220, behavior: 'smooth' })
+              for (let f = 0; f < 16; f++) {
+                await new Promise(r => requestAnimationFrame(r))
+                if (window.bakeMobileDrawGlass.getState().scrollActive) {
+                  sawActive = true
+                  sawAttr = sawAttr || list.hasAttribute('data-scrolling')
+                  sawBusy = sawBusy || portalBusy()
+                }
+                if (list.dataset.overflow === 'both') midOverflow = 'both'
+              }
+              const skippedDuringScroll = window.bakeMobileDrawGlass.getState().scrollSkippedFrames
+              list.scrollTop = list.scrollHeight
+              list.dispatchEvent(new Event('scroll'))
+              list.dispatchEvent(new Event('scrollend'))
+              await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+              const after = window.bakeMobileDrawGlass.getState()
+              return {
+                midActive: sawActive,
+                midAttr: sawAttr,
+                midBusy: sawBusy,
+                midOverflow,
+                skippedDelta: skippedDuringScroll - before.scrollSkippedFrames,
+                endOverflow: list.dataset.overflow || '',
+                endActive: after.scrollActive,
+                endAttr: list.hasAttribute('data-scrolling'),
+                rainStillLooping: Boolean(rain?.isLooping?.()),
+              }
+            }""")
+            assert scroll_info["midActive"] is True
+            assert scroll_info["midAttr"] is True
+            assert scroll_info["midBusy"] is True
+            assert scroll_info["midOverflow"] == "both"
+            assert scroll_info["skippedDelta"] >= 1
+            assert scroll_info["endOverflow"] == "top"
+            assert scroll_info["endActive"] is False
+            assert scroll_info["endAttr"] is False
+            assert scroll_info["rainStillLooping"] is True
+
+            # Clicking a deep mobile slim card opens #draw-detail directly without horizontal wheel interception
+            target_card = page.locator(
+                '#pool-list .draw-card[data-pool-id="p-extra-6"]'
+            )
+            target_card.scroll_into_view_if_needed()
+            target_card.click()
+            page.wait_for_function(
+                "document.getElementById('draw-detail').open === true"
+            )
+            assert page.locator("#detail-title").inner_text() == "纵向滚动测试池 #6"
+            page.locator("#close-draw").click()
+            page.wait_for_function(
+                "document.getElementById('draw-detail').open === false"
+            )
+
+            # Resizing the touch context to wide viewport switches pool layout cleanly back to desktop carousel
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.evaluate(
+                "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+            )
+            resized_info = page.evaluate("""() => {
+              const firstLi = document.querySelector('#pool-list > li')
+              const firstCard = firstLi.querySelector('.draw-card')
+              const bf = getComputedStyle(firstCard).backdropFilter || ''
+              const fid = (bf.match(/#(lg-f-\\d+)/) || [])[1]
+              return {
+                viewRoleDesc: document.getElementById('view-draw').getAttribute('aria-roledescription'),
+                liPosition: getComputedStyle(firstLi).position,
+                cardHeight: firstCard.getBoundingClientRect().height,
+                ratioDisplay: getComputedStyle(firstCard.querySelector('.draw-ratio')).display,
+                descDisplay: getComputedStyle(firstCard.querySelector('.draw-desc')).display,
+                countDisplay: getComputedStyle(firstCard.querySelector('.count')).display,
+                barDisplay: getComputedStyle(firstCard.querySelector('.line-bar')).display,
+                hasConnectedSvgFilter: Boolean(fid && document.getElementById(fid)?.isConnected),
+              }
+            }""")
+            assert resized_info["viewRoleDesc"] == "carousel"
+            assert resized_info["liPosition"] == "absolute"
+            assert resized_info["cardHeight"] >= 140
+            assert resized_info["ratioDisplay"] == "none"
+            assert resized_info["descDisplay"] != "none"
+            assert resized_info["countDisplay"] != "none"
+            assert resized_info["barDisplay"] != "none"
+            assert resized_info["hasConnectedSvgFilter"] is True
+
+            # Fresh desktop context verifies full desktop carousel, card anatomy, SVG Liquid Glass & notes panel
+            desk_ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+            desk_page = desk_ctx.new_page()
+            desk_page.set_default_timeout(5000)
+            desk_page.route("**/*", handle)
+            desk_page.goto("http://portal.test/claim")
+            desk_page.wait_for_function(
+                "document.documentElement.classList.contains('ready')", timeout=6000
+            )
+            desk_page.locator("#tab-draw").click()
+            desk_page.wait_for_function(
+                "document.querySelectorAll('#pool-list .draw-card').length === 12"
+            )
+            desk_page.evaluate(
+                "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+            )
+            desktop_info = desk_page.evaluate("""() => {
+              const firstLi = document.querySelector('#pool-list > li')
+              const firstCard = firstLi.querySelector('.draw-card')
+              const bf = getComputedStyle(firstCard).backdropFilter || ''
+              const fid = (bf.match(/#(lg-f-\\d+)/) || [])[1]
+              return {
+                viewRoleDesc: document.getElementById('view-draw').getAttribute('aria-roledescription'),
+                liPosition: getComputedStyle(firstLi).position,
+                cardHeight: firstCard.getBoundingClientRect().height,
+                ratioDisplay: getComputedStyle(firstCard.querySelector('.draw-ratio')).display,
+                descDisplay: getComputedStyle(firstCard.querySelector('.draw-desc')).display,
+                countDisplay: getComputedStyle(firstCard.querySelector('.count')).display,
+                barDisplay: getComputedStyle(firstCard.querySelector('.line-bar')).display,
+                hasConnectedSvgFilter: Boolean(fid && document.getElementById(fid)?.isConnected),
+                notesVisible: !document.getElementById('notes-panel').hidden,
+              }
+            }""")
+            assert desktop_info["viewRoleDesc"] == "carousel"
+            assert desktop_info["liPosition"] == "absolute"
+            assert desktop_info["cardHeight"] >= 140
+            assert desktop_info["ratioDisplay"] == "none"
+            assert desktop_info["descDisplay"] != "none"
+            assert desktop_info["countDisplay"] != "none"
+            assert desktop_info["barDisplay"] != "none"
+            assert desktop_info["hasConnectedSvgFilter"] is True
+            assert desktop_info["notesVisible"] is True
+            desk_ctx.close()
         finally:
             browser.close()
