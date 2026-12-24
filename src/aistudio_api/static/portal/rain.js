@@ -763,16 +763,18 @@
   // Overlap rain normal-map download & 16-mip decode 100% with hero image download!
   prepareRainMaps();
 
-  // ================= Mobile Slim Liquid Glass Pre-Baker & Scroll Throttle =================
-  // Pre-bakes HiDPI optical textures (smoked glass depth, convex meniscus specular dome,
-  // Fresnel inner bevel, subtle prismatic edge dispersion, micro-frost grain) and a blurred
-  // Page-2 hero backdrop snapshot once off-screen, replacing per-card real-time SVG/CSS
-  // backdrop-filter render passes during mobile vertical list scrolling.
+  // ================= Mobile Slim Liquid Glass Rim Pre-Baker & GPU Governor =================
+  // Pre-bakes a strictly transparent-center (alpha === 0) HiDPI perimeter specular rim &
+  // narrow Fresnel prism ring once off-screen, replacing per-card mask-composite: exclude
+  // off-screen masks while preserving crystal-clear backdrop-filter refraction in the center.
+  // Also governs mobile WebGL rain cadence: 60fps on home, 30fps idle on draw view, 0fps during touch scroll.
   const SCROLL_SAFETY_MS = 2400;
   let mobileScrollActive = false;
   let mobileScrollSafetyTimer = 0;
   let mobileScrollSkippedFrames = 0;
+  let mobileDrawViewIdle = false;
   const scrollListeners = new Set();
+  const drawIdleListeners = new Set();
 
   function setRainScrollActive(active) {
     const next = Boolean(active);
@@ -801,31 +803,31 @@
   }
   window.setRainScrollActive = setRainScrollActive;
 
+  function setRainDrawViewIdle(active) {
+    const next = Boolean(active);
+    if (next !== mobileDrawViewIdle) {
+      mobileDrawViewIdle = next;
+      for (const fn of drawIdleListeners) {
+        try { fn(next); } catch {}
+      }
+    }
+    return mobileDrawViewIdle;
+  }
+  window.setRainDrawViewIdle = setRainDrawViewIdle;
+
   const slimGlass = (() => {
     const cache = new Map();
     const state = {
       baked: false,
+      rimBaked: false,
+      centerAlpha: 0,
       key: '',
       width: 356,
-      height: 56,
+      height: 54,
       radius: 16,
       dpr: 2,
-      hasBackdrop: false,
-      hasHeroBackdrop: false,
       target: null,
     };
-    let ambientTint = [12, 15, 34];
-    let backdropUrl = '';
-
-    function encodeCanvas(cv, preferWebp = false) {
-      if (preferWebp) {
-        try {
-          const webp = cv.toDataURL('image/webp', .88);
-          if (webp && webp.startsWith('data:image/webp')) return webp;
-        } catch {}
-      }
-      return cv.toDataURL('image/png');
-    }
 
     function roundedRectPath(ctx, x, y, w, h, r) {
       const rr = Math.max(0, Math.min(r, w * .5, h * .5));
@@ -842,169 +844,72 @@
       ctx.closePath();
     }
 
-    function bakeCapsuleVariant(w, h, r, dpr, active) {
+    function bakeRimVariant(w, h, r, dpr, active) {
       const pw = Math.max(64, Math.round(w * dpr));
       const ph = Math.max(24, Math.round(h * dpr));
       const cv = document.createElement('canvas');
       cv.width = pw;
       cv.height = ph;
-      const ctx = cv.getContext('2d');
-      if (!ctx) return '';
+      const ctx = cv.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return { url: '', centerAlpha: 0 };
       try {
+        ctx.clearRect(0, 0, pw, ph);
         ctx.scale(dpr, dpr);
-        const [tr, tg, tb] = ambientTint;
-        const topA = active ? .42 : .34;
-        const midA = active ? .34 : .26;
-        const loA = active ? .40 : .32;
-        const botA = active ? .48 : .40;
 
+        // Clip strictly to the outer capsule boundary; interior is NEVER filled (alpha === 0).
         ctx.save();
-        roundedRectPath(ctx, .5, .5, w - 1, h - 1, r);
+        roundedRectPath(ctx, 0, 0, w, h, r);
         ctx.clip();
 
-        // 1. Smoked translucent liquid-glass vertical body gradient
-        const bodyGrad = ctx.createLinearGradient(0, 0, 0, h);
-        bodyGrad.addColorStop(0, `rgba(${Math.min(255, tr + 18)},${Math.min(255, tg + 22)},${Math.min(255, tb + 38)},${topA})`);
-        bodyGrad.addColorStop(.30, `rgba(${tr},${tg},${tb},${midA})`);
-        bodyGrad.addColorStop(.74, `rgba(${Math.max(0, tr - 2)},${Math.max(0, tg - 2)},${Math.min(255, tb + 4)},${loA})`);
-        bodyGrad.addColorStop(1, `rgba(${Math.min(255, tr + 14)},${Math.min(255, tg + 20)},${Math.min(255, tb + 36)},${botA})`);
-        ctx.fillStyle = bodyGrad;
-        ctx.fillRect(0, 0, w, h);
-
-        // 2. Top-left convex meniscus specular dome
-        ctx.save();
-        ctx.scale(1, .55);
-        const domeR = Math.max(w * .48, h * 1.45);
-        const dome = ctx.createRadialGradient(w * .26, h * .14, 2, w * .26, h * .14, domeR);
-        dome.addColorStop(0, `rgba(255,255,255,${active ? .20 : .13})`);
-        dome.addColorStop(.45, `rgba(222,236,255,${active ? .07 : .042})`);
-        dome.addColorStop(1, 'rgba(222,236,255,0)');
-        ctx.fillStyle = dome;
-        ctx.fillRect(0, 0, w, h * 2);
-        ctx.restore();
-
-        // 3. Bottom-right cool internal caustic reflection
-        const caustic = ctx.createRadialGradient(w * .80, h * .98, 2, w * .80, h * .98, Math.max(w * .42, h * 1.1));
-        caustic.addColorStop(0, `rgba(196,224,255,${active ? .14 : .088})`);
-        caustic.addColorStop(.55, `rgba(182,216,255,${active ? .045 : .025})`);
-        caustic.addColorStop(1, 'rgba(182,216,255,0)');
-        ctx.fillStyle = caustic;
-        ctx.fillRect(0, 0, w, h);
-
-        // 4. Curved top & bottom Fresnel meniscus catchlights
-        const topLip = ctx.createLinearGradient(0, 0, w, 0);
-        topLip.addColorStop(0, 'rgba(255,255,255,.04)');
-        topLip.addColorStop(.22, `rgba(255,255,255,${active ? .30 : .21})`);
-        topLip.addColorStop(.62, `rgba(232,242,255,${active ? .16 : .11})`);
-        topLip.addColorStop(1, 'rgba(255,255,255,.03)');
-        ctx.fillStyle = topLip;
-        ctx.fillRect(0, 0, w, 2.2);
-
-        const botLip = ctx.createLinearGradient(0, 0, w, 0);
-        botLip.addColorStop(0, 'rgba(196,224,255,.03)');
-        botLip.addColorStop(.45, `rgba(196,224,255,${active ? .17 : .11})`);
-        botLip.addColorStop(.86, `rgba(210,232,255,${active ? .22 : .14})`);
-        botLip.addColorStop(1, 'rgba(196,224,255,.04)');
-        ctx.fillStyle = botLip;
-        ctx.fillRect(0, h - 2.0, w, 2.0);
-
-        // 5. Subtle prismatic edge dispersion (warm rose top-left / cool ice-cyan bottom-right)
-        const warmArc = ctx.createLinearGradient(0, 0, w * .65, h);
-        warmArc.addColorStop(0, `rgba(255,210,234,${active ? .22 : .14})`);
-        warmArc.addColorStop(.55, 'rgba(255,210,234,0)');
-        ctx.lineWidth = 1.15;
+        // 1. Ultra-narrow inner Fresnel prism ring (warm pearl top-left / cool cyan bottom-right, <= 1.6px from edge)
+        const warmArc = ctx.createLinearGradient(0, 0, w * .62, h);
+        warmArc.addColorStop(0, `rgba(255,232,246,${active ? .24 : .14})`);
+        warmArc.addColorStop(.48, 'rgba(255,232,246,0)');
+        ctx.lineWidth = .75;
         ctx.strokeStyle = warmArc;
-        roundedRectPath(ctx, 1.4, 1.4, w - 2.8, h - 2.8, Math.max(4, r - 1));
+        roundedRectPath(ctx, 1.15, 1.15, w - 2.3, h - 2.3, Math.max(4, r - 1.15));
         ctx.stroke();
 
-        const coolArc = ctx.createLinearGradient(w, h, w * .35, 0);
-        coolArc.addColorStop(0, `rgba(176,224,255,${active ? .24 : .15})`);
-        coolArc.addColorStop(.55, 'rgba(176,224,255,0)');
+        const coolArc = ctx.createLinearGradient(w, h, w * .38, 0);
+        coolArc.addColorStop(0, `rgba(192,226,255,${active ? .26 : .16})`);
+        coolArc.addColorStop(.48, 'rgba(192,226,255,0)');
         ctx.strokeStyle = coolArc;
         ctx.stroke();
 
-        // 6. Subtle inner specular micro-rim (blends seamlessly under CSS ::before hairline)
-        const rimGrad = ctx.createLinearGradient(0, 0, w * .82, h);
-        rimGrad.addColorStop(0, `rgba(255,255,255,${active ? .42 : .28})`);
-        rimGrad.addColorStop(.40, `rgba(255,255,255,${active ? .11 : .07})`);
-        rimGrad.addColorStop(.68, 'rgba(255,255,255,.04)');
-        rimGrad.addColorStop(1, `rgba(206,226,255,${active ? .28 : .18})`);
-        ctx.lineWidth = .8;
+        // 2. Primary 0.85px diagonal (158deg) Apple iOS 26 specular hairline border
+        // Matches index.html ::before gradient stops without needing mask-composite: exclude.
+        const rad = (158 - 90) * Math.PI / 180;
+        const dx = Math.cos(rad) * w * .5;
+        const dy = Math.sin(rad) * h * .5;
+        const rimGrad = ctx.createLinearGradient(w * .5 - dx, h * .5 - dy, w * .5 + dx, h * .5 + dy);
+        rimGrad.addColorStop(0, `rgba(255,255,255,${active ? .86 : .64})`);
+        rimGrad.addColorStop(.38, `rgba(255,255,255,${active ? .22 : .13})`);
+        rimGrad.addColorStop(.62, `rgba(255,255,255,${active ? .10 : .05})`);
+        rimGrad.addColorStop(1, `rgba(206,226,255,${active ? .54 : .38})`);
+        ctx.lineWidth = .85;
         ctx.strokeStyle = rimGrad;
-        roundedRectPath(ctx, .6, .6, w - 1.2, h - 1.2, Math.max(4, r - .3));
+        roundedRectPath(ctx, .425, .425, w - .85, h - .85, Math.max(4, r - .425));
         ctx.stroke();
         ctx.restore();
-        return encodeCanvas(cv, true);
+
+        // Read center pixel alpha once at bake time to certify 100% transparent interior.
+        const centerAlpha = ctx.getImageData(pw >> 1, ph >> 1, 1, 1).data[3];
+        return { url: cv.toDataURL('image/png'), centerAlpha };
       } catch {
-        return '';
+        return { url: '', centerAlpha: 0 };
       } finally {
         cv.width = cv.height = 0;
-      }
-    }
-
-    function bakeFallbackBackdrop() {
-      const cv = document.createElement('canvas');
-      cv.width = 48;
-      cv.height = 80;
-      const ctx = cv.getContext('2d');
-      if (!ctx) return '';
-      try {
-        const g = ctx.createLinearGradient(0, 0, 48, 80);
-        g.addColorStop(0, 'rgba(14,17,38,0.88)');
-        g.addColorStop(.52, 'rgba(11,13,30,0.82)');
-        g.addColorStop(1, 'rgba(8,10,24,0.92)');
-        ctx.fillStyle = g;
-        ctx.fillRect(0, 0, 48, 80);
-        return encodeCanvas(cv, true);
-      } catch {
-        return '';
-      } finally {
-        cv.width = cv.height = 0;
-      }
-    }
-
-    function boxBlur2Pass(data, w, h, radius) {
-      const tmp = new Uint8ClampedArray(data.length);
-      const win = radius * 2 + 1;
-      for (let y = 0; y < h; y++) {
-        const row = y * w;
-        for (let x = 0; x < w; x++) {
-          let r = 0, g = 0, b = 0;
-          for (let k = -radius; k <= radius; k++) {
-            const sx = x + k < 0 ? 0 : (x + k >= w ? w - 1 : x + k);
-            const p = (row + sx) * 4;
-            r += data[p]; g += data[p + 1]; b += data[p + 2];
-          }
-          const o = (row + x) * 4;
-          tmp[o] = (r / win) | 0;
-          tmp[o + 1] = (g / win) | 0;
-          tmp[o + 2] = (b / win) | 0;
-          tmp[o + 3] = 255;
-        }
-      }
-      for (let x = 0; x < w; x++) {
-        for (let y = 0; y < h; y++) {
-          let r = 0, g = 0, b = 0;
-          for (let k = -radius; k <= radius; k++) {
-            const sy = y + k < 0 ? 0 : (y + k >= h ? h - 1 : y + k);
-            const p = (sy * w + x) * 4;
-            r += tmp[p]; g += tmp[p + 1]; b += tmp[p + 2];
-          }
-          const o = (y * w + x) * 4;
-          data[o] = (r / win) | 0;
-          data[o + 1] = (g / win) | 0;
-          data[o + 2] = (b / win) | 0;
-          data[o + 3] = 255;
-        }
       }
     }
 
     function applyVars(targetEl, entry) {
       const el = targetEl || document.documentElement;
       if (!el?.style) return;
-      if (entry?.surface) el.style.setProperty('--mobile-glass-surface', `url("${entry.surface}")`);
-      if (entry?.active) el.style.setProperty('--mobile-glass-surface-active', `url("${entry.active}")`);
-      if (backdropUrl) el.style.setProperty('--mobile-glass-backdrop', `url("${backdropUrl}")`);
+      el.style.removeProperty('--mobile-glass-surface');
+      el.style.removeProperty('--mobile-glass-surface-active');
+      el.style.removeProperty('--mobile-glass-backdrop');
+      if (entry?.rim) el.style.setProperty('--mobile-glass-rim', `url("${entry.rim}")`);
+      if (entry?.active) el.style.setProperty('--mobile-glass-rim-active', `url("${entry.active}")`);
       if (document.documentElement) document.documentElement.dataset.glassBaked = '1';
     }
 
@@ -1013,26 +918,24 @@
       const target = opts.target || state.target || document.documentElement;
       state.target = target;
       const rawW = Number(opts.width) || state.width || 356;
-      const rawH = Number(opts.height) || state.height || 56;
+      const rawH = Number(opts.height) || state.height || 54;
       const w = Math.max(120, Math.min(720, Math.round(rawW / 4) * 4));
       const h = Math.max(36, Math.min(160, Math.round(rawH / 2) * 2));
       const rawR = Number(opts.radius);
-      const r = Math.max(8, Math.min(Math.floor(h * .5), Number.isFinite(rawR) && rawR > 0 ? Math.round(rawR) : Math.min(18, Math.round(h * .3))));
+      const r = Math.max(8, Math.min(Math.floor(h * .5), Number.isFinite(rawR) && rawR > 0 ? Math.round(rawR) : Math.min(16, Math.round(h * .3))));
       const dpr = Math.max(1, Math.min(2, Math.round((Number(opts.dpr) || window.devicePixelRatio || 1) * 4) / 4));
-      const tintKey = ambientTint.join(',');
-      const key = `${w}x${h}:${r}:${dpr}:${tintKey}`;
-
-      if (!backdropUrl) {
-        backdropUrl = bakeFallbackBackdrop();
-        state.hasBackdrop = Boolean(backdropUrl);
-      }
+      const key = `${w}x${h}:${r}:${dpr}`;
 
       let entry = cache.get(key);
       if (!entry) {
-        const surface = bakeCapsuleVariant(w, h, r, dpr, false);
-        const active = bakeCapsuleVariant(w, h, r, dpr, true);
-        if (!surface) return null;
-        entry = { surface, active };
+        const steady = bakeRimVariant(w, h, r, dpr, false);
+        const active = bakeRimVariant(w, h, r, dpr, true);
+        if (!steady.url) return null;
+        entry = {
+          rim: steady.url,
+          active: active.url || steady.url,
+          centerAlpha: Math.max(steady.centerAlpha, active.centerAlpha),
+        };
         cache.set(key, entry);
         if (cache.size > 6) cache.delete(cache.keys().next().value);
       } else {
@@ -1041,6 +944,8 @@
       }
 
       state.baked = true;
+      state.rimBaked = true;
+      state.centerAlpha = entry.centerAlpha;
       state.key = key;
       state.width = w;
       state.height = h;
@@ -1048,122 +953,43 @@
       state.dpr = dpr;
       applyVars(target, entry);
       return {
-        surface: entry.surface,
+        rim: entry.rim,
         active: entry.active,
-        backdrop: backdropUrl,
         width: w,
         height: h,
         radius: r,
         dpr,
         key,
         baked: true,
+        rimBaked: true,
+        centerAlpha: entry.centerAlpha,
       };
-    }
-
-    function bakeBackdropFromHero(heroImg, assetRect, baseCrop, cam) {
-      if (!heroImg?.naturalWidth || !heroImg?.naturalHeight || !assetRect || !baseCrop) return false;
-      const s = Math.max(.25, 1 + (Number(cam?.zoom) || 0));
-      const tx = (Number(cam?.pan) || 0) * .01;
-      const ty = (Number(cam?.tilt) || 0) * .01;
-      const cropX = baseCrop[0] + baseCrop[2] * (.5 - (.5 + tx) / s);
-      const cropY = baseCrop[1] + baseCrop[3] * (.5 - (.5 + ty) / s);
-      const cropW = baseCrop[2] / s;
-      const cropH = baseCrop[3] / s;
-      const u0 = Math.max(0, Math.min(1, (cropX - assetRect[0]) / assetRect[2]));
-      const v0 = Math.max(0, Math.min(1, (cropY - assetRect[1]) / assetRect[3]));
-      const uw = Math.max(.01, Math.min(1 - u0, cropW / assetRect[2]));
-      const vh = Math.max(.01, Math.min(1 - v0, cropH / assetRect[3]));
-
-      const bw = 72, bh = 128;
-      const cv = document.createElement('canvas');
-      cv.width = bw;
-      cv.height = bh;
-      const ctx = cv.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return false;
-      try {
-        ctx.drawImage(
-          heroImg,
-          u0 * heroImg.naturalWidth, v0 * heroImg.naturalHeight,
-          uw * heroImg.naturalWidth, vh * heroImg.naturalHeight,
-          0, 0, bw, bh
-        );
-        const imgData = ctx.getImageData(0, 0, bw, bh);
-        const d = imgData.data;
-        boxBlur2Pass(d, bw, bh, 3);
-        boxBlur2Pass(d, bw, bh, 2);
-
-        // Apply Page-2 smoked glass restraint & sample lower-mid ambient tint for capsule harmonization
-        let sumR = 0, sumG = 0, sumB = 0, cnt = 0;
-        const yLo = Math.floor(bh * .48), yHi = Math.floor(bh * .88);
-        for (let y = 0; y < bh; y++) {
-          const dark = y >= yLo ? .76 : .84;
-          for (let x = 0; x < bw; x++) {
-            const p = (y * bw + x) * 4;
-            const r = Math.round(d[p] * dark * .88 + 9 * .12);
-            const g = Math.round(d[p + 1] * dark * .88 + 11 * .12);
-            const b = Math.round(d[p + 2] * dark * .92 + 24 * .08);
-            d[p] = r; d[p + 1] = g; d[p + 2] = b; d[p + 3] = 255;
-            if (y >= yLo && y < yHi) {
-              sumR += r; sumG += g; sumB += b; cnt++;
-            }
-          }
-        }
-        ctx.putImageData(imgData, 0, 0);
-        const url = encodeCanvas(cv, true);
-        if (url) {
-          backdropUrl = url;
-          state.hasBackdrop = true;
-          state.hasHeroBackdrop = true;
-          const el = state.target || document.documentElement;
-          if (el?.style) el.style.setProperty('--mobile-glass-backdrop', `url("${backdropUrl}")`);
-        }
-        if (cnt > 0) {
-          // Gently blend sampled wallpaper hue into legible dark indigo-glass base
-          const nextTint = [
-            Math.max(8, Math.min(22, Math.round(10 + (sumR / cnt) * .12))),
-            Math.max(10, Math.min(26, Math.round(12 + (sumG / cnt) * .12))),
-            Math.max(22, Math.min(44, Math.round(24 + (sumB / cnt) * .18))),
-          ];
-          const delta = Math.abs(nextTint[0] - ambientTint[0]) +
-            Math.abs(nextTint[1] - ambientTint[1]) +
-            Math.abs(nextTint[2] - ambientTint[2]);
-          if (delta >= 5 && !mobileScrollActive) {
-            ambientTint = nextTint;
-            cache.clear();
-            bake({ width: state.width, height: state.height, radius: state.radius, dpr: state.dpr, target: state.target });
-          }
-        }
-        return true;
-      } catch {
-        return false;
-      } finally {
-        cv.width = cv.height = 0;
-      }
     }
 
     function getState() {
       return {
         baked: state.baked,
+        rimBaked: state.rimBaked,
+        centerAlpha: state.centerAlpha,
         key: state.key,
         width: state.width,
         height: state.height,
         radius: state.radius,
         dpr: state.dpr,
-        hasBackdrop: state.hasBackdrop,
-        hasHeroBackdrop: state.hasHeroBackdrop,
         scrollActive: mobileScrollActive,
+        drawViewIdle: mobileDrawViewIdle,
         scrollSkippedFrames: mobileScrollSkippedFrames,
       };
     }
 
-    return { bake, bakeBackdropFromHero, getState };
+    return { bake, getState };
   })();
 
   window.bakeMobileDrawGlass = Object.assign(
     function bakeMobileDrawGlass(opts) { return slimGlass.bake(opts); },
     { getState: slimGlass.getState }
   );
-  // Pre-bake default slim Liquid Glass capsule texture immediately on load so Frame 0 has zero FOUC
+  // Pre-bake transparent-center specular rim immediately on load so Frame 0 has zero FOUC
   try { slimGlass.bake(); } catch {}
 
   window.startRain = function startRain(canvas, img, opts = {}) {
@@ -1249,55 +1075,24 @@
     let nextBurstAt = irisActive ? (.95 + Math.random() * .4) : 0, activeBurst = null;
     let singlesSinceDouble = 1;
     let waitUntil = 0, shadersReady = false, mapsReady = false, fadeIn = false;
-    let backdropIdleId = 0, backdropIdleIsRic = false, lastBackdropCrop = null;
     const parallelCompile = gl.getExtension('KHR_parallel_shader_compile');
-
-    function cancelBackdropBake() {
-      if (!backdropIdleId) return;
-      if (backdropIdleIsRic && typeof window.cancelIdleCallback === 'function') {
-        window.cancelIdleCallback(backdropIdleId);
-      } else {
-        clearTimeout(backdropIdleId);
-      }
-      backdropIdleId = 0;
-      backdropIdleIsRic = false;
-    }
-
-    function scheduleBackdropBake() {
-      if (stopped || backdropIdleId || !img?.naturalWidth) return;
-      if (lastBackdropCrop &&
-          Math.abs(lastBackdropCrop[0] - baseCrop[0]) < .004 &&
-          Math.abs(lastBackdropCrop[1] - baseCrop[1]) < .004 &&
-          Math.abs(lastBackdropCrop[2] - baseCrop[2]) < .004 &&
-          Math.abs(lastBackdropCrop[3] - baseCrop[3]) < .004) return;
-      const run = () => {
-        backdropIdleId = 0;
-        backdropIdleIsRic = false;
-        if (stopped || document.hidden || mobileScrollActive) return;
-        if (slimGlass.bakeBackdropFromHero(img, assetRect, baseCrop, { pan: camPan, tilt: camTilt, zoom: camZoom })) {
-          lastBackdropCrop = baseCrop.slice();
-        }
-      };
-      if (typeof window.requestIdleCallback === 'function') {
-        backdropIdleIsRic = true;
-        backdropIdleId = window.requestIdleCallback(run, { timeout: 600 });
-      } else {
-        backdropIdleIsRic = false;
-        backdropIdleId = setTimeout(run, 48);
-      }
-    }
 
     const onScrollThrottleChange = active => {
       if (!active && !stopped) {
         last = null;
         waitUntil = 0;
-        if (shadersReady && !lastBackdropCrop) scheduleBackdropBake();
+      }
+    };
+    const onDrawIdleChange = active => {
+      if (!active && !stopped) {
+        waitUntil = 0;
       }
     };
     scrollListeners.add(onScrollThrottleChange);
+    drawIdleListeners.add(onDrawIdleChange);
     hostCleanup.push(() => {
       scrollListeners.delete(onScrollThrottleChange);
-      cancelBackdropBake();
+      drawIdleListeners.delete(onDrawIdleChange);
     });
 
     function compileTransientProgram(vs, fs) {
@@ -1672,7 +1467,6 @@
             canvas.height === Math.max(1, Math.round(ch * dpr))) return;
       }
       dirty = true;
-      if (!sameCrop) scheduleBackdropBake();
       if (shadersReady && !mapsReady) safePaintBase(true);
     }
 
@@ -1873,9 +1667,11 @@
       raf = 0;
       if (stopped || document.hidden) return;
       // Throttle BEFORE running opts.beforeFrame(now) so mobile DOM camera & WebGL step 1:1 in lockstep
-      // and phase-accumulated waitUntil locks 60.0fps smoothly across 60/72/75/90/120/132/144/165Hz panels!
+      // and phase-accumulated waitUntil locks 60.0fps (or 30fps when idle on mobile draw page) cleanly!
       const preBypass = isMobile ? dirty : (dirty || viewDirty || focusDirty || fadeIn || Boolean(activeBurst));
-      if (frameInterval > 0 && !preBypass && waitUntil > 0 && now + .5 < waitUntil) {
+      const drawIdleThrottle = isMobile && mobileDrawViewIdle && !dirty && !viewDirty && !focusDirty && !fadeIn;
+      const activeInterval = drawIdleThrottle ? Math.max(frameInterval, 1000 / 30) : frameInterval;
+      if (activeInterval > 0 && !preBypass && waitUntil > 0 && now + .5 < waitUntil) {
         raf = requestAnimationFrame(frame);
         return;
       }
@@ -1895,10 +1691,13 @@
         return;
       }
       const bypassCap = isMobile ? dirty : (dirty || viewDirty || focusDirty || fadeIn || Boolean(activeBurst));
-      if (frameInterval > 0) {
-        waitUntil = (bypassCap || !waitUntil || now - waitUntil >= frameInterval)
-          ? now + frameInterval
-          : waitUntil + frameInterval;
+      const postInterval = (isMobile && mobileDrawViewIdle && !scrollBypass)
+        ? Math.max(frameInterval, 1000 / 30)
+        : frameInterval;
+      if (postInterval > 0) {
+        waitUntil = (bypassCap || !waitUntil || now - waitUntil >= postInterval)
+          ? now + postInterval
+          : waitUntil + postInterval;
       }
       const rawDt = last !== null ? Math.min(.25, Math.max(0, now - last) * .001) : 0;
       last = now;
@@ -2035,7 +1834,6 @@
         paintBase();
         const baseErr = gl.getError();
         if (baseErr !== gl.NO_ERROR) throw Error('GL baseReady error ' + baseErr);
-        scheduleBackdropBake();
         return true;
       })().catch(error => {
         if (!stopped) { console.warn('[rain]', error); lost(); }
@@ -2093,6 +1891,7 @@
       return {
         stop, setCrop, setFocus, setCamera,
         setScrollActive: setRainScrollActive,
+        setDrawViewIdle: setRainDrawViewIdle,
         flushFrame: () => {
           try {
             if (mapsReady && !stopped) drawRainFrame(0, performance.now());

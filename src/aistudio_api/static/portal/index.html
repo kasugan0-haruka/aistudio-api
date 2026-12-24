@@ -6,7 +6,7 @@
 <title>Kasugano · 公益站</title>
 <link rel="preload" href="/claim/assets/fonts/marcellus.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/claim/assets/fonts/alimama-fangyuan-nav.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/claim/rain.js?v=41" as="script">
+<link rel="preload" href="/claim/rain.js?v=42" as="script">
 <link rel="preload" href="/claim/assets/rain-drops.webp" as="fetch" type="image/webp" crossorigin media="(prefers-reduced-motion: no-preference)">
 <link rel="preload" href="/claim/assets/rain-shaft.webp" as="fetch" type="image/webp" crossorigin media="(prefers-reduced-motion: no-preference)">
 <style>
@@ -860,7 +860,7 @@ body[data-dragging], body[data-dragging] * {
   }
   .draw-stage {
     --draw-bottom: var(--panel-bottom);
-    --card-h: 56px;
+    --card-h: 54px;
   }
   .draw-left {
     inset-inline-start: max(16px, env(safe-area-inset-left));
@@ -948,7 +948,7 @@ body[data-dragging], body[data-dragging] * {
   .ready .wordmark span { animation-name: mark-in-lite; }
   :is(.wordmark, .copy-panel, .redeem-panel, .public-panel, .draw-card, .quota-panel) { will-change: auto; }
 }
-/* ================= 手机端开奖块重构：细长预烘焙液态玻璃 + 单列纵向丝滑滚动列表 ================= */
+/* ================= 手机端开奖块重构：清澈物理折射细长液态玻璃 + 单列纵向丝滑滚动列表 ================= */
 @media (max-width: 720px), (orientation: portrait) and (max-width: 1024px),
        (pointer: coarse) and (max-width: 1024px) and (max-height: 540px) {
   .draw-stage {
@@ -991,6 +991,7 @@ body[data-dragging], body[data-dragging] * {
     block-size: auto;
     max-block-size: min(100%, 40dvh);
     padding: 2px 0 4px;
+    border-radius: 16px;
     overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior-y: contain;
@@ -1002,70 +1003,50 @@ body[data-dragging], body[data-dragging] * {
   }
   .pool-list::-webkit-scrollbar { display: none; }
   .pool-list, .pool-list * { touch-action: pan-y pinch-zoom; }
-  .pool-list[data-overflow="both"] {
-    -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 12px, #000 calc(100% - 16px), transparent 100%);
-    mask-image: linear-gradient(180deg, transparent 0, #000 12px, #000 calc(100% - 16px), transparent 100%);
-  }
-  .pool-list[data-overflow="bottom"] {
-    -webkit-mask-image: linear-gradient(180deg, #000 0, #000 calc(100% - 18px), transparent 100%);
-    mask-image: linear-gradient(180deg, #000 0, #000 calc(100% - 18px), transparent 100%);
-  }
-  .pool-list[data-overflow="top"] {
-    -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 14px, #000 100%);
-    mask-image: linear-gradient(180deg, transparent 0, #000 14px, #000 100%);
-  }
-  .pool-list > li {
+  .pool-list > li, .pool-list > li:not([data-active]) {
     position: static;
     inset: auto;
     flex: none;
     inline-size: 100%;
     margin: 0;
     transform: none !important;
-    visibility: visible !important;
+    visibility: inherit;
     pointer-events: auto;
     will-change: auto !important;
   }
-  .pool-list > li:nth-child(n + 8) {
-    content-visibility: auto;
-    contain-intrinsic-block-size: auto 56px;
-  }
   .pool-list .draw-card {
+    --lg-tint: rgb(10 12 28 / .10);
+    --lg-spot: 180px 76px;
+    --rim-hi: .66;
+    --rim-lo: .38;
+    --ang: 158deg;
     inline-size: 100%;
-    block-size: auto;
-    min-block-size: 54px;
-    padding: 9px 16px 10px;
+    block-size: 54px;
+    padding: 8px 16px 9px;
     border-radius: 16px;
     display: flex;
     flex-direction: column;
     justify-content: center;
     align-items: flex-start;
     gap: 2px;
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-    background-color: transparent;
-    background-image: var(
-      --mobile-glass-surface,
-      linear-gradient(168deg, rgb(255 255 255 / .14) 0%, rgb(255 255 255 / .05) 38%, rgb(10 13 30 / .36) 100%)
-    );
-    background-size: 100% 100%;
-    background-repeat: no-repeat;
-    box-shadow:
-      inset 0 .75px .5px rgb(255 255 255 / .36),
-      inset 0 -.6px .5px rgb(195 220 255 / .18),
-      0 4px 14px -6px rgb(4 4 14 / .42);
-    contain: layout paint style;
-    --rim-hi: .64;
-    --rim-lo: .34;
-    --ang: 162deg;
+    backdrop-filter: blur(1.5px) saturate(1.14) brightness(1.03);
+    -webkit-backdrop-filter: blur(1.5px) saturate(1.14) brightness(1.03);
+    contain: layout style;
+  }
+  .pool-list .draw-card[data-offscreen] {
+    opacity: 1 !important;
+    pointer-events: auto;
+  }
+  html[data-glass-baked="1"] .pool-list .draw-card::before {
+    padding: 0;
+    -webkit-mask: none;
+    mask: none;
+    background: var(--mobile-glass-rim) no-repeat 0 0 / 100% 100%;
+  }
+  html[data-glass-baked="1"] .pool-list .draw-card:is(:active, :focus-visible)::before {
+    background: var(--mobile-glass-rim-active, var(--mobile-glass-rim)) no-repeat 0 0 / 100% 100%;
   }
   .pool-list .draw-card:is(:active, :focus-visible) {
-    background-image: var(
-      --mobile-glass-surface-active,
-      var(
-        --mobile-glass-surface,
-        linear-gradient(168deg, rgb(255 255 255 / .22) 0%, rgb(255 255 255 / .09) 40%, rgb(14 18 38 / .42) 100%)
-      )
-    );
     --rim-hi: .88;
     --rim-lo: .52;
   }
@@ -1088,28 +1069,38 @@ body[data-dragging], body[data-dragging] * {
     line-height: 15px;
     letter-spacing: .04em;
     font-variant-numeric: tabular-nums;
-    color: rgb(224 234 255 / .80);
+    color: rgb(224 234 255 / .84);
   }
   .pool-list .draw-card[data-won="1"] > .draw-ratio { color: #9ff0cb; }
   .pool-list .draw-card[data-ended="1"] > .draw-name { color: rgb(236 240 255 / .72); }
   .pool-list .draw-card[data-ended="1"] > .draw-ratio { color: rgb(210 218 242 / .58); }
   .pool-list .draw-card > :is(.draw-arrow, .draw-desc, .count, .line-bar) { display: none !important; }
-  .draw-stage[inert] :is(.pool-list, .pool-list > li, .pool-list .draw-card) { pointer-events: none; }
+  .draw-stage[inert] :is(.pool-list, .pool-list > li, .pool-list .draw-card) { pointer-events: none !important; }
+  .draw-stage[data-parked] :is(#view-draw, .pool-list, .pool-list > li, .pool-list .draw-card) {
+    visibility: hidden;
+    pointer-events: none !important;
+  }
+}
+@media (orientation: portrait) and (max-width: 1024px) {
+  .pool-list .draw-card { --lg-tint: rgb(10 12 28 / .13); }
 }
 @media (prefers-reduced-motion: no-preference) and (max-width: 720px),
        (prefers-reduced-motion: no-preference) and (orientation: portrait) and (max-width: 1024px),
        (prefers-reduced-motion: no-preference) and (pointer: coarse) and (max-width: 1024px) and (max-height: 540px) {
   .ready .draw-stage.is-entering:not(.taken) #view-draw {
     --rise-y: 18px;
-    animation: rise .74s var(--ease-spring) 70ms backwards, glass-fade .55s var(--ease-hero) 70ms backwards;
+    animation: rise .74s var(--ease-spring) 70ms backwards;
+  }
+  .ready .draw-stage.is-entering:not(.taken) .pool-list .draw-card:not([data-offscreen]) {
+    animation: glass-fade .55s var(--ease-hero) 70ms backwards;
   }
 }
 @media (max-height: 540px) and (max-width: 720px),
        (pointer: coarse) and (max-width: 1024px) and (max-height: 540px) {
   .draw-stage { gap: 6px; }
   .draw-left { max-block-size: calc(100% - 116px); gap: 6px; }
-  .pool-list { max-block-size: 100%; gap: 6px; }
-  .pool-list .draw-card { min-block-size: 46px; padding: 6px 14px 7px; border-radius: 14px; }
+  .pool-list { max-block-size: 100%; gap: 6px; border-radius: 14px; }
+  .pool-list .draw-card { block-size: 46px; padding: 6px 14px 7px; border-radius: 14px; }
   .pool-list .draw-card > .draw-name { font-size: 13.5px; line-height: 18px; }
   .pool-list .draw-card > .draw-ratio { font-size: 11.5px; line-height: 14px; }
 }
@@ -1248,7 +1239,7 @@ body[data-dragging], body[data-dragging] * {
 </nav>
 
 
-<script src="/claim/rain.js?v=41"></script>
+<script src="/claim/rain.js?v=42"></script>
 <script defer fetchpriority="low" src="/claim/probe.js?v=7"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
@@ -3605,7 +3596,7 @@ const poolWheel = (() => {
     kick();
   }
 
-  let mobileScrollTimer = 0, mobileOverflowRaf = 0, mobileOverflowState = '', mobileMaxScroll = 0;
+  let mobileScrollTimer = 0, mobileIO = null;
   function setMobileScrolling(active) {
     const next = Boolean(active) && isMobileDraw();
     if (mobileListScrolling === next) return;
@@ -3614,42 +3605,35 @@ const poolWheel = (() => {
     window.setRainScrollActive?.(next);
     rain?.setScrollActive?.(next);
   }
-  function paintMobileOverflow(recomputeMax = false) {
-    if (!isMobileDraw()) {
-      if (mobileOverflowState) {
-        mobileOverflowState = '';
-        poolList.removeAttribute('data-overflow');
-      }
-      return;
-    }
-    if (recomputeMax) mobileMaxScroll = Math.max(0, poolList.scrollHeight - poolList.clientHeight);
-    let next = '';
-    if (mobileMaxScroll > 2) {
-      const top = poolList.scrollTop;
-      const atTop = top <= 2;
-      const atBottom = top >= mobileMaxScroll - 2;
-      next = atTop ? 'bottom' : atBottom ? 'top' : 'both';
-    }
-    if (next !== mobileOverflowState) {
-      mobileOverflowState = next;
-      if (next) poolList.dataset.overflow = next;
-      else poolList.removeAttribute('data-overflow');
-    }
+  function disconnectMobileIO() {
+    if (!mobileIO) return;
+    mobileIO.disconnect();
+    mobileIO = null;
   }
-  function scheduleMobileOverflow() {
-    if (mobileOverflowRaf) return;
-    mobileOverflowRaf = requestAnimationFrame(() => {
-      mobileOverflowRaf = 0;
-      paintMobileOverflow(false);
-    });
+  function syncMobileIO() {
+    disconnectMobileIO();
+    if (!isMobileDraw() || typeof IntersectionObserver !== 'function') return;
+    mobileIO = new IntersectionObserver(entries => {
+      if (!isMobileDraw()) return;
+      for (const entry of entries) {
+        const btn = entry.target.firstElementChild;
+        if (!btn) continue;
+        btn.toggleAttribute('data-offscreen', !entry.isIntersecting);
+      }
+    }, { root: poolList, rootMargin: '96px 0px', threshold: 0 });
+    for (const card of orderedCards) mobileIO.observe(card.li);
   }
   function syncMobileGlass() {
-    if (!isMobileDraw() || typeof window.bakeMobileDrawGlass !== 'function') return;
+    if (!isMobileDraw()) return;
     const sample = orderedCards[0]?.btn;
     const width = sample?.offsetWidth || poolList.clientWidth || 358;
-    const height = sample?.offsetHeight || 56;
+    const height = sample?.offsetHeight || 54;
+    const radius = height <= 50 ? 14 : 16;
     if (width >= 40 && height >= 28) {
-      window.bakeMobileDrawGlass({ width, height, radius: height <= 50 ? 14 : 16 });
+      if (typeof window.bakeMobileDrawGlass === 'function') {
+        window.bakeMobileDrawGlass({ width, height, radius });
+      }
+      liquidGlass.syncMobileCards?.(orderedCards.map(c => c.btn), width, height, radius);
     }
   }
   function syncMobileMode() {
@@ -3658,8 +3642,11 @@ const poolWheel = (() => {
     activeCards.clear();
     drawView.removeAttribute('aria-roledescription');
     poolList.setAttribute('aria-label', '开奖活动列表');
+    poolList.removeAttribute('data-overflow');
+    const approxVisible = Math.max(6, Math.ceil(((poolList.clientHeight || 360) + 192) / 56));
+    const atTop = poolList.scrollTop <= 2;
     for (const card of orderedCards) {
-      card.btn.removeAttribute('data-offscreen');
+      if (atTop) card.btn.toggleAttribute('data-offscreen', card.index >= approxVisible);
       card.btn.removeAttribute('data-focal');
       card.btn.style.removeProperty('opacity');
       card.li.removeAttribute('data-active');
@@ -3668,8 +3655,8 @@ const poolWheel = (() => {
       card.alpha = -1;
       card.focal = false;
     }
-    paintMobileOverflow(true);
     syncMobileGlass();
+    syncMobileIO();
   }
 
   function sync() {
@@ -3677,9 +3664,11 @@ const poolWheel = (() => {
       syncMobileMode();
       return;
     }
+    disconnectMobileIO();
+    liquidGlass.clearMobileSharedCards?.(orderedCards.map(c => c.btn));
     drawView.setAttribute('aria-roledescription', 'carousel');
     poolList.setAttribute('aria-label', '奖池横向滚轮');
-    paintMobileOverflow(false);
+    poolList.removeAttribute('data-overflow');
     setMobileScrolling(false);
     if (stages.draw.hasAttribute('data-parked') && !liquidGlass.enabled) return;
     ensureMeasured();
@@ -3912,16 +3901,13 @@ const poolWheel = (() => {
     mobileScrollTimer = setTimeout(() => {
       mobileScrollTimer = 0;
       setMobileScrolling(false);
-      paintMobileOverflow(true);
     }, 140);
-    scheduleMobileOverflow();
   }, { passive: true });
   poolList.addEventListener('scrollend', () => {
     if (!isMobileDraw()) return;
     clearTimeout(mobileScrollTimer);
     mobileScrollTimer = 0;
     setMobileScrolling(false);
-    paintMobileOverflow(true);
   }, { passive: true });
   mobileDrawMedia.addEventListener('change', () => {
     clearTimeout(mobileScrollTimer);
@@ -3930,12 +3916,12 @@ const poolWheel = (() => {
     drawView.style.removeProperty('opacity');
     drawView.style.removeProperty('transform');
     if (visible === 'draw' && isMobileDraw()) clearEntrance(stages.draw);
+    syncRainDrawIdle();
     sync();
   });
   addEventListener('resize', () => { if (window.innerWidth !== vw) layoutKnown = false; });
   new ResizeObserver(() => {
     if (isMobileDraw()) {
-      paintMobileOverflow(true);
       syncMobileGlass();
       return;
     }
@@ -4012,6 +3998,22 @@ function paintScene() {
   pill.style.transform = 'translate3d(' + x + 'px,0,0)';
 }
 
+function syncRainDrawIdle() {
+  const idle = visible === 'draw' && isMobileDraw() && !stages.draw.hasAttribute('data-parked');
+  window.setRainDrawViewIdle?.(idle);
+  rain?.setDrawViewIdle?.(idle);
+}
+
+function setMobileCardsOpacity(alpha) {
+  for (const card of orderedCards) {
+    if (alpha === null) {
+      card.btn.style.removeProperty('opacity');
+      continue;
+    }
+    if (!card.btn.hasAttribute('data-offscreen')) card.btn.style.opacity = alpha;
+  }
+}
+
 // 父级只平移。每帧只写在屏玻璃自身的 opacity，滚动容器始终保留原来的背景采样。
 function paintPanel() {
   const home = visible === 'home';
@@ -4031,13 +4033,13 @@ function paintPanel() {
     drawLeft.style.transform = (pose.out > 0 || pose.shift)
       ? 'translate3d(' + (pose.out > 0 ? (-24 * pose.out).toFixed(2) : (pose.shift * .5).toFixed(2)) + 'px,0,0)'
       : '';
+    drawView.style.removeProperty('opacity');
     if (mobileList) {
-      drawView.style.opacity = pAlpha;
+      setMobileCardsOpacity(pAlpha >= .999 ? null : pAlpha);
       drawView.style.transform = (pose.out > 0 || pose.shift)
         ? 'translate3d(' + (pose.out > 0 ? (20 * pose.out).toFixed(2) : (pose.shift * .5).toFixed(2)) + 'px,0,0)'
         : '';
     } else {
-      drawView.style.removeProperty('opacity');
       drawView.style.transform = pose.out > 0 ? 'none' : 'translate3d(' + pose.shift + 'px,0,0)';
       if (pose.out > 0 && !poolWheel.isExiting()) {
         const destIdx = current !== 'draw' ? order.indexOf(current) : 0;
@@ -4124,6 +4126,7 @@ function parkDrawStage() {
   clearEntrance(stages.draw);
   drawView.style.removeProperty('transform');
   drawView.style.removeProperty('opacity');
+  setMobileCardsOpacity(null);
   drawLeft.style.removeProperty('transform');
   quotaPanel.style.removeProperty('opacity');
   redeemPanel.style.removeProperty('opacity');
@@ -4133,6 +4136,7 @@ function parkDrawStage() {
   poolWheel.resetParked();
   notesFeed.resetHover();
   notesFeed.sync();
+  syncRainDrawIdle();
   if (!gesture && !navFrame) {
     liquidGlass.reset();
     cardWarmup.schedule();
@@ -4152,7 +4156,7 @@ function handOff() {
     notesPanel.style.opacity = '0';
     drawLeft.style.transform = 'translate3d(-24px,0,0)';
     if (isMobileDraw()) {
-      drawView.style.opacity = '0';
+      setMobileCardsOpacity('0');
       drawView.style.transform = 'translate3d(20px,0,0)';
     }
   } else {
@@ -4175,6 +4179,7 @@ function handOff() {
   else {
     drawView.style.removeProperty('transform');
     drawView.style.removeProperty('opacity');
+    setMobileCardsOpacity(null);
     drawLeft.style.removeProperty('transform');
     quotaPanel.style.removeProperty('opacity');
     redeemPanel.style.removeProperty('opacity');
@@ -4197,6 +4202,7 @@ function handOff() {
     poolWheel.enter(wasRollingDraw);
     if (!wasRollingDraw) fillSlots();
   }
+  syncRainDrawIdle();
 }
 
 function finishSwitch() {
@@ -4216,6 +4222,7 @@ function finishSwitch() {
     stages[visible].inert = false;
   }
   if (visible === 'draw' && isMobileDraw()) clearEntrance(stages.draw);
+  syncRainDrawIdle();
   pose.hero = pose.shade = pose.mark = pose.pill = order.indexOf(current);
   paintScene();
   liquidGlass.reset();
@@ -4294,7 +4301,7 @@ function settle(name, dragged = false) {
         notesPanel.style.opacity = pOut;
         drawLeft.style.transform = 'translate3d(' + (-mix(from.out * 24, 24, qt)).toFixed(2) + 'px,0,0)';
         if (mobileList) {
-          drawView.style.opacity = pOut;
+          setMobileCardsOpacity(pOut);
           drawView.style.transform = 'translate3d(' + mix(from.out * 20, 20, qt).toFixed(2) + 'px,0,0)';
           if (elapsed >= exitMs) {
             handOff();
@@ -4559,7 +4566,7 @@ const liquidGlass = (() => {
     Boolean(navigator.userAgentData?.brands?.some(b => /Chrom/i.test(b.brand)))
   );
   const canRefract = Boolean(defs) && isBlink;
-  if (!canRefract) return { enabled: false, sync() {}, ensure() {}, detachCards() {}, prepareSurface: () => null, reset() {}, freeze() {}, async prepare() {}, animating: () => false };
+  if (!canRefract) return { enabled: false, sync() {}, ensure() {}, detachCards() {}, syncMobileCards() {}, clearMobileSharedCards() {}, prepareSurface: () => null, reset() {}, freeze() {}, async prepare() {}, animating: () => false };
   const frozen = () => gesture || navFrame || poolWheel.isMoving();
 
   const NS = 'http://www.w3.org/2000/svg';
@@ -4653,6 +4660,11 @@ const liquidGlass = (() => {
   ]).then(ok => {
     useBmp = ok;
     for (const el of surfaces.keys()) ro.observe(el, { box: 'border-box' });
+    if (mobileSharedPending && isMobileDraw()) {
+      const p = mobileSharedPending;
+      mobileSharedPending = null;
+      syncMobileCards(p.elements, p.width, p.height, p.radius);
+    }
   });
 
   async function prepare() {
@@ -5095,7 +5107,85 @@ const liquidGlass = (() => {
     };
   }
 
-  // 滚轮仅为首次进入可见带的按钮绑定滤镜，后续滚回直接复用；手机端开奖块改走预烘焙纹理，跳过实时 SVG 滤镜。
+  // 手机端单透镜共享预烘焙（#lg-f-mobile-draw）：所有细长开奖块共享全局唯一 <filter>，
+  // 中心严格零位移全清澈透底、边缘圆弧物理折射、无 feGaussianBlur，N 张卡片 0 额外滤镜开销。
+  const MOBILE_SHARED_ID = 'lg-f-mobile-draw';
+  const MOBILE_SHARED_BF = `url(#${MOBILE_SHARED_ID}) saturate(1.14) brightness(1.03)`;
+  let mobileShared = null, mobileSharedPending = null;
+
+  function ensureMobileSharedFilter() {
+    if (mobileShared) return mobileShared;
+    const filterEl = mkSvg('filter', {
+      id: MOBILE_SHARED_ID,
+      filterUnits: 'userSpaceOnUse',
+      'color-interpolation-filters': 'sRGB',
+      x: 0, y: 0, width: 358, height: 54,
+    });
+    const feImg = mkSvg('feImage', { x: 0, y: 0, width: 358, height: 54, preserveAspectRatio: 'none', result: 'raw_map' });
+    const dispG = mkSvg('feDisplacementMap', { in: 'SourceGraphic', in2: 'raw_map', scale: 18, xChannelSelector: 'R', yChannelSelector: 'G' });
+    filterEl.append(feImg, dispG);
+    defs.appendChild(filterEl);
+    mobileShared = { filterEl, feImg, dispG, w: 0, h: 0, r: 0, lens: null };
+    return mobileShared;
+  }
+
+  function syncMobileCards(elements, width, height, radius) {
+    const nw = Math.round(Number(width) || 0);
+    const nh = Math.round(Number(height) || 0);
+    const nr = Number(radius) || 16;
+    if (nw < 16 || nh < 12) return;
+    if (useBmp === undefined) {
+      mobileSharedPending = { elements: [...elements], width: nw, height: nh, radius: nr };
+      return;
+    }
+    mobileSharedPending = null;
+    const sh = ensureMobileSharedFilter();
+    if (nw !== sh.w || nh !== sh.h || Math.abs(nr - sh.r) >= .5) {
+      const key = `${nw}x${nh}:${nr}`;
+      const next = lenses.get(key) || createLens(nw, nh, nr);
+      if (!next) return;
+      lenses.delete(key);
+      lenses.set(key, next);
+      if (lenses.size > 16) lenses.delete(lenses.keys().next().value);
+      sh.lens = next;
+      sh.w = nw; sh.h = nh; sh.r = nr;
+      while (sh.filterEl.firstChild !== sh.feImg) sh.filterEl.firstChild.remove();
+      const idle = next.idle;
+      if (idle.strips) {
+        const merge = mkSvg('feMerge', { result: 'idle_map' });
+        idle.strips.forEach((part, i) => {
+          const result = 'mstrip' + i;
+          sh.feImg.before(mkSvg('feImage', { ...part, y: 0, preserveAspectRatio: 'none', result }));
+          merge.appendChild(mkSvg('feMergeNode', { in: result }));
+        });
+        sh.feImg.before(merge);
+        sh.feImg.removeAttribute('href');
+        sh.dispG.setAttribute('in2', 'idle_map');
+      } else if (idle.href) {
+        sh.feImg.setAttribute('href', idle.href);
+        sh.dispG.setAttribute('in2', 'raw_map');
+      }
+      for (const n of [sh.filterEl, sh.feImg]) { n.setAttribute('width', nw); n.setAttribute('height', nh); }
+      sh.dispG.setAttribute('scale', idle.scale.toFixed(2));
+    }
+    for (const el of elements) {
+      if (!el?.isConnected) continue;
+      if (el.style.backdropFilter !== MOBILE_SHARED_BF) el.style.backdropFilter = MOBILE_SHARED_BF;
+      if (el.style.webkitBackdropFilter !== MOBILE_SHARED_BF) el.style.webkitBackdropFilter = MOBILE_SHARED_BF;
+    }
+  }
+
+  function clearMobileSharedCards(elements) {
+    mobileSharedPending = null;
+    for (const el of elements || []) {
+      if (el?.style?.backdropFilter === MOBILE_SHARED_BF) {
+        el.style.removeProperty('backdrop-filter');
+        el.style.removeProperty('-webkit-backdrop-filter');
+      }
+    }
+  }
+
+  // 滚轮仅为首次进入可见带的按钮绑定滤镜，后续滚回直接复用；手机端开奖块改走共享单透镜 #lg-f-mobile-draw。
   function ensure(el) {
     if (el.classList.contains('draw-card') && isMobileDraw()) return;
     if (!surfaces.has(el)) surfaces.set(el, createSurface(el));
@@ -5105,8 +5195,10 @@ const liquidGlass = (() => {
       if (!el.classList.contains('draw-card')) continue;
       surf.destroy();
       surfaces.delete(el);
-      el.style.removeProperty('backdrop-filter');
-      el.style.removeProperty('-webkit-backdrop-filter');
+      if (el.style.backdropFilter !== MOBILE_SHARED_BF) {
+        el.style.removeProperty('backdrop-filter');
+        el.style.removeProperty('-webkit-backdrop-filter');
+      }
     }
   }
   function prepareSurface(el) {
@@ -5145,7 +5237,7 @@ const liquidGlass = (() => {
   addEventListener('pointerup', e => {
     if (!frozen() && tracking.size) reset(e.pointerType === 'touch' ? null : e.target);
   }, true);
-  return { enabled: true, sync, ensure, detachCards, prepareSurface, parkSurface, reset, freeze, prepare, animating };
+  return { enabled: true, sync, ensure, detachCards, syncMobileCards, clearMobileSharedCards, prepareSurface, parkSurface, reset, freeze, prepare, animating };
 })();
 
 // ================= 启动：主图与稳态雨景就绪后同帧丝滑揭幕 =================
@@ -5357,6 +5449,7 @@ async function syncHero() {
     revealPage();
     return;
   }
+  syncRainDrawIdle();
   let baseSwapped = false;
   const swapCanvasNow = ok => {
     if (baseSwapped || token !== generation || !rain) return;

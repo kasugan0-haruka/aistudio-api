@@ -394,7 +394,8 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
             )
             page.locator("#tab-draw").click()
             page.wait_for_function(
-                "document.querySelector('#quota-panel .qp-grant') !== null"
+                "document.querySelector('#quota-panel .qp-grant') !== null && !animatingView()",
+                timeout=4000,
             )
             page.evaluate(
                 "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
@@ -406,6 +407,7 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
               const fx = document.getElementById('fx')
               const rootStyle = getComputedStyle(document.documentElement)
               const cardStyle = card ? getComputedStyle(card) : null
+              const cardRimStyle = card ? getComputedStyle(card, '::before') : null
               const cardRect = card ? card.getBoundingClientRect() : null
               const hiddenParts = card
                 ? ['.draw-arrow', '.draw-desc', '.count', '.line-bar'].every(
@@ -420,17 +422,18 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
                 notesChildren: document.getElementById('notes-track').childElementCount,
                 qpFilter: getComputedStyle(qp).backdropFilter || '',
                 cardFilter: cardStyle ? (cardStyle.backdropFilter || '') : '',
-                cardBgImage: cardStyle ? (cardStyle.backgroundImage || '') : '',
-                cardRimContent: card ? getComputedStyle(card, '::before').content : 'none',
+                sharedFilterConnected: Boolean(document.getElementById('lg-f-mobile-draw')?.isConnected),
+                cardRimContent: cardRimStyle ? cardRimStyle.content : 'none',
+                cardRimBg: cardRimStyle ? (cardRimStyle.backgroundImage || '') : '',
                 cardHeight: cardRect ? cardRect.height : 0,
                 cardTitle: card?.querySelector('.draw-name')?.textContent || '',
                 cardRatio: card?.querySelector('.draw-ratio')?.textContent || '',
                 cardRatioDisplay: card ? getComputedStyle(card.querySelector('.draw-ratio')).display : 'none',
                 hiddenParts,
                 glassBakedAttr: document.documentElement.dataset.glassBaked || '',
-                surfaceVar: rootStyle.getPropertyValue('--mobile-glass-surface').trim(),
-                activeSurfaceVar: rootStyle.getPropertyValue('--mobile-glass-surface-active').trim(),
-                backdropVar: rootStyle.getPropertyValue('--mobile-glass-backdrop').trim(),
+                rimVar: rootStyle.getPropertyValue('--mobile-glass-rim').trim(),
+                activeRimVar: rootStyle.getPropertyValue('--mobile-glass-rim-active').trim(),
+                legacySurfaceVar: rootStyle.getPropertyValue('--mobile-glass-surface').trim(),
                 bakeState: window.bakeMobileDrawGlass?.getState?.() || null,
                 liOpacity: li ? li.style.opacity : '',
                 rimContent: getComputedStyle(qp, '::before').content,
@@ -446,20 +449,25 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
                 and res["notesChildren"] == 0
             )
             assert "url(" in res["qpFilter"]
-            assert res["cardFilter"] == "none"
-            assert 'url("data:image/' in res["cardBgImage"]
+            assert (
+                "url(" in res["cardFilter"] and "#lg-f-mobile-draw" in res["cardFilter"]
+            )
+            assert res["sharedFilterConnected"] is True
             assert res["cardRimContent"] != "none"
+            assert 'url("data:image/png' in res["cardRimBg"]
             assert 40 <= res["cardHeight"] <= 72
             assert res["cardTitle"] == "测试池" and res["cardRatio"] == "5/10"
             assert res["cardRatioDisplay"] == "block" and res["hiddenParts"] is True
             assert res["glassBakedAttr"] == "1"
-            assert 'url("data:image/' in res["surfaceVar"]
-            assert 'url("data:image/' in res["activeSurfaceVar"]
-            assert 'url("data:image/' in res["backdropVar"]
+            assert 'url("data:image/png' in res["rimVar"]
+            assert 'url("data:image/png' in res["activeRimVar"]
+            assert res["legacySurfaceVar"] == ""
             assert (
                 res["bakeState"]
                 and res["bakeState"]["baked"] is True
-                and res["bakeState"]["hasBackdrop"] is True
+                and res["bakeState"]["rimBaked"] is True
+                and res["bakeState"]["centerAlpha"] == 0
+                and res["bakeState"]["drawViewIdle"] is True
             )
             assert res["liOpacity"] == "" and res["rimContent"] != "none"
             assert res["webglReady"] is True and res["rainLooping"] is True
@@ -597,10 +605,36 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
                 "document.documentElement.classList.contains('ready') && Boolean(rain?.isLooping?.())",
                 timeout=6000,
             )
-            page.locator("#tab-draw").click()
+            # Regression guard #1: While parked on home tab with all 12 pools rendered, ZERO lottery items leak visibly
+            page.evaluate("flushPools()")
             page.wait_for_function(
                 "document.querySelectorAll('#pool-list .draw-card').length === 12"
             )
+            page.evaluate(
+                "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+            )
+            home_leak_check = page.evaluate("""() => {
+              const stage = document.querySelector('.draw-stage')
+              const lis = [...document.querySelectorAll('#pool-list > li')]
+              const cards = [...document.querySelectorAll('#pool-list .draw-card')]
+              return {
+                parked: stage.hasAttribute('data-parked'),
+                count: cards.length,
+                allLisHidden: lis.every(el => getComputedStyle(el).visibility === 'hidden'),
+                allCardsHidden: cards.every(el => getComputedStyle(el).visibility === 'hidden'),
+                allCardsNonInteractive: cards.every(el => getComputedStyle(el).pointerEvents === 'none'),
+                drawViewIdleOnHome: window.bakeMobileDrawGlass?.getState?.()?.drawViewIdle,
+              }
+            }""")
+            assert home_leak_check["parked"] is True
+            assert home_leak_check["count"] == 12
+            assert home_leak_check["allLisHidden"] is True
+            assert home_leak_check["allCardsHidden"] is True
+            assert home_leak_check["allCardsNonInteractive"] is True
+            assert home_leak_check["drawViewIdleOnHome"] is False
+
+            page.locator("#tab-draw").click()
+            page.wait_for_function("!animatingView()", timeout=4000)
             page.evaluate(
                 "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
             )
@@ -618,13 +652,39 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
                 idx === 0 || (r.top >= rects[idx - 1].bottom - 0.5 && Math.abs(r.left - rects[0].left) < 1 && Math.abs(r.width - rects[0].width) < 1)
               )
               const firstStyle = getComputedStyle(cards[0])
-              const deepItemStyle = getComputedStyle(items[7])
+              const deepItemStyle = getComputedStyle(items[11])
+              const deepCard = cards[11]
+              const deepCardStyle = getComputedStyle(deepCard)
+              // Regression guard #2: Zero Backdrop Root blockers on any ancestor from visible .draw-card up to body
+              const ancestorViolations = []
+              for (let cur = cards[0].parentElement; cur && cur !== document.documentElement; cur = cur.parentElement) {
+                const st = getComputedStyle(cur)
+                const maskImg = st.maskImage || 'none'
+                const webkitMaskImg = st.webkitMaskImage || 'none'
+                const containTokens = (st.contain || '').split(/\\s+/)
+                const badContain = containTokens.some(t => t === 'paint' || t === 'strict' || t === 'content')
+                if (maskImg !== 'none' || webkitMaskImg !== 'none' || st.opacity !== '1' || st.filter !== 'none' || badContain) {
+                  ancestorViolations.push({
+                    tag: cur.tagName,
+                    id: cur.id,
+                    cls: cur.className,
+                    maskImg,
+                    webkitMaskImg,
+                    opacity: st.opacity,
+                    filter: st.filter,
+                    contain: st.contain,
+                  })
+                }
+              }
+              const cardContainTokens = (firstStyle.contain || '').split(/\\s+/)
+              const defs = document.getElementById('lg-svg-defs')
+              const sharedFilters = defs ? defs.querySelectorAll('#lg-f-mobile-draw').length : 0
+              const visibleRefractingCards = cards.filter(c => !c.hasAttribute('data-offscreen'))
               return {
                 overflowY: listStyle.overflowY,
                 overscrollY: listStyle.overscrollBehaviorY,
                 touchAction: listStyle.touchAction,
                 scrollable: list.scrollHeight > list.clientHeight + 20,
-                initialOverflowAttr: list.dataset.overflow || '',
                 boundsOk: leftRect.bottom <= listRect.top + 0.5 && listRect.bottom <= dockRect.top + 0.5,
                 stackedVertically,
                 maxCardHeight: Math.max(...rects.map(r => r.height)),
@@ -636,9 +696,20 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
                     sel => getComputedStyle(c.querySelector(sel)).display === 'none'
                   )
                 ),
-                cardContain: firstStyle.contain,
-                cardBackdrop: firstStyle.backdropFilter,
+                cardContainHasPaint: cardContainTokens.some(t => t === 'paint' || t === 'strict' || t === 'content'),
+                visibleCardsActuallyVisible: visibleRefractingCards.length > 0 && visibleRefractingCards.every(
+                  c => getComputedStyle(c).visibility === 'visible' && getComputedStyle(c.closest('li')).visibility === 'visible'
+                ),
+                cardBackdrop: firstStyle.backdropFilter || '',
+                allVisibleUseSharedFilter: visibleRefractingCards.length > 0 && visibleRefractingCards.every(
+                  c => (getComputedStyle(c).backdropFilter || '').includes('#lg-f-mobile-draw')
+                ),
+                sharedFilters,
+                ancestorViolations,
+                bakeState: window.bakeMobileDrawGlass?.getState?.() || null,
                 deepContentVisibility: deepItemStyle.contentVisibility,
+                deepOffscreen: deepCard.hasAttribute('data-offscreen'),
+                deepCardBackdrop: deepCardStyle.backdropFilter || '',
                 viewRoleDesc: document.getElementById('view-draw').getAttribute('aria-roledescription'),
               }
             }""")
@@ -646,7 +717,6 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
             assert mobile_info["overscrollY"] == "contain"
             assert "pan-y" in mobile_info["touchAction"]
             assert mobile_info["scrollable"] is True
-            assert mobile_info["initialOverflowAttr"] == "bottom"
             assert mobile_info["boundsOk"] is True
             assert mobile_info["stackedVertically"] is True
             assert mobile_info["maxCardHeight"] <= 72
@@ -654,25 +724,34 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
             assert mobile_info["wonAttr"] == "1"
             assert mobile_info["endedAttrs"] == ["", "1", "1"]
             assert mobile_info["hiddenDesktopParts"] is True
-            assert mobile_info["cardContain"] == "content" or all(
-                tok in mobile_info["cardContain"]
-                for tok in ("layout", "paint", "style")
+            assert mobile_info["cardContainHasPaint"] is False
+            assert mobile_info["visibleCardsActuallyVisible"] is True
+            assert (
+                "url(" in mobile_info["cardBackdrop"]
+                and "#lg-f-mobile-draw" in mobile_info["cardBackdrop"]
             )
-            assert mobile_info["cardBackdrop"] == "none"
-            assert mobile_info["deepContentVisibility"] == "auto"
+            assert mobile_info["allVisibleUseSharedFilter"] is True
+            assert mobile_info["sharedFilters"] == 1
+            assert mobile_info["ancestorViolations"] == []
+            assert (
+                mobile_info["bakeState"]
+                and mobile_info["bakeState"]["baked"] is True
+                and mobile_info["bakeState"]["rimBaked"] is True
+                and mobile_info["bakeState"]["centerAlpha"] == 0
+                and mobile_info["bakeState"]["drawViewIdle"] is True
+            )
+            assert mobile_info["deepContentVisibility"] == "visible"
+            assert mobile_info["deepOffscreen"] is True
+            assert mobile_info["deepCardBackdrop"] == "none"
             assert mobile_info["viewRoleDesc"] is None
 
-            # Wait for tab transition camera animation to settle before verifying scroll-time WebGL throttling
-            page.wait_for_function("!animatingView()", timeout=4000)
-
-            # Verify smooth vertical scrolling updates overflow hints, throttles rain WebGL, and recovers after scroll ends
+            # Verify smooth vertical scrolling throttles rain WebGL, updates IntersectionObserver offscreen flags, and recovers
             scroll_info = page.evaluate("""async () => {
               const list = document.getElementById('pool-list')
               const before = window.bakeMobileDrawGlass.getState()
               let sawActive = false
               let sawAttr = false
               let sawBusy = false
-              let midOverflow = ''
               list.scrollTo({ top: 220, behavior: 'smooth' })
               for (let f = 0; f < 16; f++) {
                 await new Promise(r => requestAnimationFrame(r))
@@ -681,7 +760,6 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
                   sawAttr = sawAttr || list.hasAttribute('data-scrolling')
                   sawBusy = sawBusy || portalBusy()
                 }
-                if (list.dataset.overflow === 'both') midOverflow = 'both'
               }
               const skippedDuringScroll = window.bakeMobileDrawGlass.getState().scrollSkippedFrames
               list.scrollTop = list.scrollHeight
@@ -689,26 +767,29 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
               list.dispatchEvent(new Event('scrollend'))
               await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
               const after = window.bakeMobileDrawGlass.getState()
+              const lastCard = list.querySelector(':scope > li:last-child .draw-card')
               return {
                 midActive: sawActive,
                 midAttr: sawAttr,
                 midBusy: sawBusy,
-                midOverflow,
                 skippedDelta: skippedDuringScroll - before.scrollSkippedFrames,
-                endOverflow: list.dataset.overflow || '',
                 endActive: after.scrollActive,
                 endAttr: list.hasAttribute('data-scrolling'),
+                endDrawViewIdle: after.drawViewIdle,
+                lastCardOffscreen: lastCard.hasAttribute('data-offscreen'),
+                lastCardBackdrop: getComputedStyle(lastCard).backdropFilter || '',
                 rainStillLooping: Boolean(rain?.isLooping?.()),
               }
             }""")
             assert scroll_info["midActive"] is True
             assert scroll_info["midAttr"] is True
             assert scroll_info["midBusy"] is True
-            assert scroll_info["midOverflow"] == "both"
             assert scroll_info["skippedDelta"] >= 1
-            assert scroll_info["endOverflow"] == "top"
             assert scroll_info["endActive"] is False
             assert scroll_info["endAttr"] is False
+            assert scroll_info["endDrawViewIdle"] is True
+            assert scroll_info["lastCardOffscreen"] is False
+            assert "#lg-f-mobile-draw" in scroll_info["lastCardBackdrop"]
             assert scroll_info["rainStillLooping"] is True
 
             # Clicking a deep mobile slim card opens #draw-detail directly without horizontal wheel interception
@@ -725,6 +806,25 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
             page.wait_for_function(
                 "document.getElementById('draw-detail').open === false"
             )
+
+            # Switching back to home tab parks and hides all mobile cards again and restores 60fps home rain
+            page.locator("#tab-home").click()
+            page.wait_for_function(
+                "document.querySelector('.draw-stage').hasAttribute('data-parked')",
+                timeout=4000,
+            )
+            re_parked = page.evaluate("""() => ({
+              allLisHidden: [...document.querySelectorAll('#pool-list > li')].every(el => getComputedStyle(el).visibility === 'hidden'),
+              allCardsHidden: [...document.querySelectorAll('#pool-list .draw-card')].every(el => getComputedStyle(el).visibility === 'hidden'),
+              drawViewIdle: window.bakeMobileDrawGlass?.getState?.()?.drawViewIdle,
+            })""")
+            assert re_parked["allLisHidden"] is True
+            assert re_parked["allCardsHidden"] is True
+            assert re_parked["drawViewIdle"] is False
+
+            # Switch back to draw tab then resize to desktop width to verify clean carousel & per-card SVG filter restoration
+            page.locator("#tab-draw").click()
+            page.wait_for_function("!animatingView()", timeout=4000)
 
             # Resizing the touch context to wide viewport switches pool layout cleanly back to desktop carousel
             page.set_viewport_size({"width": 1440, "height": 900})
@@ -767,7 +867,8 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
             )
             desk_page.locator("#tab-draw").click()
             desk_page.wait_for_function(
-                "document.querySelectorAll('#pool-list .draw-card').length === 12"
+                "document.querySelectorAll('#pool-list .draw-card').length === 12 && !animatingView()",
+                timeout=5000,
             )
             desk_page.evaluate(
                 "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
