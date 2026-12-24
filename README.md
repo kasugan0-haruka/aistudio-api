@@ -1,9 +1,7 @@
 # aistudio-api
 
 <p align="center">
-  <a href="https://github.com/DeconstructedCube/aistudio-api"><img src="https://img.shields.io/badge/API-Gemini%20v1beta-4285F4?style=flat-square&logo=google" alt="Gemini API"></a>
-  <a href="https://hub.docker.com/r/bedrockblock/aistudio-api"><img src="https://img.shields.io/badge/Docker-bedrockblock%2Faistudio--api-2496ED?style=flat-square&logo=docker" alt="Docker Hub"></a>
-  <a href="https://deepwiki.com/DeconstructedCube/aistudio-api"><img src="https://img.shields.io/badge/DeepWiki-Docs-5B68E4?style=flat-square" alt="DeepWiki"></a>
+  <a href="https://github.com/kasugan0-haruka/aistudio-api"><img src="https://img.shields.io/badge/API-OpenAI%20%2Fv1%20%2B%20Gemini%20v1beta-4285F4?style=flat-square&logo=google" alt="Dual Protocol API"></a>
   <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/Framework-FastAPI-009688?style=flat-square&logo=fastapi" alt="FastAPI"></a>
   <a href="https://vuejs.org/"><img src="https://img.shields.io/badge/Frontend-Vue%203%20%2B%20Vite-4FC08D?style=flat-square&logo=vuedotjs" alt="Vue 3"></a>
   <a href="https://docs.astral.sh/uv/"><img src="https://img.shields.io/badge/Python-3.11%2B%20%7C%20uv-261230?style=flat-square&logo=python" alt="Python uv"></a>
@@ -11,7 +9,7 @@
 </p>
 
 <p align="center">
-  Google AI Studio 反向代理服务，将 Web 端 AI Studio 转换为标准 Google Gemini API 协议接口。
+  Google AI Studio 多号池聚合反向代理网关 —— 原生支持 <b>OpenAI <code>/v1</code> + Google Gemini <code>/v1beta</code> 双协议</b>，内置模型抗截断变体、单号独立出口隔离、多渠道分发抽奖控制面、WebGL 公益领卡门户与正交风控证据引擎。
 </p>
 
 <p align="center">
@@ -23,6 +21,7 @@
 ## 目录
 
 - [核心特性](#核心特性)
+- [快速接手与模块移植指引（PG 反代自用 / 风控系统拆解）](#快速接手与模块移植指引)
 - [技术架构与文档](#技术架构与文档)
 - [快速开始](#快速开始)
   - [Android (Termux)](#android-termux)
@@ -47,15 +46,39 @@
 
 | 功能模块 | 说明 |
 |---|---|
-| **Gemini 协议兼容** | 同时支持 `/v1beta/...` 与 `/v1/...` 接口规范，包括 Thinking 思维链、多模态、Function Calling、`countTokens`、`decisions`、`interactions`、`cachedContents`、`:predict` / `:predictLongRunning` + `/operations`、Gemini Live WebSocket (`BidiGenerateContent`)、图片生成、TTS 语音合成及视频生成 |
-| **动态模型发现** | 自动向上游同步可用模型列表，支持 `gemini-3.7-flash`、`gemini-3.8-flash` 等最新模型 |
-| **多账号自动轮换** | 支持多账号管理与故障自动切换，按模型独立记录 429 冷却，每日美西午夜自动重置；支持付费模型按订阅等级抢切与 7 分钟周期 Cookie 自动轮换续期 |
-| **运行状态持久化** | 模型调用量、Token 消耗统计 (`stats.json`) 以及账号 429 限额与冷却状态 (`rotator_state.json`) 自动落盘，容器/服务重启不丢失状态 |
-| **下游参数容错与丢弃** | 支持配置 `drop_unsupported_params` 自动过滤下游传入的非标准安全分类（如 `HARM_CATEGORY_CIVIC_INTEGRITY`）与不兼容工具，避免 400 阻断 |
-| **批量子账号探活** | 导入单个包含多个 Google 身份的 Cookie 后，自动探测子账号（`u/0`, `u/1`...）并分别建档 |
-| **内置搜索与工具** | 支持 Google Search 联网搜索、Google Maps、代码执行沙箱、URL 上下文提取等官方扩展能力 |
-| **本地 WAA 签名与特征对齐** | 脱离重型浏览器，通过本地 Go 进程 (SpiderMonkey 159) 经 `stdin`/`stdout` 多路复用 IPC 生成证明并支持 `rpc.send` 受保护 uTLS 代发，严格对齐 Firefox 159 User-Agent/TLS 指纹与请求头特征，并支持 5 级 403 自愈重试 |
-| **Web 管理面板** | 提供 Web 管理控制台，支持仪表盘、账号分组与预设方案、文本/JSON 批量导入、调用记录 (`CallLogsView` / `/logs`)、日志转储控制及在线热重载 `config.yaml` |
+| **OpenAI + Gemini 双协议** | 同时提供无状态 **OpenAI 兼容接口**（`/v1/chat/completions`、`/v1/models`、`/v1/images/generations`）与原生 **Gemini 接口**（`/v1beta/...`、`/v1/...`，含 Thinking、多模态、Function Calling、`countTokens`、`decisions`、`interactions`、`cachedContents`、`:predict`、Gemini Live WebSocket） |
+| **流式变体与结构化抗截断** | 自动派生 `-流式`、`-假流式`、`-抗截断`（基于官方 `responseSchema` 流式抗截断，客户端自带工具或结构化输出时自动让渡）；无状态工具 `thoughtSignature` 往返保真；空回与安全拦截直走标准错误通道 |
+| **多号轮转与单号出口隔离** | 按订阅层级（`Free` / `Plus` / `Pro` / `Ultra` / `Ultra_20X`）与模型配额智能调度；同号同模型连续两次上游 429 自动锁至配额日重置；支持按账号绑定独立 HTTP/SOCKS5 代理（HTTP/2 连接池物理隔离）与 7 分钟周期 Cookie 自动续期 |
+| **分发控制面与多渠道聚合** | 支持「一户一固定 Key」叠加额度包、多奖池定时/手动转盘抽奖、公共池按模型限额申领、外部 OpenAI 兼容 API 捐赠上游挂载（`external_channel.py`）以及同机 `ge-vps`（`ge/*`）渠道聚合 |
+| **WebGL 领卡门户与 5+1 后台** | 内置 `/claim` 公益领卡门户（Discord OAuth2 身份组核验 + 4K Liquid Glass 雨滴折射交互界面）与统一 Vue 3 管理后台（号池、渠道、分发抽奖、调用日志、风控比对、热重载设置） |
+| **正交风控证据引擎** | 位于 `src/aistudio_api/distribution/evidence/`，**纯只读审阅、零准入误杀**——融合零权限前端环境探针（`probe.js`）、三通道设备信标、ASGI 流式响应旁路拼装、`K=64` Winnowing 长跨度生成差集指纹、`R1~R3`/`M1~M3` 六条正交规则及 Hirschberg 线性空间 LCS 1v1 对话回声比对 UI |
+| **无浏览器 WAA 原生签名** | 脱离重型浏览器，通过本地 Go 进程 (SpiderMonkey 159) 经 `stdin`/`stdout` 多路复用 IPC 生成证明并支持 `rpc.send` 受保护 uTLS 代发，严格对齐 Firefox 159 TLS/请求头特征，支持 5 级 403 自愈重试 |
+
+---
+
+## 快速接手与模块移植指引
+
+无论你是想**直接部署 PG 反代自用/开站**，还是让自己的 Coding Agent **单独拆解移植风控系统**，按下面对应清单即可快速落地：
+
+### 场景 A：直接部署使用本项目的 PG 反代
+
+1. **纯个人 / 小团队自用（零改造开箱即用）**：
+   - 复制 `.env.example` 为 `.env`（模板中已默认设置 `AISTUDIO_GE_BASE_URL=off` 与 `AISTUDIO_GE_CONFIG_PATH=off`，关闭同机 `ge-vps:8800` 旁路探测；其余 Discord 领卡项留空即可）。
+   - 执行 `install.sh` + `start.sh`（Windows 执行 `install.bat` + `start.bat`，或直接 `docker build -t aistudio-api .`），打开 `http://localhost:8080` 导入 AI Studio Cookie 即可通过 OpenAI `/v1` 或 Gemini `/v1beta` 双协议调用。
+2. **开启 `/claim` 公益领卡与抽奖门户（轻量改名指引）**：
+   - 在 `.env` 中填入 6 项 `AISTUDIO_DISCORD_*` 与 `AISTUDIO_CLAIM_SESSION_SECRET` 环境变量；公网反代（如 Nginx / Cloudflare Tunnel）仅需暴露 `/v1`、`/v1beta`、`/models`、`/claim` 路径，将 `/` 管理后台留作内网访问，并配置 `FORWARDED_ALLOW_IPS` 传递真实客户端 IP。
+   - 门户前端位于 `src/aistudio_api/static/portal/index.html`：当前默认标题与背景立绘带有 `Kasugano` 站点定制资源，且标题字体 `assets/fonts/marcellus.woff2` 仅子集化了 `KASUGANO` 8 个大写字母——改成你自己的站名时，替换该 HTML 内的标题/背景图并将 `.wordmark` 字体改为完整字体或系统衬线体即可。
+
+### 场景 B：单独参考或移植「正交风控证据引擎」
+
+本仓库的风控系统采用**观察与准入彻底解耦**的设计（仅生成管理员审阅证据与关联告警，不干涉请求放行与扣费），核心代码高度内聚在以下 4 处，可直接让 AI 按模块读取移植：
+
+| 模块职责 | 源码精确路径 | 关键实现与移植耦合点说明 |
+|---|---|---|
+| **1. 零权限前端环境探针** | `src/aistudio_api/static/portal/probe.js` | 纯原生无依赖 JS（约 1600 行）：Canvas/Audio 抗噪复测、WebGL/字体/扩展/钱包检测、WebRTC/国内直连 IP/IPv6 `/64` 前缀/多路 Trace 测度、三通道持久信标（Cookie + Storage/IDB/Cache + ETag）及移动端防掉帧静默调度。**几乎零耦合，改上报 URL 即可独立复用**。 |
+| **2. 正交证据核心引擎** | `src/aistudio_api/distribution/evidence/` | 纯 Python 标准库（`sqlite3` + `zlib` + `blake2b`）：`schema.py`（原子倒排表 `ev_atom`/`ev_posting` 与触发器稀有度计数）、`text.py`（骨架归一化与 `K=64` Winnowing 长跨度生成差集锚点）、`capture.py`（ASGI 流式响应旁路拼装 `Delivered`）、`network.py`（家宽/机房/校园网/蜂窝分类）、`rules.py`（`R1~R3` / `M1~M3` 六条只读规则）、`alignment.py`（Hirschberg 线性空间 LCS 对话回声对齐）、`retention.py`（从新往旧容量淘汰与证据 Pin 保护）。 |
+| **3. 探针接收与审阅 API** | `src/aistudio_api/api/routes_evidence.py` | 公网 `/claim/etag`、`/claim/probe` 采集端点，以及管理端 `/api/distribution/evidence/*`（单玩家画像、双人环境快照比对、双人 RP 载荷回声对齐、人工裁定记录）。 |
+| **4. 后台画像与 1v1 比对 UI** | `web/src/views/PlayersView.vue`<br/>`web/src/views/PlayerCompareView.vue`<br/>`web/src/views/IssuanceHubView.vue` | Vue 3 + Tailwind 管理界面：玩家多维关联列表、1v1 环境与 RP 剧本逐轮回声高亮对齐视图、公共池申领时间线与短间隔暴击红旗标记。移植至异构网关（如 Go + MySQL + React 的 NewAPI）时，主要工作量在于**流式输出旁路抓包钩子**、**SQLite Schema 跨库改写（或保留为独立 Python 旁路微服务）**及**前端视图重写**。 |
 > [!NOTE]
 > **内存占用参考**：脱离重型浏览器后，服务常驻物理内存仅约 35 - 50 MB，冷启动毫秒级，即使在入门级 Android 手机（Termux）或轻量服务器上亦可稳定高效常驻。
 ## 技术架构与文档
@@ -104,7 +127,7 @@
 
 ```bash
 pkg update -y && pkg install -y git
-git clone https://github.com/DeconstructedCube/aistudio-api.git
+git clone https://github.com/kasugan0-haruka/aistudio-api.git
 cd aistudio-api
 bash install.sh
 bash start.sh
@@ -124,7 +147,7 @@ bash start.sh
 双击根目录 **`install.bat`**（或在终端执行 `.\install.bat`）即可全自动完成依赖与本地 `waa-signer.exe` 编译；完成后双击 **`start.bat`**（或执行 `.\start.bat`）启动服务。
 
 ```bat
-git clone https://github.com/DeconstructedCube/aistudio-api.git
+git clone https://github.com/kasugan0-haruka/aistudio-api.git
 cd aistudio-api
 .\install.bat
 .\start.bat
@@ -137,7 +160,7 @@ cd aistudio-api
 ### Linux / macOS
 
 ```bash
-git clone https://github.com/DeconstructedCube/aistudio-api.git
+git clone https://github.com/kasugan0-haruka/aistudio-api.git
 cd aistudio-api
 bash install.sh
 bash start.sh
@@ -155,12 +178,17 @@ bash start.sh
 > 本项目 `Dockerfile` 采用多阶段构建，在镜像构建时会**全自动下载依赖并编译** `waa-signer` 二进制服务内置于容器内，容器启动时自动拉起本地原生签名引擎，开箱即用，无需手动构建。
 
 ```bash
+git clone https://github.com/kasugan0-haruka/aistudio-api.git
+cd aistudio-api
+docker build -t aistudio-api:local .
 docker run -d \
   --name aistudio-api \
   --restart unless-stopped \
   -p 8080:8080 \
+  -e AISTUDIO_GE_BASE_URL=off \
+  -e AISTUDIO_GE_CONFIG_PATH=off \
   -v aistudio-api-data:/app/data \
-  ghcr.io/deconstructedcube/aistudio-api:latest
+  aistudio-api:local
 ```
 使用 Docker Compose 启动：
 
@@ -192,18 +220,18 @@ docker compose up -d
 
 ---
 
-## 第三方客户端配置指引 (NextChat / Cherry Studio / One API 等)
+## 第三方客户端配置指引 (SillyTavern / Cherry Studio / NextChat 等)
 
-> [!WARNING]
-> **必须选择 Google Gemini 协议**！
-> 本项目是专为 Google Gemini API 规范打造的反向代理网关，**不包含 OpenAI 协议兼容接口**（如 `/v1/chat/completions`）。在任何客户端中配置时，模型提供商类型请务必选择 **Google Gemini**（或 **Gemini**），切勿选择 OpenAI 格式。
+> [!TIP]
+> **原生支持 OpenAI `/v1` 与 Google Gemini `/v1beta` 双协议**！
+> - **SillyTavern（酒馆）/ RisuAI / 通用 OpenAI 客户端**：选择 `Custom (OpenAI-compatible)`，地址填 `http://localhost:8080/v1`，可直接选用基础模型或 `-流式`、`-假流式`、`-抗截断` 变体。
+> - **Google Gemini 原生 SDK / 客户端**：选择 `Google Gemini`，地址填 `http://localhost:8080`（或 `http://localhost:8080/v1beta`）。
 
-| 配置项目 | 填写内容 | 说明 |
-|---|---|---|
-| **模型提供商 (Provider)** | **Google Gemini** | 严禁选择 OpenAI 或自定义 OpenAI 格式 |
-| **API Base URL / 代理地址** | `http://localhost:8080` | 若客户端要求必须带版本号，可填写 `http://localhost:8080/v1beta` |
-| **API Key / 密钥** | 任意字符串 (如 `aistudio-api`) | 若未在服务端 `config.yaml` 中配置 `api_keys`，客户端填写任意非空字符即可；若服务端已配置鉴权 Key 则需匹配 |
-| **支持的模型名称** | `gemini-3.7-flash`<br/>`gemini-3.8-flash`<br/>`gemini-helium`<br/>`gemini-4-hydrogen`<br/>`gemini-4-neon`<br/>`gemini-3.1-flash-image` | 自动向上游同步所有可用模型，支持官方全部功能 |
+| 接入协议 | 模型提供商类型 | API Base URL / 代理地址 | 适用场景与特性 |
+|---|---|---|---|
+| **OpenAI 兼容协议** | **OpenAI / Custom OpenAI** | `http://localhost:8080/v1` | SillyTavern、Cherry Studio、One API 等；支持流式/假流式/抗截断变体、工具调用与生图 |
+| **Google Gemini 原生** | **Google Gemini** | `http://localhost:8080`（或 `/v1beta`） | `google-genai` SDK、酒馆 AI Studio 原生模式、Gemini Live WebSocket 等官方全特性 |
+| **API Key / 密钥** | — | 个人密钥或任意非空字符串 | 未配置 `api_keys` 且未启用分发限额时任意非空字符串可用；开启密钥管理或分发控制面后按单 Key 校验授权模型与额度 |
 
 ## 配置与环境变量
 
@@ -228,6 +256,18 @@ docker compose up -d
 | `AISTUDIO_TIMEZONE` | string | 自动探测 | Wire 协议交互时区（默认 `America/Los_Angeles`） |
 | `AISTUDIO_LOCALE` | string | `en-US` | 浏览器环境语言（亦兼容 `WAA_LOCALE`） |
 | `AISTUDIO_DISABLE_IPC_TRANSPORT` | bool | `false` | 设非空时禁用 `waa-signer` 的 `rpc.send` 代发，强制走 Python `httpx` HTTP/2 连接池 |
+| `AISTUDIO_FIRST_BYTE_TIMEOUT` | float | `900` | 上游首字节响应等待超时秒数 |
+| `AISTUDIO_SSE_KEEPALIVE_INTERVAL` | float | `15` | 下游 SSE / 慢响应保活心跳间隔秒数（`<=0` 关闭） |
+| `AISTUDIO_FAILURE_SLOTS_PER_CALLER` | int | `5` | 每位调用方保留的失败现场快照上限 |
+| `FORWARDED_ALLOW_IPS` | string | `127.0.0.1,::1` | 反代信任网段（用于提取 `X-Forwarded-For` / `CF-Connecting-IP` 真实客户端 IP） |
+| `AISTUDIO_DISCORD_CLIENT_ID` | string | `""` | `/claim` 公益领卡门户 Discord OAuth2 Client ID（可选） |
+| `AISTUDIO_DISCORD_CLIENT_SECRET` | string | `""` | `/claim` 门户 Discord OAuth2 Client Secret（可选） |
+| `AISTUDIO_DISCORD_REDIRECT_URI` | string | `""` | Discord OAuth2 回调地址（如 `https://example.com/claim/callback`） |
+| `AISTUDIO_DISCORD_GUILD_ID` | string | `""` | 领卡身份核验目标 Discord 服务器 ID（可选） |
+| `AISTUDIO_DISCORD_VERIFIED_ROLE_ID` | string | `""` | 领卡要求具备的 Discord 身份组 Role ID（可选） |
+| `AISTUDIO_CLAIM_SESSION_SECRET` | string | `""` | 领卡会话与设备信标 Cookie HMAC 签名密钥（启用领卡时配置） |
+| `AISTUDIO_GE_BASE_URL` | string | `http://127.0.0.1:8800` | 同机 `ge-vps` 旁路聚合地址；**单跑纯 PG 反代请设为 `off`** |
+| `AISTUDIO_GE_CONFIG_PATH` | string | `/srv/ai-gateways/ge-vps/config.json` | 同机 `ge-vps` 托管密钥同步路径；**单跑纯 PG 反代请设为 `off`** |
 | `AISTUDIO_DUMP_REQUESTS` | bool | `false` | 是否在终端转储每次 API 交互报文详情（亦兼容 `DEBUG=1` / `AISTUDIO_DEBUG=1`） |
 | `AISTUDIO_DUMP_FILE` | bool | `false` | 是否将请求与响应报文详情落盘保存（亦兼容 `AISTUDIO_DUMP_TO_FILE`） |
 | `AISTUDIO_DUMP_DIR` | string | `dumps/` | 报文转储保存目录 |
@@ -419,6 +459,7 @@ bash waa-signer/build.sh --test
 
 本项目在逆向工程、签名算法与协议实现过程中，参考并借鉴了以下优秀的开源项目与社区成果，在此致以诚挚的感谢：
 
+- **[DeconstructedCube/aistudio-api](https://github.com/DeconstructedCube/aistudio-api)**：本仓库的上游基线项目，构建了干净的分层架构、Wire 编解码管道与无浏览器 `waa-signer` 集成底座。
 - **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)**：提供了嵌入式 SpiderMonkey 159 运行时与 Firefox 159 DOM / WebIDL 宿主现场实现，以及基于 uTLS 的网络栈设计，`waa-signer` 服务基于其核心逻辑适配抽离。
 - **[Lianues/aistudio-pg-bridge](https://github.com/Lianues/aistudio-pg-bridge)**：开创了脱离本地浏览器的轻量化 WAA 证明签名服务思路，并确立了 `/v1/proof/mint` 接口规范。
 - **[spinsnow](https://waa.spinsnow.fun)**：提供了公开稳定的 Node.js VM WAA 签名中继服务与环境参考。

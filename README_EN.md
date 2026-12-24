@@ -192,18 +192,17 @@ This service does not store your Google account password. It uses standard web s
 
 ---
 
-## Third-Party Client Setup Guide (NextChat / Cherry Studio / One API)
+## Third-Party Client Setup Guide (SillyTavern / Cherry Studio / NextChat / One API)
 
-> [!WARNING]
-> **Strictly Gemini Protocol Required**!
-> This project is a dedicated reverse proxy strictly adhering to the Google Gemini API specification. It **does NOT provide OpenAI-compatible routes** (such as `/v1/chat/completions`). In all third-party clients, you MUST select **Google Gemini** (or **Gemini**) as the model provider type.
+> [!TIP]
+> **Dual-Protocol Support: OpenAI `/v1` & Native Google Gemini `/v1beta`**!
+> This fork provides both stateless **OpenAI-compatible routes** (`/v1/chat/completions`, `/v1/models`, `/v1/images/generations` with streaming/anti-truncation variants) and native **Google Gemini API routes** (`/v1beta/...` and `/v1/...`), plus a distribution/lottery control plane, `/claim` WebGL portal, and read-only orthogonal risk-control evidence engine (`src/aistudio_api/distribution/evidence/`). See [README.md](./README.md) for the full architecture and porting guide.
 
-| Setting | Value | Description |
-|---|---|---|
-| **Provider / Model Type** | **Google Gemini** | Do NOT select OpenAI or custom OpenAI formats |
-| **API Base URL** | `http://localhost:8080` | If the client mandates a version prefix, enter `http://localhost:8080/v1beta` |
-| **API Key** | Any string (e.g. `aistudio-api`) | If `api_keys` is not set in `config.yaml`, any non-empty string works; otherwise enter your configured key |
-| **Supported Models** | `gemini-3.7-flash`<br/>`gemini-3.8-flash`<br/>`gemini-helium`<br/>`gemini-4-hydrogen`<br/>`gemini-4-neon`<br/>`gemini-3.1-flash-image` | Supports all active models discovered dynamically from Google AI Studio |
+| Protocol | Provider Type | API Base URL | Notes |
+|---|---|---|---|
+| **OpenAI-Compatible** | **OpenAI / Custom OpenAI** | `http://localhost:8080/v1` | Recommended for SillyTavern, RisuAI, Cherry Studio, One API, etc. |
+| **Native Google Gemini** | **Google Gemini** | `http://localhost:8080` (or `/v1beta`) | Recommended for `google-genai` SDK, native Gemini tools & Live WebSocket |
+| **API Key** | — | Configured key or any non-empty string | Enforces per-key model & quota grants when `api_keys` or distribution tokens are enabled |
 
 ## Configuration & Environment Variables
 
