@@ -17,9 +17,20 @@ from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from . import call_journal, enforcer, ge_channel, issuance, lottery
 from .store import distribution_store as db
 
-CLAIM_QUOTA_LIMIT = 10
+CLAIM_QUOTA_LIMIT = 7
 CLAIM_WINDOW_SECONDS = 600
 FAST_FULL_SECONDS = 60.0
+_MAIN_MODELS = frozenset(
+    prefix + model
+    for prefix in ("", "ge/")
+    for model in (
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+    )
+)
+_HOLD_LIMITS = {"主力模型": 10, "其它模型": 20}
 ClaimWindow = Literal["quota_day", "24h", "7d", "all"]
 _FORBIDDEN_MODEL_CHARS = frozenset("*?[]\\#%\"'`<>")
 _FIELD_LABELS = {
@@ -108,6 +119,7 @@ class Donation(BaseModel):
     model: Model
     amount: issuance.Count
     note: str = ""
+    expected_own_amount: issuance.Amount | None = None
 
 
 class Clear(BaseModel):
@@ -230,6 +242,29 @@ def _claim_quota(conn, uid, now):
     }
 
 
+def _holding_bucket(model):
+    return "主力模型" if model in _MAIN_MODELS else "其它模型"
+
+
+def _holdings(rows):
+    held = dict.fromkeys(_HOLD_LIMITS, 0)
+    for row in rows:
+        if row.get("source_type") == "public_pool":
+            # Each claim grant covers one base model. Reservations are still held
+            # until settlement, so don't subtract them as finite_available does.
+            bucket = _holding_bucket(row["allowed_models"][0])
+            held[bucket] += max(0, row["quota_requests"] - row["used_requests"])
+    return {
+        bucket: {
+            "bucket": bucket,
+            "limit": limit,
+            "held": held[bucket],
+            "remaining": max(0, limit - held[bucket]),
+        }
+        for bucket, limit in _HOLD_LIMITS.items()
+    }
+
+
 def _credit_claim(conn, uid, model, amount, now, expires):
     existing = conn.execute(
         """SELECT id FROM token_grants WHERE discord_id=? AND source_type='public_pool'
@@ -274,8 +309,17 @@ def claim(uid: str, req: Claim, *, client_ip: str = "", now_ts: float | None = N
         if req.amount > quota["remaining"]:
             raise HTTPException(
                 429,
-                f"10 分钟内最多领取 10 次公共池额度，当前还可领 {quota['remaining']} 次"
+                f"10 分钟内最多领取 {CLAIM_QUOTA_LIMIT} 次公共池额度，当前还可领 {quota['remaining']} 次"
                 f"（约 {quota['reset_in_seconds']} 秒后恢复）",
+            )
+        grants = db._list_active_grants_in_conn(conn, uid, now)
+        holding = _holdings(grants)[_holding_bucket(req.model)]
+        if req.amount > holding["remaining"]:
+            raise HTTPException(
+                400,
+                f"{holding['bucket']}公共池额度合计最多持有 {holding['limit']} 次，"
+                f"当前已持有 {holding['held']} 次，还可领 {holding['remaining']} 次。"
+                "请先使用或放回已领的公共池额度。",
             )
         batches = _batches(conn, now, req.model, req.amount)
         if sum(row["amount"] - row["used"] for row in batches) < req.amount:
@@ -311,12 +355,14 @@ def _sources(conn, uid, now):
         return []
     base = db._row_to_managed_token(row, now_ts=now)
     base["allowed_models"] = base["allowed_models"] or json.loads(row["inherited"])
-    rows = [
-        g
-        for g in db._list_active_grants_in_conn(conn, uid, now)
-        if g["source_type"] != "public_pool"
-    ]
-    return sorted([*rows, base], key=lambda r: r["expires_at"] or float("inf"))
+    grants = db._list_active_grants_in_conn(conn, uid, now)
+    return sorted(
+        [*grants, base],
+        key=lambda r: (
+            r.get("source_type") != "public_pool",
+            r["expires_at"] or math.inf,
+        ),
+    )
 
 
 def _candidates(rows, models):
@@ -343,10 +389,20 @@ def _candidates(rows, models):
 
 
 def _funding(rows, model):
+    sources = []
+    public_max = own_max = 0
     for row in rows:
+        is_public = row.get("source_type") == "public_pool"
+        if is_public and row["allowed_models"] != [model]:
+            continue
         left, bucket = enforcer.finite_available(row, model, grant="id" in row)
         if left:
-            yield row, bucket, left
+            sources.append((row, bucket, left))
+            if is_public:
+                public_max += left
+            else:
+                own_max += left
+    return sources, public_max, own_max
 
 
 def _clean(text):
@@ -468,10 +524,40 @@ def clear_notes(req: ClearNotes):
         return {"deleted": result.rowcount}
 
 
+def _record_donation(conn, uid, model, own_amount, note, now):
+    identifier = conn.execute(
+        """INSERT INTO public_donations(discord_id,model,amount,created_at,note,note_expires_at)
+           VALUES(?,?,?,?,'',?)""",
+        (uid, model, own_amount, now, now + 86400),
+    ).lastrowid
+    if note:
+        conn.execute(
+            """INSERT INTO public_notes(discord_id,author,model,amount,content,created_at,expires_at,updated_at)
+               SELECT discord_id,COALESCE(NULLIF(display_name,''),NULLIF(username,''),'匿名玩家'),
+                      ?,?,?,?,?,? FROM verified_users WHERE discord_id=?""",
+            (model, own_amount, note, now, now + 86400, now, uid),
+        )
+    return identifier
+
+
+def _debit_own(conn, row, bucket, n):
+    used = row["used_model_quotas"]
+    if bucket:
+        used[bucket] = used.get(bucket, 0) + n
+    if "id" in row:
+        conn.execute(
+            "UPDATE token_grants SET used_requests=used_requests+?,used_model_quotas_json=? WHERE id=?",
+            (n, json.dumps(used), row["id"]),
+        )
+    else:
+        conn.execute(
+            "UPDATE managed_tokens SET used_requests=used_requests+?,used_model_quotas_json=? WHERE key=?",
+            (n, json.dumps(used), row["key"]),
+        )
+
+
 def donate(uid: str, req: Donation):
     note = _clean(req.note)
-    if len(note) > 20:
-        raise HTTPException(400, "留言最多 20 字")
     with enforcer._ENFORCER_LOCK, db.connect() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         now = time.time()
@@ -482,39 +568,39 @@ def donate(uid: str, req: Donation):
             raise HTTPException(
                 403, "需通过 Discord 验证，并使用启用中的有限额度专属密钥"
             )
-        funding = list(_funding(rows, req.model))
-        if sum(n for _, _, n in funding) < req.amount:
-            raise HTTPException(400, "可捐额度不足，请刷新后重试")
+        funding, public_max, own_max = _funding(rows, req.model)
+        own_amount = max(0, req.amount - public_max)
+        if own_amount > own_max:
+            raise HTTPException(400, "可放回或捐赠的额度不足，请刷新后重试")
+        if not own_amount and note:
+            raise HTTPException(400, "纯放回公共池额度不支持附带公开寄语")
+        if len(note) > 20:
+            raise HTTPException(400, "留言最多 20 字")
+        if (
+            req.expected_own_amount is not None
+            and req.expected_own_amount != own_amount
+        ):
+            raise HTTPException(400, "可放回的额度已变化，请刷新后重新确认捐赠次数")
         if req.model not in _candidates(rows, _balances(conn, now)):
-            raise HTTPException(400, "请选择可捐赠的基础模型")
-        identifier = conn.execute(
-            """INSERT INTO public_donations(discord_id,model,amount,created_at,note,note_expires_at)
-               VALUES(?,?,?,?,'',?)""",
-            (uid, req.model, req.amount, now, now + 86400),
-        ).lastrowid
-        if note:
-            conn.execute(
-                """INSERT INTO public_notes(discord_id,author,model,amount,content,created_at,expires_at,updated_at)
-                   SELECT discord_id,COALESCE(NULLIF(display_name,''),NULLIF(username,''),'匿名玩家'),
-                          ?,?,?,?,?,? FROM verified_users WHERE discord_id=?""",
-                (req.model, req.amount, note, now, now + 86400, now, uid),
-            )
+            raise HTTPException(400, "请选择可捐赠或放回的基础模型")
+        donation_id = None
+        if own_amount:
+            donation_id = _record_donation(conn, uid, req.model, own_amount, note, now)
         left = req.amount
         for row, bucket, count in funding:
             n = min(left, count)
-            used = row["used_model_quotas"]
-            if bucket:
-                used[bucket] = used.get(bucket, 0) + n
-            if "id" in row:
+            is_return = row.get("source_type") == "public_pool"
+            expires_at = row["expires_at"]
+            if is_return:
+                # A return reduces the grant total, never the actual usage count.
+                total = row["quota_requests"] - n
                 conn.execute(
-                    "UPDATE token_grants SET used_requests=used_requests+?,used_model_quotas_json=? WHERE id=?",
-                    (n, json.dumps(used), row["id"]),
+                    "UPDATE token_grants SET quota_requests=?,revoked_at=? WHERE id=?",
+                    (total, now if total == 0 else None, row["id"]),
                 )
             else:
-                conn.execute(
-                    "UPDATE managed_tokens SET used_requests=used_requests+?,used_model_quotas_json=? WHERE key=?",
-                    (n, json.dumps(used), row["key"]),
-                )
+                _debit_own(conn, row, bucket, n)
+                expires_at = expires_at or lottery.quota_day_end(now)
             conn.execute(
                 """INSERT INTO public_batches(model,amount,created_at,expires_at,donation_id,grant_id)
                    VALUES(?,?,?,?,?,?)""",
@@ -522,8 +608,8 @@ def donate(uid: str, req: Donation):
                     req.model,
                     n,
                     now,
-                    row["expires_at"] or lottery.quota_day_end(now),
-                    identifier,
+                    expires_at,
+                    None if is_return else donation_id,
                     row.get("id"),
                 ),
             )
@@ -801,7 +887,18 @@ def snapshot(uid=None, *, admin=False, now_ts=None):
                 )
             ]
         if uid and settings["enabled"] and (rows := _sources(conn, uid, now)):
+            holdings = _holdings(rows)
+            for item in result["models"]:
+                item["holding"] = holdings[_holding_bucket(item["model"])]
             for model in _candidates(rows, balances):
-                if available := sum(n for _, _, n in _funding(rows, model)):
-                    result["donatable"].append({"model": model, "max": available})
+                _, public_max, own_max = _funding(rows, model)
+                if public_max or own_max:
+                    result["donatable"].append(
+                        {
+                            "model": model,
+                            "max": public_max + own_max,
+                            "public_max": public_max,
+                            "own_max": own_max,
+                        }
+                    )
         return result

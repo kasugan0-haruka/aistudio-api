@@ -102,7 +102,9 @@ def test_donatable_uses_exposed_primary_models(player, helium_catalog, pattern):
     db.update_unified_token(player, {"quota_requests": 4, "allowed_models": [pattern]})
     assert "featured-helium" in model_discovery.cached_model_ids()
     assert model_discovery.canonical_model_id("omni") == "omni"  # Primary ID wins.
-    assert pool.snapshot(UID)["donatable"] == [{"model": "gemini-helium", "max": 4}]
+    assert pool.snapshot(UID)["donatable"] == [
+        {"model": "gemini-helium", "max": 4, "public_max": 0, "own_max": 4}
+    ]
     assert pool._candidates(
         [{"allowed_models": ["featured-helium"], "model_quotas": {"omni": 1}}],
         ["featured-robotics", "gemini-robotics-er-2-preview"],
@@ -126,7 +128,7 @@ def test_pool_alias_writes_use_primary_model(player, helium_catalog):
             assert [r[0] for r in rows] == [model]
 
 
-def test_claim_split_merge_rolling_quota_and_no_redonation(player):
+def test_claim_split_merge_rolling_quota_and_return(player):
     now = lottery.quota_day_end(time.time())
     end = now + 86400
     early = now + 3600
@@ -144,24 +146,37 @@ def test_claim_split_merge_rolling_quota_and_no_redonation(player):
         for g in grants
     )
     assert {g["expires_at"]: g["quota_requests"] for g in grants} == {early: 2, end: 2}
-    assert not pool.snapshot(UID)["donatable"]
-    with pytest.raises(HTTPException, match="可捐额度不足"):
-        gift(note="不能循环捐赠")
+    assert pool.snapshot(UID)["donatable"] == [
+        {"model": C, "max": 4, "public_max": 4, "own_max": 0}
+    ]
+    with pytest.raises(HTTPException, match="纯放回公共池额度") as err:
+        gift(note="不能循环留言")
+    assert err.value.status_code == 400
+    assert balance()["remaining"] == 14
+    gift(3)
+    (remaining,) = db.list_active_grants_for_user(UID)
+    assert remaining["expires_at"] == end and remaining["quota_requests"] == 1
+    with db.connect() as conn:
+        returned = conn.execute(
+            "SELECT amount,expires_at,donation_id FROM public_batches WHERE grant_id IS NOT NULL ORDER BY id"
+        )
+        assert [tuple(r) for r in returned] == [(2, early, None), (1, end, None)]
+        assert not conn.execute("SELECT 1 FROM public_donations").fetchone()
+        assert not conn.execute("SELECT 1 FROM public_notes").fetchone()
     claim(3, now_ts=now + 2)
-    claim(3, now_ts=now + 3)
-    with pytest.raises(HTTPException) as err:
+    with pytest.raises(HTTPException, match="10 分钟内最多领取 7 次") as err:
         claim(now_ts=now + 599)
     assert err.value.status_code == 429 and "约 1 秒" in err.value.detail
-    assert balance()["remaining"] == 8
+    assert balance()["remaining"] == 14
     assert pool.snapshot(UID, now_ts=now + 600)["claim_quota"] == {
-        "limit": 10,
+        "limit": 7,
         "window_seconds": 600,
-        "used": 9,
+        "used": 6,
         "remaining": 1,
         "reset_in_seconds": 1,
     }
     claim(now_ts=now + 600)
-    assert pool.snapshot(UID, now_ts=now + 1200)["claim_quota"]["remaining"] == 10
+    assert pool.snapshot(UID, now_ts=now + 1200)["claim_quota"]["remaining"] == 7
 
 
 def test_claim_after_revocation_uses_new_grant_and_records_ip(player):
@@ -186,6 +201,91 @@ def balance(model=C):
     return next(
         row for row in pool.snapshot(admin=True)["models"] if row["model"] == model
     )
+
+
+def test_main_holding_shared_across_pg_ge_including_reservations(player):
+    now = time.time()
+    models = [
+        prefix + name
+        for prefix in ("", "ge/")
+        for name in (C, H, "gemini-4-neon", "gemini-helium")
+    ]
+    for model in models:
+        pool.add(pool.Credit(model=model, amount=10, expires_at=now + 3600))
+    claim(3, C, now_ts=now)
+    for i, model in enumerate(models[1:]):
+        claim(1, model, now_ts=now if i < 4 else now + 600)
+
+    lease = acquire(player, C)
+    status = pool.snapshot(UID, now_ts=now + 600)
+    assert all(
+        row["holding"]
+        == {"bucket": "主力模型", "held": 10, "limit": 10, "remaining": 0}
+        for row in status["models"]
+    )
+    assert next(r for r in status["donatable"] if r["model"] == C)["public_max"] == 2
+    with pytest.raises(
+        HTTPException, match="主力模型.*10 次.*已持有 10 次.*还可领 0 次.*放回"
+    ) as err:
+        claim(1, "ge/" + H, now_ts=now + 600)
+    assert err.value.status_code == 400
+    with pytest.raises(HTTPException, match="额度不足"):
+        gift(3)
+    gift(2)
+    with pytest.raises(HTTPException, match="已持有 8 次.*还可领 2 次"):
+        claim(3, H, now_ts=now + 600)
+    lease.settle(True)
+    claim(3, H, now_ts=now + 600)
+    assert balance(H)["remaining"] == 6
+
+
+def test_other_holding_shared_with_custom_models_and_independent_of_main(player):
+    now = time.time()
+    pg, ge, custom = "gemini-4-argon", "ge/gemini-4-argon", "donor/gemini-4-carbon"
+    for model in (pg, ge, custom, C):
+        pool.add(pool.Credit(model=model, amount=25, expires_at=now + 7200))
+    for offset, model in [(0, pg), (600, ge)]:
+        for n in (3, 3, 1):
+            claim(n, model, now_ts=now + offset)
+    for n in (3, 1, 1):
+        claim(n, custom, now_ts=now + 1200)
+    now += 1800
+    with pytest.raises(
+        HTTPException, match="其它模型.*20 次.*已持有 19 次.*还可领 1 次"
+    ) as err:
+        claim(3, ge, now_ts=now)
+    assert err.value.status_code == 400
+    claim(1, custom, now_ts=now)
+    with pytest.raises(HTTPException, match="已持有 20 次.*还可领 0 次"):
+        claim(1, pg, now_ts=now)
+    claim(3, C, now_ts=now)
+    space = {
+        r["model"]: r["holding"]["remaining"]
+        for r in pool.snapshot(UID, now_ts=now)["models"]
+    }
+    assert space == {pg: 0, ge: 0, custom: 0, C: 7}
+    gift(3, custom)
+    claim(3, ge, now_ts=now)
+    assert balance(custom)["remaining"] == 22
+
+
+def test_holding_excludes_expired_revoked_and_personal_grants(player):
+    now = time.time()
+    issuance.direct(
+        issuance.Direct(player_identifiers=[UID], quota_requests=50, allowed_models=[C])
+    )
+    pool.add(pool.Credit(model=C, amount=3, expires_at=now + 600))
+    pool.add(pool.Credit(model=C, amount=12, expires_at=now + 3600))
+    claim(3, now_ts=now)
+    claim(3, now_ts=now)
+    revoked = next(
+        g for g in db.list_active_grants_for_user(UID) if g["expires_at"] == now + 3600
+    )
+    assert db.delete_grant(revoked["id"])
+    assert pool.snapshot(UID, now_ts=now + 599)["models"][0]["holding"]["held"] == 3
+    for n in (3, 3, 1):
+        claim(n, now_ts=now + 600)
+    assert pool.snapshot(UID, now_ts=now + 600)["models"][0]["holding"]["held"] == 7
 
 
 def test_claim_validation_rollback_and_concurrency(player):
@@ -214,10 +314,10 @@ def test_claim_validation_rollback_and_concurrency(player):
             return exc.status_code
 
     with ThreadPoolExecutor(max_workers=5) as executor:
-        assert sorted(executor.map(attempt, range(5))) == [200, 200, 200, 429, 429]
+        assert sorted(executor.map(attempt, range(5))) == [200, 200, 429, 429, 429]
     claim()
-    assert balance()["remaining"] == 1 and balance(H)["remaining"] == 11
-    assert pool.snapshot(UID)["claim_quota"]["used"] == 10
+    assert balance()["remaining"] == 1 and balance(H)["remaining"] == 14
+    assert pool.snapshot(UID)["claim_quota"]["used"] == 7
 
 
 def test_public_notes_migration_only_once(player):
@@ -458,6 +558,66 @@ def test_donate_grants_buckets_and_inflight(player):
     assert pool.snapshot(UID)["donatable"] == []
 
 
+def test_mixed_gift_returns_public_first_and_records_only_personal_share(player):
+    now = time.time()
+    db.update_unified_token(player, {"quota_requests": 2, "allowed_models": [C]})
+    issuance.direct(
+        issuance.Direct(
+            player_identifiers=[UID],
+            quota_requests=2,
+            allowed_models=[C],
+            expires_at=now + 60,
+        )
+    )
+    pool.add(pool.Credit(model=C, amount=9, expires_at=now + 3600))
+    for offset in (0, 0, 600):
+        claim(3, now_ts=now + offset)
+    assert pool.snapshot(UID)["donatable"] == [
+        {"model": C, "max": 13, "public_max": 9, "own_max": 4}
+    ]
+    gift(10, note="只捐了一次")
+    (note,) = pool.snapshot()["notes"]
+    assert (note["content"], note["amount"]) == ("只捐了一次", 1)
+    (personal,) = db.list_active_grants_for_user(UID)
+    assert personal["source_type"] == "direct" and personal["used_requests"] == 1
+    assert db.get_managed_token(player)["used_requests"] == 0
+    with db.connect() as conn:
+        (donation,) = conn.execute("SELECT id,amount FROM public_donations")
+        assert donation["amount"] == 1
+        batches = conn.execute(
+            "SELECT amount,expires_at,donation_id FROM public_batches WHERE grant_id IS NOT NULL ORDER BY id"
+        )
+        assert [tuple(row) for row in batches] == [
+            (9, now + 3600, None),
+            (1, now + 60, donation["id"]),
+        ]
+
+
+def test_repeated_returns_preserve_quota_panel_totals_and_real_usage(player):
+    pool.add(pool.Credit(model=C, amount=3, expires_at=time.time() + 3600))
+    for _ in range(2):
+        claim()
+        gift()
+        assert not db.list_user_active_keys(UID)[0]["active_grants"]
+        with pytest.raises(HTTPException):
+            acquire(player)
+    claim(3)
+    acquire(player).settle(True)
+    gift(2)
+    for _ in range(2):
+        claim()
+        (grant,) = db.list_user_active_keys(UID)[0]["active_grants"]
+        assert (grant["quota_requests"], grant["used_requests"]) == (2, 1)
+        gift()
+        (grant,) = db.list_user_active_keys(UID)[0]["active_grants"]
+        assert (grant["quota_requests"], grant["used_requests"]) == (1, 1)
+        assert grant["is_exhausted"]
+    with pytest.raises(HTTPException, match="最多领取 7 次"):
+        claim()
+    assert not pool.snapshot(UID)["donatable"]
+    assert balance()["remaining"] == 2
+
+
 def test_base_reservations_atomicity_and_note(player):
     db.update_unified_token(
         player, {"quota_requests": 4, "model_quotas": {C: 3}, "allowed_models": [C]}
@@ -516,7 +676,9 @@ async def test_claim_donate(player):
         result = await client.post(url, json=payload)
         assert result.status_code == 200
         data = result.json()["status"]["public_pool"]
-        assert data["donatable"] == [{"model": C, "max": 1}]
+        assert data["donatable"] == [
+            {"model": C, "max": 1, "public_max": 0, "own_max": 1}
+        ]
         assert data["notes"][0]["content"] == payload["note"]
         assert (
             await client.post(url, json={**payload, "note": "云" * 21})
@@ -525,7 +687,20 @@ async def test_claim_donate(player):
             "/claim/public-pool/claim", json={"model": C, "amount": 1}
         )
         assert response.status_code == 200
-        assert response.json()["status"]["public_pool"]["claim_quota"]["remaining"] == 9
+        data = response.json()["status"]["public_pool"]
+        assert data["claim_quota"]["remaining"] == 6
+        assert data["donatable"] == [
+            {"model": C, "max": 2, "public_max": 1, "own_max": 1}
+        ]
+        assert (await client.post(url, json=payload)).status_code == 400
+        back = {**payload, "note": "", "expected_own_amount": 0}
+        response = await client.post(url, json=back)
+        assert response.status_code == 200
+        status = response.json()["status"]
+        assert status["public_pool"]["claim_quota"]["remaining"] == 6
+        assert not status["active_keys"][0]["active_grants"]
+        assert (await client.post(url, json=back)).status_code == 400
+        assert db.get_managed_token(player)["used_requests"] == 1
         db.revoke_verified_user(UID)
         assert (await client.post(url, json=payload)).status_code == 403
         assert (
@@ -669,18 +844,18 @@ async def test_list_claims_grouping_intervals_no_ip_and_red_flags(player):
     pool.add(pool.Credit(model=C, amount=200, expires_at=base + 86400))
     pool.add(pool.Credit(model=H, amount=200, expires_at=base + 86400))
 
-    # UID 1: 1 分钟内抢满 10 次 (0s, 1.5s, 3.0s, 5.0s -> 耗时 5.0s <= 60s)
-    # 随后隔 700s 只领了 1 次未抢满，再隔 700s 慢速抢满 10 次 (耗时 120s > 60s) -> 不构成连续抢满
+    other = "gemini-4-argon"
+    pool.add(pool.Credit(model=other, amount=200, expires_at=base + 86400))
+
+    # UID 1 快速领满 7 次，隔一笔散领后在其它模型慢速领满 7 次。
     for offset, amt, mdl in [
         (0.0, 3, C),
         (1.5, 3, C),
-        (3.0, 3, H),
         (5.0, 1, H),
         (705.0, 1, C),
-        (1405.0, 3, C),
-        (1450.0, 3, C),
-        (1500.0, 3, C),
-        (1525.0, 1, C),
+        (1405.0, 3, other),
+        (1500.0, 3, other),
+        (1525.0, 1, other),
     ]:
         pool.claim(
             UID,
@@ -693,16 +868,14 @@ async def test_list_claims_grouping_intervals_no_ip_and_red_flags(player):
     for offset, amt in [
         (10.0, 3),
         (40.0, 3),
-        (70.0, 3),
         (100.0, 1),
         (750.0, 3),
         (780.0, 3),
-        (810.0, 3),
         (840.0, 1),
     ]:
         pool.claim(
             other_uid,
-            pool.Claim(model=C, amount=amt),
+            pool.Claim(model=C if offset < 750 else other, amount=amt),
             client_ip="203.0.113.7",
             now_ts=base + offset,
         )
@@ -713,7 +886,7 @@ async def test_list_claims_grouping_intervals_no_ip_and_red_flags(player):
 
     res = pool.list_claims("quota_day", now_ts=base + 2000.0)
     assert res["user_count"] == 3
-    assert res["total_amount"] == 21 + 20 + 6
+    assert res["total_amount"] == 15 + 14 + 6
     assert res["red_flagged_user_count"] == 2
     assert res["fast_full_user_count"] == 1
     assert res["consecutive_full_user_count"] == 1
@@ -721,7 +894,8 @@ async def test_list_claims_grouping_intervals_no_ip_and_red_flags(player):
     by_uid = {u["discord_id"]: u for u in res["users"]}
 
     u1 = by_uid[UID]
-    assert u1["total_amount"] == 21 and u1["claim_count"] == 9
+    assert u1["total_amount"] == 15 and u1["claim_count"] == 7
+    assert [r["amount"] for r in u1["full_rounds"]] == [7, 7]
     assert u1["has_fast_full"] is True and u1["fast_full_count"] == 1
     assert u1["has_consecutive_full"] is False and u1["max_consecutive_full"] == 0
     assert u1["is_red_flagged"] is True
@@ -738,7 +912,7 @@ async def test_list_claims_grouping_intervals_no_ip_and_red_flags(player):
     assert u2["consecutive_full_count"] == 1
     assert u2["max_consecutive_full"] == 2
     assert u2["is_red_flagged"] is True
-    # 第二轮首笔 (750.0, 倒序下标 3) 应标记 continues_prev_full=True，且距上一轮末笔 (100.0) 间隔 650.0s
+    # 第二轮首笔应标记 continues_prev_full=True，且距上一轮末笔间隔 650s。
     boundary_claim = next(c for c in u2["claims"] if c["claimed_at"] == base + 750.0)
     assert boundary_claim["continues_prev_full"] is True
     assert boundary_claim["interval_prev_sec"] == 650.0

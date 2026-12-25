@@ -79,7 +79,7 @@ def portal():
         pool = {
             "enabled": True,
             "models": [{"model": model, "remaining": 4}],
-            "claim_quota": {"remaining": 3, "limit": 10},
+            "claim_quota": {"remaining": 3, "limit": 7},
             "donatable": [],
             "notes": [
                 {
@@ -112,6 +112,12 @@ def portal():
                 pool["claim_quota"]["remaining"] = 0
                 pool["models"][0]["remaining"] = 1
                 route.fulfill(json={"status": status})
+            elif path.endswith("/claim/public-pool/donate"):
+                payload = route.request.post_data_json
+                status["active_keys"][0]["used_requests"] = payload[
+                    "expected_own_amount"
+                ]
+                route.fulfill(json={"status": status})
             else:
                 route.abort()
 
@@ -142,6 +148,80 @@ def test_portal_claim_expansion(portal):
     row.click()
     assert "常驻畅享" in page.locator(".public-claim").inner_text()
     assert page.locator(".public-claim button:disabled").count() == 2
+
+
+def test_portal_claim_holding_space_and_guest_hint(portal):
+    page = portal
+    page.locator(".public-model").click()
+    page.evaluate("""() => {
+      appStatus.public_pool.models[0].holding = {bucket:'主力模型', held:9, limit:10, remaining:1}
+      renderPublicPool()
+    }""")
+    hint = page.locator(".public-claim small")
+    assert "主力模型已持有 9 / 10 次" in hint.inner_text()
+    assert page.get_by_role("button", name="领 1 次").is_enabled()
+    assert page.get_by_role("button", name="领 3 次").is_disabled()
+    page.evaluate("""() => {
+      Object.assign(appStatus.public_pool.models[0].holding, {held:10, remaining:0})
+      renderPublicPool()
+    }""")
+    assert page.locator(".public-claim button:disabled").count() == 2
+    page.evaluate("appStatus.verified = false; renderPublicPool()")
+    assert "10 分钟限领 7 次" in hint.inner_text()
+    assert "已持有" not in hint.inner_text()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_portal_return_or_donate(portal, mixed):
+    page = portal
+    page.evaluate("""() => {
+      const model = 'gemini-4-carbon'
+      appStatus.public_pool.donatable = [
+        {model, max:4, public_max:2, own_max:2},
+        {model:'ge/' + model, max:3, public_max:0, own_max:3},
+      ]
+      appStatus.active_keys[0].active_grants = [
+        {id:'public', source_type:'public_pool', allowed_models:[model], quota_requests:2}
+      ]
+      renderQuotaPanel()
+      renderPublicPool()
+    }""")
+    quota = page.locator("#quota-panel .qp-grant-meta span").first
+    assert quota.inner_text() == "4 / 4"
+    toggle, submit = page.locator("#public-toggle"), page.locator("#public-submit")
+    note, amount = page.locator("#public-note"), page.locator("#public-amount")
+    model = page.locator("#public-model")
+    assert toggle.inner_text() == "捐赠 / 放回"
+    toggle.click()
+    assert toggle.inner_text() == "取消"
+    assert amount.get_attribute("max") == "4"
+    assert note.is_disabled() and "纯放回" in note.get_attribute("placeholder")
+    assert submit.inner_text() == "确认放回"
+    model.select_option("ge/gemini-4-carbon")
+    assert amount.get_attribute("max") == "3" and note.is_enabled()
+    note.fill("切换后清空")
+    model.select_option("gemini-4-carbon")
+    assert note.is_disabled() and note.input_value() == ""
+    amount.fill("3")
+    assert note.is_enabled() and submit.inner_text() == "确认捐赠"
+    assert "最多 20 字" in note.get_attribute("placeholder")
+    note.fill("分享一次")
+    if not mixed:
+        amount.fill("2")
+        assert note.is_disabled() and note.input_value() == ""
+        assert submit.inner_text() == "确认放回"
+    with page.expect_request("**/claim/public-pool/donate") as request:
+        submit.click()
+    assert request.value.post_data_json == {
+        "model": "gemini-4-carbon",
+        "amount": 3 if mixed else 2,
+        "expected_own_amount": int(mixed),
+        "note": "分享一次" if mixed else "",
+    }
+    page.locator("#public-form").wait_for(state="hidden")
+    expected = "已捐赠，谢谢你的分享！" if mixed else "已放回公共池"
+    assert page.locator("#public-msg").inner_text() == expected
+    assert quota.inner_text() == ("1 / 2" if mixed else "2 / 2")
 
 
 def test_portal_notes_panel_and_mobile_glass(portal):
@@ -343,7 +423,7 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
             "public_pool": {
                 "enabled": True,
                 "models": [{"model": "gemini-4-carbon", "remaining": 4}],
-                "claim_quota": {"remaining": 3, "limit": 10},
+                "claim_quota": {"remaining": 3, "limit": 7},
                 "donatable": [],
                 "notes": [
                     {

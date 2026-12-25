@@ -1169,7 +1169,7 @@ body[data-dragging], body[data-dragging] * {
       <aside class="public-panel" id="public-panel" aria-labelledby="public-title">
         <div class="public-head">
           <strong id="public-title">公共池</strong>
-          <button type="button" id="public-toggle" aria-controls="public-form" aria-expanded="false" hidden>捐赠</button>
+          <button type="button" id="public-toggle" aria-controls="public-form" aria-expanded="false" hidden>捐赠 / 放回</button>
         </div>
         <div class="public-scroll" id="public-scroll">
           <p class="public-msg" id="public-msg" role="status"></p>
@@ -1185,10 +1185,10 @@ body[data-dragging], body[data-dragging] * {
             </div>
           </template>
           <form id="public-form" class="public-form" autocomplete="off" hidden>
-            <select id="public-model" aria-label="捐赠模型和可捐次数" required></select>
+            <select id="public-model" aria-label="模型和可放回、可捐赠次数" required></select>
             <input id="public-note" type="text" aria-label="捐赠留言" placeholder="选填留言 · 最多 20 字，保留 24 小时">
             <div class="public-submit">
-              <input id="public-amount" type="number" inputmode="numeric" aria-label="捐赠次数" min="1" step="1" value="1" required>
+              <input id="public-amount" type="number" inputmode="numeric" aria-label="放回和捐赠的总次数" min="1" step="1" value="1" required>
               <button id="public-submit" type="submit">确认捐赠</button>
             </div>
           </form>
@@ -1609,19 +1609,29 @@ redeemForm.addEventListener('submit', async e => {
 const publicPanel = $('#public-panel'), publicList = $('#public-list'), publicForm = $('#public-form');
 const publicToggle = $('#public-toggle'), publicModel = $('#public-model'), publicAmount = $('#public-amount');
 const publicNote = $('#public-note'), publicMsg = $('#public-msg'), publicSubmit = $('#public-submit');
+const donationPlaceholder = publicNote.placeholder;
 let poolSignature = '', expandedModel = '', poolBusy = false;
 
 function showDonation(open) {
   publicList.hidden = open;
   publicForm.hidden = !open;
   publicToggle.setAttribute('aria-expanded', String(open));
-  setText(publicToggle, open ? '取消' : '捐赠');
+  setText(publicToggle, open ? '取消' : '捐赠 / 放回');
+  if (open) updateDonationLimit();
   setText(publicMsg, '');
   $('#public-scroll').scrollTop = 0;
 }
 function updateDonationLimit() {
   const choice = appStatus.public_pool?.donatable.find(item => item.model === publicModel.value);
   publicAmount.max = String(choice?.max || 0);
+  const publicMax = choice?.public_max ?? 0;
+  const amount = Number(publicAmount.value);
+  const returning = publicMax > 0 && amount <= publicMax;
+  publicNote.disabled = returning;
+  if (returning) publicNote.value = '';
+  publicNote.placeholder = returning ? '纯放回公共池额度不附带留言' : donationPlaceholder;
+  setText(publicSubmit, returning ? '确认放回' : '确认捐赠');
+  return Math.max(0, amount - publicMax);
 }
 function renderPublicPool() {
   const pool = appStatus.public_pool;
@@ -1633,8 +1643,11 @@ function renderPublicPool() {
     publicToggle.hidden = !canDonate;
     if (!canDonate && !publicForm.hidden) showDonation(false);
     const selected = publicModel.value;
-    publicModel.replaceChildren(...pool.donatable.map(item =>
-      new Option(item.model + ' · 可捐 ' + item.max + ' 次', item.model)));
+    publicModel.replaceChildren(...pool.donatable.map(item => {
+      const own = item.own_max ?? item.max;
+      const back = item.public_max ? ` · 可放回 ${item.public_max} 次` : '';
+      return new Option(item.model + back + (own ? ` · 可捐 ${own} 次` : ''), item.model);
+    }));
     if (pool.donatable.some(item => item.model === selected)) publicModel.value = selected;
     updateDonationLimit();
     publicList.replaceChildren();
@@ -1663,9 +1676,14 @@ function renderPublicPool() {
     toggle.setAttribute('aria-expanded', String(open));
     box.inert = !open;
     setText(toggle.lastElementChild, '余 ' + item.remaining + ' 次');
-    setText($('small', box), reason || (unverified ? '验证身份后可领 · 10 分钟限领 10 次' : `10 分钟内还可领 ${quota.remaining} / ${quota.limit} 次`));
+    const holding = item.holding;
+    const space = holding ? ` · ${holding.bucket}已持有 ${holding.held} / ${holding.limit} 次` : '';
+    const hint = unverified ? '验证身份后可领 · 10 分钟限领 7 次'
+      : `10 分钟领取余量 ${quota.remaining} / ${quota.limit} 次${space}${holding?.remaining === 0 ? '，请先使用或放回' : ''}`;
+    setText($('small', box), reason || hint);
+    const available = unverified ? quota.limit : Math.min(quota.remaining, holding?.remaining ?? Infinity);
     for (const btn of box.querySelectorAll('button')) {
-      btn.disabled = poolBusy || !!reason || Math.min(item.remaining, unverified ? quota.limit : quota.remaining) < Number(btn.value);
+      btn.disabled = poolBusy || !!reason || Math.min(item.remaining, available) < Number(btn.value);
     }
   });
 }
@@ -1674,7 +1692,8 @@ async function submitPublicPool(url, payload, donation = false) {
   if (poolBusy) return;
   poolBusy = publicSubmit.disabled = publicToggle.disabled = true;
   renderPublicPool();
-  setText(publicMsg, donation ? '正在捐赠…' : '正在领取…');
+  const returning = donation && payload.expected_own_amount === 0;
+  setText(publicMsg, returning ? '正在放回…' : donation ? '正在捐赠…' : '正在领取…');
   try {
     const resp = await fetch(url, {
       method: 'POST', credentials: 'same-origin',
@@ -1693,7 +1712,8 @@ async function submitPublicPool(url, payload, donation = false) {
       showDonation(false);
     }
     applyStatusPayload(data.status);
-    setText(publicMsg, donation ? '已捐赠，谢谢你的分享！' : `已领取 ${payload.model} × ${payload.amount}，已充入专属密钥`);
+    const result = returning ? '已放回公共池' : '已捐赠，谢谢你的分享！';
+    setText(publicMsg, donation ? result : `已领取 ${payload.model} × ${payload.amount}，已充入专属密钥`);
   } catch {
     setText(publicMsg, '未能确认结果，请刷新核对额度');
   } finally {
@@ -1728,15 +1748,17 @@ publicList.addEventListener('transitionend', e => {
 });
 publicToggle.addEventListener('click', () => showDonation(publicForm.hidden));
 publicModel.addEventListener('change', updateDonationLimit);
+publicAmount.addEventListener('input', updateDonationLimit);
 publicForm.addEventListener('submit', e => {
   e.preventDefault();
+  const ownAmount = updateDonationLimit();
   const note = publicNote.value.trim();
   if (Array.from(note).length > 20) {
     setText(publicMsg, '留言最多 20 字');
     return;
   }
   void submitPublicPool('/claim/public-pool/donate', {
-    model: publicModel.value, amount: Number(publicAmount.value), note,
+    model: publicModel.value, amount: Number(publicAmount.value), note, expected_own_amount: ownAmount,
   }, true);
 });
 

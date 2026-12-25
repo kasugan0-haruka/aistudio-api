@@ -562,7 +562,7 @@ async def test_public_grants_visibility_capacity_and_atomic_creation(api, upstre
     )
     with pytest.raises(ValidationError):
         pool.Claim(model=MODEL, amount=2)
-    for i, n in enumerate([1, 3, 3, 3]):
+    for i, n in enumerate([1, 3, 3]):
         pool.claim(UID, pool.Claim(model=MODEL, amount=n), now_ts=now + i)
     with pytest.raises(HTTPException) as err:
         pool.claim(UID, pool.Claim(model=MODEL, amount=1), now_ts=now + 599)

@@ -446,7 +446,7 @@ defineExpose({ refresh: () => fetchClaims(false) })
                 {{ privacyStore.maskDiscordUsername(u.discord_username) }}
               </span>
 
-              <!-- Red Flag 1: 1分钟内抢满10次 -->
+              <!-- Red Flag 1: 1分钟内抢满7次 -->
               <span
                 v-if="u.has_fast_full"
                 class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-rose-600 text-white shadow-2xs"
@@ -456,7 +456,7 @@ defineExpose({ refresh: () => fetchClaims(false) })
                   aria-hidden="true"
                 />
                 <span>
-                  {{ u.fast_full_count > 1 ? `1分钟抢满 ×${u.fast_full_count}` : '1分钟内抢满10次' }}
+                  {{ u.fast_full_count > 1 ? `1分钟抢满 ×${u.fast_full_count}` : '1分钟内抢满7次' }}
                 </span>
               </span>
 
