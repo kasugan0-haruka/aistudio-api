@@ -583,6 +583,41 @@ async def test_public_grants_visibility_capacity_and_atomic_creation(api, upstre
     assert ext.list_models()[0]["id"] == MODEL and len(ext.list_models()) == 1
 
 
+async def test_html_error_convergence_and_donor_domain_redaction(api, upstream, player):
+    slot = create(base_url="https://api.chaos-mio.cc.cd/")
+    queue, _ = upstream
+    cf_html = (
+        '<!doctype html> <!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> '
+        "<head><title>Cloudflare Tunnel error | api.chaos-mio.cc.cd | Cloudflare</title></head>"
+    )
+    queue.append(httpx.Response(530, text=cf_html))
+    res = await api.post(CHAT, json=PAYLOAD, headers=player)
+    assert res.status_code == 530
+    assert res.json()["error"]["message"] == "外部捐赠上游暂时不可达 (HTTP 530)"
+    assert "chaos-mio" not in res.text and "<!doctype" not in res.text.lower()
+    assert used(player) == 0
+
+    queue.append(httpx.Response(502, text="<html><head><title>502 Bad Gateway</title></head></html>"))
+    probe_res = await api.post(BASE + "/" + slot["id"] + "/probe")
+    assert probe_res.json()["error"] == "外部捐赠上游暂时不可达 (HTTP 502)"
+
+    leak_msg = (
+        "dial tcp: Post https://api.chaos-mio.cc.cd/v1/chat/completions "
+        f"(origin chaos-mio.cc.cd, key={SECRET}) failed"
+    )
+    queue.append(httpx.Response(502, json={"error": {"message": leak_msg}}))
+    res2 = await api.post(CHAT, json=PAYLOAD, headers=player)
+    assert res2.status_code == 502
+    assert "chaos-mio" not in res2.text and SECRET not in res2.text
+    event = call_journal.events(0, time.time(), channel="ext")[0]
+    assert "chaos-mio" not in json.dumps(event, ensure_ascii=False)
+    detail = diagnostics.get_failure_slot_store().detail(event["failure_slot_id"])
+    assert detail and "chaos-mio" not in json.dumps(detail, ensure_ascii=False)
+    assert "chaos-mio" not in (db.db_path().parent / "errors.jsonl").read_text(
+        encoding="utf-8"
+    )
+
+
 @pytest.mark.parametrize(
     ("path", "body"),
     [

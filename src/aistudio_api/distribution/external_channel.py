@@ -40,6 +40,7 @@ _BILLING_ERROR = re.compile(
     r"insufficient[_ ](?:quota|balance)|arrearage|accountoverdueerror|余额不足|欠费",
     re.I,
 )
+_HTML_ERROR = re.compile(r"<!doctype\s+html|<html[\s>]", re.I)
 
 
 def chat_url(base_url: str) -> str:
@@ -345,8 +346,34 @@ def _error_text(body: str) -> str:
     return str(obj)
 
 
-def _safe_error(slot: Slot, body: str) -> str:
-    return diagnostics.redact_secrets(body.replace(slot["api_key"], "***"))[:500]
+def _redact_slot_origin(slot: Slot, text: str) -> str:
+    raw_url = str(slot.get("base_url") or "").strip()
+    if not raw_url:
+        return text
+    parts = urlsplit(raw_url)
+    candidates = [raw_url.rstrip("/")]
+    if parts.netloc:
+        candidates.append(parts.netloc)
+    host = parts.hostname or ""
+    if host:
+        candidates.append(host)
+        if host.startswith("api.") and "." in host[4:]:
+            candidates.append(host[4:])
+    for item in sorted(set(filter(None, candidates)), key=len, reverse=True):
+        pattern = rf"(?<![A-Za-z0-9-]){re.escape(item)}(?![A-Za-z0-9-])"
+        text = re.sub(pattern, "***", text, flags=re.I)
+    return text
+
+
+def _safe_error(slot: Slot, body: str, status: int = 0) -> str:
+    if _HTML_ERROR.search(body):
+        return (
+            f"外部捐赠上游暂时不可达 (HTTP {status})"
+            if status > 0
+            else "外部捐赠上游暂时不可达"
+        )
+    cleaned = _redact_slot_origin(slot, body.replace(slot["api_key"], "***"))
+    return diagnostics.redact_secrets(cleaned)[:500]
 
 
 async def probe(slot_id: str) -> Slot:
@@ -385,7 +412,7 @@ async def probe(slot_id: str) -> Slot:
         "ok": not error,
         "http_status": status,
         "duration_ms": round((time.monotonic() - start) * 1000),
-        "error": _safe_error(slot, error),
+        "error": _safe_error(slot, error, status) if error else "",
     }
 
 
@@ -563,7 +590,7 @@ class ExternalChatRelay(Response):
             except (ValueError, httpx.InvalidURL):
                 error = _UpstreamError(502, "外部上游返回无效数据")
             _trip(slot, error.status, str(error))
-            message = _safe_error(slot, str(error))
+            message = _safe_error(slot, str(error), error.status)
             if attempt or self.started or not error.retry:
                 raise _UpstreamError(error.status, message)
             with enforcer._ENFORCER_LOCK:
