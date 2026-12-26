@@ -7,8 +7,38 @@ import sqlite3
 import time
 import zlib
 from collections import defaultdict
+from dataclasses import dataclass
 
 from . import network, rules, schema as s, snapshots, text
+
+
+@dataclass
+class Assessment:
+    hits: list[dict]
+    tokens: set[str]
+    review: dict | None
+    dismissed_tokens: frozenset[str]
+
+    @property
+    def dismissed(self) -> bool:
+        return (
+            bool(self.hits)
+            and self.tokens <= self.dismissed_tokens
+            and bool(self.review and self.review["verdict"] == "false_positive")
+        )
+
+    @property
+    def pending_review(self) -> bool:
+        verdict = self.review and self.review["verdict"]
+        return bool(self.hits) and (
+            not verdict or (verdict == "false_positive" and not self.dismissed)
+        )
+
+    @property
+    def level(self) -> str:
+        if any(h["rule_code"].startswith("R") for h in self.hits):
+            return "strong"
+        return "suspected" if self.hits else "public_overlap"
 
 
 class Index:
@@ -48,9 +78,16 @@ class Index:
             masks.append(s.bits(r[2]))
         self.pairs: set[tuple[int, int]] = set()
         self.shared: dict[tuple[int, int], set[str]] = defaultdict(set)
-        self.reviews = {
-            (r[0], r[1]): dict(r) for r in c.execute("SELECT * FROM ev_review")
-        }
+        self.reviews: dict[tuple[int, int], dict] = {}
+        self.dismissals: dict[tuple[int, int], frozenset[str]] = {}
+        for row in c.execute("SELECT * FROM ev_review"):
+            pair = row["subject_a"], row["subject_b"]
+            review = dict(row)
+            # Fingerprints contain private beacon and address values.
+            raw = review.pop("dismissed_json")
+            if review["verdict"] == "false_positive":
+                self.dismissals[pair] = frozenset(json.loads(raw))
+            self.reviews[pair] = review
         counts: dict[tuple[int, str], int] = {}
         proxies = {
             json.loads(r[0])
@@ -232,5 +269,12 @@ class Index:
             ev.update(id=request, at=ev["started"], end=end)
             self.players[sid].turns.append(ev)
 
-    def evaluate(self, pair: tuple[int, int]) -> list[dict]:
-        return rules.evaluate(self.players[pair[0]], self.players[pair[1]], self.facts)
+    def evaluate(self, pair: tuple[int, int]) -> Assessment:
+        if 0 in pair:  # A known account without any observations.
+            return Assessment([], set(), None, frozenset())
+        key = min(pair), max(pair)
+        dismissed = self.dismissals.get(key, frozenset())
+        hits, tokens = rules.evaluate(
+            self.players[pair[0]], self.players[pair[1]], self.facts, dismissed
+        )
+        return Assessment(hits, tokens, self.reviews.get(key), dismissed)

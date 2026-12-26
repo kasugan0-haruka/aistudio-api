@@ -3,7 +3,7 @@ import CompareLink from './CompareLink.vue'
 import { computed } from 'vue'
 import { usePrivacyStore } from '@/stores/privacy.ts'
 import { formatBeijingTime as time } from '@/utils/beijingTime.ts'
-import type { PlayerDetailResponse } from '@/types/distribution.ts'
+import type { EvidencePeer, PlayerDetailResponse } from '@/types/distribution.ts'
 import { extraFonts, fieldNames, frequency, rawValue, slotLabel, sourceName, verdicts } from './evidence.ts'
 import RelationBadges from './RelationBadges.vue'
 import SlotPins from './SlotPins.vue'
@@ -13,7 +13,14 @@ defineEmits<{ released: [] }>()
 const privacy = usePrivacyStore()
 const groups = [
   ['strong', '🔴 强关联'], ['suspected', '🟠 疑似关联'], ['public_overlap', '⚪ 仅共用公网 / 机场出口'],
+  ['dismissed', '⚪ 已排除误报'],
 ] as const
+function reviewLabel(peer: EvidencePeer) {
+  const verdict = peer.review?.verdict
+  if (peer.pending_review) return verdict === 'false_positive' ? '排除误报后新触发 · 待复核' : '待复核'
+  if (peer.dismissed) return '已排除误报'
+  return verdict ? verdicts[verdict] || '已复核' : '无复核记录'
+}
 const peers = computed(() => new Map(
   [...props.detail.shared_ip_accounts, ...props.detail.shared_device_accounts].map(p => [p.discord_id, p])
 ))
@@ -43,7 +50,7 @@ function device(fields: Record<string, unknown>) {
     <details
       v-for="[level, title] in groups"
       :key="level"
-      :open="level !== 'public_overlap' && !!detail.evidence_peers[level].length"
+      :open="(level === 'strong' || level === 'suspected') && !!detail.evidence_peers[level].length"
     >
       <summary>{{ title }} · {{ detail.evidence_peers[level].length }} 人</summary>
       <div class="max-h-64 overflow-auto divide-y divide-gray-100">
@@ -51,13 +58,14 @@ function device(fields: Record<string, unknown>) {
           v-for="peer in detail.evidence_peers[level]"
           :key="peer.player_id"
           class="py-2 space-y-1.5"
+          :class="{ 'bg-gray-50 rounded-lg px-2 text-gray-600': peer.dismissed }"
         >
           <div class="flex items-center gap-2 flex-wrap">
             <strong>{{ privacy.maskPlayerName(peer.display_name || peers.get(peer.player_id)?.display_name || peer.player_id, peer.player_id) }}</strong>
             <span v-if="peer.discord_username">{{ privacy.maskDiscordUsername(peer.discord_username) }}</span>
             <span v-if="peer.display_name || peers.get(peer.player_id)?.display_name">{{ privacy.maskDiscordId(peer.player_id) }}</span>
-            <span :class="peer.pending_review ? 'text-amber-700' : 'text-gray-500'">
-              {{ peer.review?.verdict ? verdicts[peer.review.verdict] || '已复核' : peer.pending_review ? '待复核' : '无复核记录' }}
+            <span :class="peer.pending_review ? 'rounded-md bg-amber-100 px-2 py-1 font-semibold text-amber-900' : 'text-gray-500'">
+              {{ reviewLabel(peer) }}
             </span>
             <CompareLink
               class="ml-auto text-brand-700 font-semibold hover:underline"
@@ -68,10 +76,14 @@ function device(fields: Record<string, unknown>) {
           </div>
           <div class="flex flex-wrap gap-1">
             <span
+              v-if="peer.dismissed"
+              class="rounded-md bg-gray-200 px-2 py-1"
+            >{{ peer.level === 'strong' ? '原强关联' : '原疑似关联' }}</span>
+            <span
               v-for="rule in peer.rules"
               :key="rule.rule_code"
               class="px-2 py-1 rounded-md"
-              :class="level === 'strong' ? 'bg-rose-50 text-rose-900' : 'bg-orange-50 text-orange-900'"
+              :class="peer.dismissed ? 'bg-gray-100' : level === 'strong' ? 'bg-rose-50 text-rose-900' : 'bg-orange-50 text-orange-900'"
             >
               [{{ rule.rule_code }}] {{ rule.label }} · {{ frequency(rule) }}
             </span>
@@ -81,6 +93,12 @@ function device(fields: Record<string, unknown>) {
               class="bg-gray-100 rounded-md px-2 py-1"
             >共用网关 {{ privacy.maskIp(ip) }}</span>
           </div>
+          <p
+            v-if="peer.dismissed && peer.review?.note && !privacy.screenshotMode"
+            class="whitespace-pre-wrap break-words"
+          >
+            复核备注 · {{ peer.review.note }}
+          </p>
         </div>
       </div>
     </details>

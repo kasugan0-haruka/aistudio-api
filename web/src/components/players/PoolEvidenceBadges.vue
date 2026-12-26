@@ -24,9 +24,10 @@ function name(peer: NonNullable<LotteryEntry['pool_evidence_peers']>[number]) {
       :key="peer.player_id"
       :pair="{ left: entry.discord_id, right: peer.player_id }"
       class="rounded-lg px-2 py-1 text-[11px] font-semibold hover:underline"
-      :class="peer.review?.verdict === 'false_positive' ? 'bg-gray-100 text-gray-600' : peer.level === 'strong' ? 'bg-rose-100 text-rose-900' : 'bg-orange-100 text-orange-900'"
+      :class="peer.dismissed ? 'bg-gray-100 text-gray-600' : peer.level === 'strong' ? 'bg-rose-100 text-rose-900' : 'bg-orange-100 text-orange-900'"
     >
-      {{ peer.review?.verdict === 'false_positive' ? '已排除误报' : peer.level === 'strong' ? '🔴 同池强关联' : '🟠 同池疑似' }}
+      {{ peer.dismissed ? '已排除误报' : peer.level === 'strong' ? '🔴 同池强关联' : '🟠 同池疑似' }}
+      <span v-if="peer.pending_review && peer.review?.verdict === 'false_positive'">排除误报后新触发 · 待复核</span>
       {{ name(peer) }} [{{ peer.rule_codes.join(' / ') }}] ↗
     </CompareLink>
   </div>

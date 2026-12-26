@@ -76,6 +76,7 @@ CREATE INDEX IF NOT EXISTS idx_ev_pin_rb ON ev_pin(request_b);
 CREATE TABLE IF NOT EXISTS ev_review(
  subject_a INTEGER NOT NULL REFERENCES ev_subject(subject_id), subject_b INTEGER NOT NULL REFERENCES ev_subject(subject_id),
  verdict TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL,
+ dismissed_json TEXT NOT NULL DEFAULT '[]',
  PRIMARY KEY(subject_a,subject_b), CHECK(subject_a < subject_b)) WITHOUT ROWID;
 """
 
@@ -255,6 +256,13 @@ def _import_samples(c: sqlite3.Connection, folder: Path) -> None:
 def migrate(c: sqlite3.Connection, folder: Path) -> None:
     c.executescript(SQL)
     with c:
+        c.execute("BEGIN IMMEDIATE")
+        if "dismissed_json" not in {
+            r[1] for r in c.execute("PRAGMA table_info(ev_review)")
+        }:
+            c.execute(
+                "ALTER TABLE ev_review ADD COLUMN dismissed_json TEXT NOT NULL DEFAULT '[]'"
+            )
         if c.execute(
             "INSERT OR IGNORE INTO admin_settings VALUES('ev_import_v1','1')"
         ).rowcount:
@@ -267,26 +275,63 @@ def migrate(c: sqlite3.Connection, folder: Path) -> None:
             ):
                 basic(c, r[0], "", r[1], r[2], r[3], r[4])
             _import_samples(c, folder)
-        if not c.execute(
+        legacy = c.execute(
             "INSERT OR IGNORE INTO admin_settings VALUES('ev_import_v3','1')"
-        ).rowcount:
+        ).rowcount
+        rebuild = c.execute(
+            "INSERT OR IGNORE INTO admin_settings VALUES('ev_import_v4','1')"
+        ).rowcount
+        if not legacy and not rebuild:
             return
         from . import archive_text, retention
+        from .index import Index
 
+        if legacy:
+            c.execute(
+                "UPDATE ev_pin SET released_at=? WHERE released_at IS NULL",
+                (time.time(),),
+            )
+            c.execute(
+                "DELETE FROM ev_posting WHERE atom_id IN (SELECT atom_id FROM ev_atom WHERE kind IN (200,201,202,203,204,205))"
+            )
+            c.execute("DELETE FROM ev_atom WHERE kind IN (200,201,202,203,204,205)")
+            c.execute("UPDATE rp_payload SET flow_id=NULL,branch_of=NULL")
+            c.execute("DELETE FROM rp_flow")
+            c.execute("DROP INDEX IF EXISTS idx_calls_personal_quota")
+        # Upgrades that cross both versions need just one chronological replay.
         c.execute(
-            "UPDATE ev_pin SET released_at=? WHERE released_at IS NULL", (time.time(),)
+            "DELETE FROM ev_posting WHERE atom_id IN (SELECT atom_id FROM ev_atom WHERE kind IN (210,211))"
         )
-        c.execute(
-            "DELETE FROM ev_posting WHERE atom_id IN (SELECT atom_id FROM ev_atom WHERE kind IN (200,201,202,203,204,205,210,211))"
-        )
-        c.execute("DELETE FROM ev_atom WHERE kind IN (200,201,202,203,204,205,210,211)")
-        c.execute("UPDATE rp_payload SET flow_id=NULL,branch_of=NULL")
-        c.execute("DELETE FROM rp_flow")
-        c.execute("DROP INDEX IF EXISTS idx_calls_personal_quota")
+        c.execute("DELETE FROM ev_atom WHERE kind IN (210,211)")
         archive_text.backfill(c)
-        for (sid,) in c.execute(
-            "SELECT DISTINCT subject_id FROM rp_payload"
-        ).fetchall():
+        reviews = c.execute(
+            """SELECT subject_a,subject_b,sa.account_uid,sb.account_uid FROM ev_review r
+            JOIN ev_subject sa ON sa.subject_id=r.subject_a
+            JOIN ev_subject sb ON sb.subject_id=r.subject_b
+            WHERE verdict='false_positive' AND dismissed_json='[]'"""
+        ).fetchall()
+        if rebuild and reviews:
+            selected = {uid for _, _, ua, ub in reviews for uid in (ua, ub)}
+            index = Index(c, selected=selected)
+            for a, b, _, _ in reviews:
+                tokens = index.evaluate((a, b)).tokens
+                c.execute(
+                    "UPDATE ev_review SET dismissed_json=? WHERE subject_a=? AND subject_b=?",
+                    (encode(sorted(tokens)), a, b),
+                )
+        target_sql = (
+            """SELECT subject_id FROM rp_payload
+            UNION SELECT subject_a FROM ev_pin WHERE released_at IS NULL
+            UNION SELECT subject_b FROM ev_pin WHERE released_at IS NULL"""
+            if legacy
+            else """SELECT DISTINCT p.subject_id FROM ev_posting p
+            JOIN ev_atom a ON a.atom_id=p.atom_id
+            JOIN ev_atom b ON b.digest=a.digest AND b.kind IN (210,211) AND b.kind<>a.kind
+            WHERE a.kind IN (210,211)
+            UNION SELECT subject_a FROM ev_pin WHERE released_at IS NULL
+            UNION SELECT subject_b FROM ev_pin WHERE released_at IS NULL"""
+        )
+        for (sid,) in c.execute(target_sql).fetchall():
             retention.maintain(c, sid)
 
 

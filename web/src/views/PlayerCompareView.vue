@@ -116,11 +116,11 @@ async function save() {
   const current = pair.value
   saving.value = true
   try {
-    const review = await distributionApi.saveEvidenceReview({ ...current, verdict: verdict.value, note: note.value })
+    await distributionApi.saveEvidenceReview({ ...current, verdict: verdict.value, note: note.value })
     if (current !== pair.value || !data.value) return
-    data.value.review = review
     dirty.value = false
     toast.success('复核结论已保存')
+    await load()
   } catch {
     toast.error('保存失败，请确认两个账号都有观测记录')
   } finally {
@@ -196,7 +196,7 @@ async function save() {
       <div class="grid lg:grid-cols-[1.6fr_1fr] gap-4">
         <section class="bg-white rounded-2xl border border-gray-200 p-4 shadow-xs space-y-3">
           <h2 class="text-base font-bold">
-            {{ levels[data.summary.level] }}
+            {{ data.dismissed ? '⚪ 已排除误报' : levels[data.summary.level] }}
           </h2>
           <p class="text-gray-500">
             规则汇总账号历史。切换快照仅影响下方逐项对照。
@@ -205,7 +205,7 @@ async function save() {
             v-for="rule in data.summary.rules"
             :key="rule.rule_code"
             class="p-3 rounded-xl space-y-1"
-            :class="rule.rule_code.startsWith('R') ? 'bg-rose-50 text-rose-900' : 'bg-orange-50 text-orange-900'"
+            :class="data.dismissed ? 'bg-gray-50 text-gray-600' : rule.rule_code.startsWith('R') ? 'bg-rose-50 text-rose-900' : 'bg-orange-50 text-orange-900'"
           >
             <div class="flex justify-between gap-1 flex-wrap">
               <b>[{{ rule.rule_code }}] {{ rule.label }}</b><span>站内 {{ frequency(rule) }}</span>
@@ -225,6 +225,14 @@ async function save() {
           <h2 class="font-bold text-sm">
             人工复核
           </h2>
+          <div
+            v-if="data.review?.verdict === 'false_positive' && data.pending_review"
+            role="status"
+            class="rounded-xl border border-amber-300 bg-amber-50 p-3 leading-relaxed text-amber-900"
+          >
+            <strong class="block">排除误报后新触发 · 待复核</strong>
+            上次排除误报后检测到新证据。核实后若仍属误报，保留「排除误报」并点击「保存复核结论」，即可将本次证据加入豁免快照。
+          </div>
           <p class="text-gray-500">
             {{ data.review ? '上次复核 · ' + time(data.review.updated_at, { withYear: true, withSeconds: true }) : '尚无复核记录' }}
           </p>

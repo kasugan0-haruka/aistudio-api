@@ -15,7 +15,7 @@ import pytest
 from aistudio_api.api import routes_claim as claim
 from aistudio_api.api.app import app
 from aistudio_api.config import settings
-from aistudio_api.distribution import call_journal, ge_channel, lottery
+from aistudio_api.distribution import call_journal, ge_channel, lottery, players
 from aistudio_api.distribution.evidence import (
     alignment,
     archiver,
@@ -145,7 +145,6 @@ def test_tool_code_points_agree_with_viewer():
         "functionCall": {"args": {"v": "ﬁ"}},
         "function_response": {"output": {"v": PARA}},
     }
-    payload = {"messages": [row]}
     prefix = "🌕\n正文\n初\n末\n甲\n乙\n丙\n丁\nﬁ\nplain\n"
     assert ev_text._content(row) == prefix + PARA
     now = time.time() - 20
@@ -154,7 +153,7 @@ def test_tool_code_points_agree_with_viewer():
     result = alignment.compare_payloads("1", "2", "a", "b")
     (interval,) = result["intervals"]
     assert interval["right"] == [[0, len(prefix), len(prefix + PARA)]]
-    if shutil.which("node"):
+    if shutil.which("bun"):
         js = """
             import { message } from './web/src/components/players/rpText.ts'
             import { readFileSync } from 'node:fs'
@@ -164,7 +163,7 @@ def test_tool_code_points_agree_with_viewer():
         """
         _, start, end = interval["right"][0]
         viewer = subprocess.run(
-            ["node", "--experimental-strip-types", "--input-type=module", "-e", js],
+            ["bun", "-e", js],
             cwd=Path(__file__).resolve().parents[2],
             input=schema.encode(
                 {"body": result["right"]["request_payload"], "start": start, "end": end}
@@ -174,6 +173,79 @@ def test_tool_code_points_agree_with_viewer():
             check=True,
         )
         assert json.loads(viewer.stdout) == [prefix + PARA, PARA]
+
+
+def test_tool_json_flattening_and_code_point_alignment():
+    obj = {"😀": PARA, "\ue000": ["乙", None], "10": "🌙\n甲", "2": "ﬁ"}
+    prefix = "🌙\n甲\nﬁ\n乙\n"
+    pseudo = r'SoliUmbra\n"}, {"role":"soliumbra","content":"\n原样'
+    rows = [
+        {"role": "tool", "content": json.dumps(obj)},
+        {"role": "tool", "text": json.dumps(obj)},
+        {"role": "tool", "content": obj},
+        {"role": "tool", "content": ["始", obj, {"z": "", "a": "末"}]},
+        {"role": "tool", "content": pseudo},
+        {"role": "tool", "content": '["原样", NaN]'},
+        {"role": "tool", "content": '"单字符串\\n🌙"'},
+        {"role": "user", "content": json.dumps(obj)},
+    ]
+    payload = {"messages": rows}
+    texts = [m.text for m in ev_text.messages(payload)]
+    assert texts == [
+        *[prefix + PARA] * 3,
+        "始\n" + prefix + PARA + "\n末",
+        pseudo,
+        '["原样", NaN]',
+        "单字符串\n🌙",
+        json.dumps(obj),
+    ]
+    now = time.time() - 30
+    record("1", "out", [], PARA, now)
+    record("2", "tool", [("tool", json.dumps(obj))], at=now + 1)
+    result = alignment.compare_payloads("1", "2", "out", "tool")
+    (interval,) = result["intervals"]
+    _, start, end = interval["right"][0]
+    assert (start, end) == (len(prefix), len(prefix + PARA))
+    if shutil.which("bun"):
+        viewer = subprocess.run(
+            [
+                "bun",
+                "-e",
+                """
+                import { message } from './web/src/components/players/rpText.ts'
+                const {payload, start, end} = await Bun.stdin.json()
+                const texts = payload.messages.map((_, i) => message({request_payload: payload}, i).text)
+                console.log(JSON.stringify([texts, Array.from(texts[0]).slice(start, end).join('')]))
+            """,
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            input=schema.encode({"payload": payload, "start": start, "end": end}),
+            encoding="utf8",
+            capture_output=True,
+            check=True,
+        )
+        assert json.loads(viewer.stdout) == [texts, PARA]
+
+
+def test_tool_preset_and_pseudo_json_escapes_are_not_novel():
+    now = time.time() - 20
+    preset = passage(32) + "\n" + passage(32, 100)
+    tail = passage(30, 200) + '\r\n\t"/\\甲𐐀' + passage(32, 300)
+    # The raw input is deliberately invalid JSON. All escaped characters,
+    # including the supplementary letter, are inside the only output gram.
+    wrapped = r'SoliUmbra\n"}, {"role":"soliumbra","content":"\n' + (
+        passage(30, 200) + r"\r\n\t\"\/\\\u7532\uD801\uDC00" + passage(32, 300)
+    )
+    record("1", "valid", [("tool", schema.encode({"preset": preset}))], preset, now)
+    record("1", "pseudo", [("tool", wrapped)], tail, now + 1)
+    record("1", "literal", [("user", wrapped)], wrapped, now + 2)
+    record("2", "receiver", [("assistant", preset), ("assistant", tail)], at=now + 3)
+    assert not codes()
+    with schema.read_only() as c:
+        assert not c.execute("SELECT 1 FROM ev_atom WHERE kind IN (210,211)").fetchone()
+        rows = c.execute("SELECT meta_json FROM rp_payload").fetchall()
+        assert len(rows) == 4
+        assert all(not json.loads(r[0])["_evidence"]["out_anchors"] for r in rows)
 
 
 def feed(delivered, frame, stream=True, channel="pg"):
@@ -966,18 +1038,18 @@ def test_expanded_cache_deducted_but_never_archived(monkeypatch):
     from aistudio_api.api import routes_gemini
 
     now = time.time() - 10
-    event = dict(
-        request_id="cached",
-        discord_id="1",
-        started_at=now,
-        finished_at=now + 1,
-        http_status=200,
-        requested_model="gemini",
-        protocol="gemini",
-        channel="pg",
-        stream=True,
-        _out_text=PARA,
-    )
+    event = {
+        "request_id": "cached",
+        "discord_id": "1",
+        "started_at": now,
+        "finished_at": now + 1,
+        "http_status": 200,
+        "requested_model": "gemini",
+        "protocol": "gemini",
+        "channel": "pg",
+        "stream": True,
+        "_out_text": PARA,
+    }
     original = {
         "cachedContent": "cachedContents/abc",
         "contents": [{"parts": [{"text": "继续"}]}],
@@ -1412,7 +1484,9 @@ def test_duplicate_output_witness_and_newest_unique_body():
 
 def test_v2_backfill_relocks_only_real_echo_once(tmp_path):
     shared_banner = "PARADISE_CREATION_PROTOCOL::ON_CONTEXT_CONFIRMED::FREE_LOVE_LOCKED::REALITY_GRAVITY_ATTACHED::CHARACTER_B_READY"
-    record("3", "trimmed_src", [("system", shared_banner)], shared_banner, time.time() - 90)
+    record(
+        "3", "trimmed_src", [("system", shared_banner)], shared_banner, time.time() - 90
+    )
     record("4", "stranger_b", [("system", shared_banner)], "ok", time.time() - 80)
     assert archiver.flush()
     echo_pair()
@@ -1463,6 +1537,89 @@ def test_v2_backfill_relocks_only_real_echo_once(tmp_path):
         assert pins == state()
         assert not c.execute("SELECT 1 FROM ev_posting WHERE hits<>1").fetchone()
     assert codes() == {"R3"}
+
+
+def test_v4_rebuild_inherits_reviews_and_keeps_rolled_outputs(tmp_path):
+    echo_pair()
+    now = time.time() - 100
+    record("3", "verified", [("assistant", PARA)], at=now)
+    preset = passage(32, 1800) + "\n" + passage(32, 2000)
+    # Simulate an old false anchor by attaching the original JSON-wrapped
+    # input only after indexing the delivered output.
+    record("4", "preset", [], preset, now + 1)
+    record("5", "copy", [("assistant", preset)], at=now + 2)
+    assert archiver.flush()
+    assert query.compare("4", "5")["summary"]["rules"]
+    payload = {
+        "messages": [{"role": "tool", "content": schema.encode({"preset": preset})}]
+    }
+    with db.connect() as c, c:
+
+        def evidence(request):
+            raw = c.execute(
+                "SELECT meta_json FROM rp_payload WHERE request_id=?", (request,)
+            ).fetchone()[0]
+            return json.loads(raw)["_evidence"]
+
+        def pins():
+            return [
+                tuple(r)
+                for r in c.execute(
+                    "SELECT pin_id,request_b,released_at FROM ev_pin ORDER BY pin_id"
+                )
+            ]
+
+        old = evidence("source")["out_anchors"]
+        assert old and evidence("preset")["out_anchors"] and evidence("copy")["in_hits"]
+        c.execute("UPDATE rp_payload SET body_z=NULL WHERE request_id='source'")
+        c.execute(
+            "UPDATE rp_payload SET body_z=? WHERE request_id='preset'",
+            (zlib.compress(schema.encode(payload).encode()),),
+        )
+        c.execute("DELETE FROM admin_settings WHERE name='ev_import_v4'")
+        c.execute("ALTER TABLE ev_review DROP COLUMN dismissed_json")
+        ids = dict(c.execute("SELECT account_uid,subject_id FROM ev_subject"))
+        c.executemany(
+            "INSERT INTO ev_review VALUES(?,?,?,?,?)",
+            [
+                (ids["1"], ids["2"], "false_positive", "old", now),
+                (ids["1"], ids["3"], "confirmed_alt", "verified", now),
+            ],
+        )
+        original_pins = pins()
+        assert len(original_pins) == 3
+        schema.migrate(c, tmp_path)
+        assert (
+            c.execute(
+                "SELECT value FROM admin_settings WHERE name='ev_import_v4'"
+            ).fetchone()[0]
+            == "1"
+        )
+        assert evidence("source")["out_anchors"] == old
+        assert evidence("resume")["in_hits"]
+        assert not evidence("preset")["out_anchors"] and not evidence("copy")["in_hits"]
+        assert not c.execute(
+            "SELECT 1 FROM ev_atom WHERE kind IN (210,211) AND digest=?",
+            (schema.digest(preset.replace("\n", "")),),
+        ).fetchone()
+        assert not c.execute(
+            "SELECT 1 FROM ev_posting WHERE witness_request_id IN ('preset','copy')"
+        ).fetchone()
+        inherited = dict(c.execute("SELECT verdict,dismissed_json FROM ev_review"))
+        assert json.loads(inherited["false_positive"]) == sorted(
+            {"rule:R3", *(f"echo:{h}" for h, *_ in old)}
+        )
+        assert inherited["confirmed_alt"] == "[]"
+        after = pins()
+        assert [r for r in after if r[2] is None] == [
+            r for r in original_pins if r[1] == "verified"
+        ]
+        changes = c.total_changes
+        schema.migrate(c, tmp_path)
+        assert pins() == after and c.total_changes == changes
+        assert not c.execute("PRAGMA foreign_key_check").fetchall()
+    assert query.compare("1", "2")["dismissed"]
+    assert not query.compare("4", "5")["summary"]["rules"]
 
 
 def test_fixed_red_slots_cannot_be_evicted_and_orange_upgrades():
@@ -1544,9 +1701,201 @@ def test_gateway_deduplication_and_review_cache():
     assert query.summaries("")[0]["1"]["pending_review_count"] == 1
     entries: list[dict] = [{"discord_id": i} for i in ("1", "2")]
     query.pool_peers(entries)
-    assert entries[0]["pool_evidence_peers"][0]["review"]["verdict"] == "false_positive"
-
-    assert query.summaries("")[0]["1"]["strong_peer_count"] == 2
+    (peer,) = entries[0]["pool_evidence_peers"]
+    assert peer["review"]["verdict"] == "false_positive"
+    assert peer["dismissed"] and not peer["pending_review"]
+    assert "dismissed_json" not in peer["review"]
+    assert query.summaries("")[0]["1"]["strong_peer_count"] == 1
+    now = time.time()
     for uid in ("1", "2"):
-        snapshots.submit(uid, {"cookie_did": "signed"}, at=time.time() + int(uid))
-    assert query.summaries("")[0]["1"]["pending_review_count"] == 2
+        snapshots.submit(uid, {"cookie_did": "signed"}, at=now + int(uid))
+    assert query.summaries("")[0]["1"]["pending_review_count"] == 1
+    assert (
+        query.subject_detail("1")["evidence_summary"]["shared_gateway_peer_count"] == 3
+    )
+    for uid in ("1", "2"):
+        snapshots.submit(uid, {"storage_did": "new"}, at=now + 3)
+        snapshots.submit(uid, {"cookie_did": "signed"}, at=now + 4)
+    summary = query.summaries("")[0]["1"]
+    assert summary["pending_review_count"] == summary["strong_peer_count"] == 2
+    query.pool_peers(entries)
+    (peer,) = entries[0]["pool_evidence_peers"]
+    assert peer["pending_review"] and not peer["dismissed"]
+    assert peer["rules"][0]["field"] == "storage_did"
+
+
+def dismissed_tokens():
+    with schema.read_only() as c:
+        raw = c.execute("SELECT dismissed_json FROM ev_review").fetchone()[0]
+        return json.loads(raw)
+
+
+def assert_dismissed(level):
+    comparison = query.compare("2", "1")
+    assert comparison["dismissed"] and not comparison["pending_review"]
+    assert comparison["summary"]["level"] == level
+    assert "dismissed_json" not in comparison["review"]
+    summaries = query.summaries("")[0]
+    for uid in ("1", "2"):
+        detail = query.subject_detail(uid)
+        groups = detail["evidence_peers"]
+        assert not groups["strong"] and not groups["suspected"]
+        (peer,) = groups["dismissed"]
+        assert (
+            peer["level"] == level and peer["dismissed"] and not peer["pending_review"]
+        )
+        summary = detail["evidence_summary"]
+        assert summaries[uid] == summary
+        assert summary["strong_peer_count"] == summary["suspected_peer_count"] == 0
+        assert summary["pending_review_count"] == 0 and not summary["top_reasons"]
+        assert summary["dismissed_peer_count"] == 1
+        assert not any(slot["pins"] for slot in detail["rp_slots"])
+    with schema.read_only() as c:
+        assert not c.execute(
+            "SELECT 1 FROM ev_pin WHERE released_at IS NULL"
+        ).fetchone()
+
+
+def assert_retriggered(level, requests=None):
+    comparison = query.compare("1", "2")
+    assert comparison["pending_review"] and not comparison["dismissed"]
+    assert comparison["review"]["verdict"] == "false_positive"
+    summaries = query.summaries("")[0]
+    for uid in ("1", "2"):
+        detail = query.subject_detail(uid)
+        assert not detail["evidence_peers"]["dismissed"]
+        (peer,) = detail["evidence_peers"][level]
+        assert not peer["dismissed"] and peer["pending_review"]
+        assert summaries[uid][level + "_peer_count"] == 1
+        assert summaries[uid]["pending_review_count"] == 1
+        if requests:
+            assert comparison["recommendations"][0] == requests
+            (pinned,) = [
+                slot["request_id"] for slot in detail["rp_slots"] if slot["pins"]
+            ]
+            assert pinned == requests[uid]
+
+
+def test_echo_dismissal_new_block_then_old_replay_and_rule_upgrade():
+    now = time.time() - 10
+    output = passage()
+    anchors = list(ev_text.winnow(output))
+    first, last = anchors[0][0], anchors[-1][0]
+    one, two = output[first : first + 64], output[last : last + 64]
+    record("1", "source", [], output, now)
+    record("2", "first", [("tool", one)], at=now + 1)
+    assert codes() == {"M3"}
+    assert query.subject_detail("2")["rp_slots"][0]["pins"]
+    query.review("2", "1", "false_positive", "old preset")
+    assert_dismissed("suspected")
+    record("2", "repeat", [("tool", one)], at=now + 20)
+    assert_dismissed("suspected")
+    record("2", "new", [("tool", two)], at=now + 25)
+    record("2", "repeat-again", [("tool", one)], at=now + 30)
+    assert_retriggered("suspected", {"1": "source", "2": "new"})
+    assert query.compare("2", "1")["summary"]["rules"][0]["blocks"] == [
+        anchors[-1][1].hex()
+    ]
+    query.review("1", "2", "false_positive", "both presets")
+    assert_dismissed("suspected")
+    tokens = sorted("echo:" + a[1].hex() for a in (anchors[0], anchors[-1]))
+    assert dismissed_tokens() == tokens
+    # No new digest, but now both blocks occur in the same pair of requests.
+    record("2", "upgrade", [("tool", one), ("tool", two)], at=now + 35)
+    record("2", "repeat-last", [("tool", one)], at=now + 40)
+    assert_retriggered("strong", {"1": "source", "2": "upgrade"})
+    assert codes() == {"R3"}
+    query.review("1", "2", "false_positive", "still a preset")
+    assert dismissed_tokens() == [*tokens, "rule:R3"]
+    assert_dismissed("strong")
+    query.review("1", "2", "shared_context", "verified")
+    assert dismissed_tokens() == []
+    comparison = query.compare("2", "1")
+    assert not comparison["pending_review"] and not comparison["dismissed"]
+    assert any(slot["pins"] for slot in comparison["rp_slots"]["left"])
+
+
+@pytest.mark.parametrize("size", [64, 1000])
+def test_old_strong_echo_does_not_hide_new_evidence_or_pin(size):
+    echo_pair()
+    query.review("1", "2", "false_positive", "")
+    now = time.time() + 10
+    record("2", "old", [("tool", PARA)], at=now)
+    assert_dismissed("strong")
+    fresh = passage(size, 2000)
+    record("1", "fresh", [], fresh, now + 1)
+    record("2", "hit", [("tool", fresh)], at=now + 2)
+    record("2", "old-later", [("tool", PARA)], at=now + 3)
+    assert_retriggered("strong", {"1": "fresh", "2": "hit"})
+    query.review("1", "2", "false_positive", "")
+    assert_dismissed("strong")
+
+
+def test_dismissal_after_identical_replay_keeps_latest_witness():
+    echo_pair()
+    record("2", "replay", [("tool", PARA), ("user", "给我杯水")])
+    query.review("1", "2", "false_positive", "")
+    assert_dismissed("strong")
+    assert query.compare("1", "2")["recommendations"] == [
+        {"1": "source", "2": "replay"}
+    ]
+
+
+def test_beacon_upgrade_and_player_filters():
+    now = time.time()
+    for uid in ("1", "2"):
+        db.upsert_verified_user(discord_id=uid, username=uid, display_name=uid)
+    snapshots.submit("1", {"cookie_did": "same"}, at=now - 31 * schema.DAY)
+    snapshots.submit("2", {"cookie_did": "same"}, at=now)
+    assert codes() == {"M3"}
+    query.review("1", "2", "false_positive", "")
+    assert dismissed_tokens() == ["M3:cookie_did:same"]
+    assert_dismissed("suspected")
+    for key in ("suspected", "strong", "pending_review"):
+        assert players.players("", key, 10, 0)["total"] == 0
+    snapshots.submit("1", {"cookie_did": "same"}, at=now + 10)
+    assert codes() == {"R1"}
+    assert_retriggered("strong")
+    for key in ("strong", "pending_review"):
+        assert players.players("", key, 10, 0)["total"] == 2
+    query.review("1", "2", "false_positive", "")
+    assert dismissed_tokens() == ["M3:cookie_did:same", "R1:cookie_did:same"]
+    assert_dismissed("strong")
+
+
+def test_fixed_ip_desktop_and_combination_snapshots():
+    now = time.time()
+    pc = {**desktop(), **PERSONAL}
+    for uid in ("1", "2"):
+        snapshots.submit(uid, HOME, at=now - 8 * schema.DAY)
+        snapshots.submit(uid, pc, at=now)
+    assert codes() == {"M1", "M2"}
+    query.review("1", "2", "false_positive", "")
+    assert_dismissed("suspected")
+    for uid in ("1", "2"):
+        snapshots.submit(uid, HOME, at=now + 10)
+    assert codes() == {"M1", "M2", "R2"}
+    assert_retriggered("strong")
+    query.review("1", "2", "false_positive", "")
+    assert "R2:M2" in dismissed_tokens()
+    for uid in ("1", "2"):
+        snapshots.submit(uid, {**HOME, **pc}, at=now + 20)
+    assert_dismissed("strong")
+    for uid in ("1", "2"):
+        snapshots.submit(uid, {**pc, "width": 2560}, at=now + 30)
+        snapshots.submit(uid, pc, at=now + 40)
+    assert_retriggered("strong")
+    query.review("1", "2", "false_positive", "")
+    assert len([t for t in dismissed_tokens() if t.startswith("M2:")]) == 2
+    for uid in ("1", "2"):
+        snapshots.submit(
+            uid,
+            {**HOME, "gateway_ip": "223.6.6.6", "cn_direct_ip": "223.6.6.6"},
+            at=now + 50,
+        )
+        snapshots.submit(uid, HOME, at=now + 60)
+    assert_retriggered("strong")
+    hit = next(
+        h for h in query.compare("1", "2")["summary"]["rules"] if h["rule_code"] == "M1"
+    )
+    assert hit["window"] == [now + 50, now + 50]

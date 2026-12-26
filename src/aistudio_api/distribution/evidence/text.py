@@ -39,10 +39,15 @@ def leaves(value: object) -> Iterator[str]:
             yield from leaves(value[key])
 
 
+def _invalid_constant(value: str) -> None:
+    # JSON.parse rejects Python's non-standard NaN and Infinity literals.
+    raise ValueError(value)
+
+
 def _arguments(value: object) -> str:
     if isinstance(value, str):
         try:
-            value = json.loads(value)
+            value = json.loads(value, parse_constant=_invalid_constant)
         except (ValueError, RecursionError):
             return value
     return "\n".join(leaves(value))
@@ -55,7 +60,12 @@ def _content(value: object) -> str:
         return "\n".join(filter(None, map(_content, value)))
     if not isinstance(value, dict) or thought(value):
         return ""
-    parts = [_content(value.get(key)) for key in ("text", "content", "parts")]
+    unpack = _arguments if value.get("role") == "tool" else _content
+    parts = [
+        unpack(value.get("text")),
+        unpack(value.get("content")),
+        _content(value.get("parts")),
+    ]
     calls = value.get("tool_calls")
     for item in calls if isinstance(calls, list) else ():
         if isinstance(item, dict) and not thought(item):

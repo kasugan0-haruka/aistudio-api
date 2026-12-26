@@ -9,6 +9,45 @@ from .schema import DAY
 from .text import ECHO_MATCH, OUTPUT_ANCHOR
 
 
+def _replace_witnesses(
+    c: sqlite3.Connection, sid: int, kind: int, removed: list
+) -> None:
+    """A released pin may be the posting's witness even after a replay."""
+    if not removed:
+        return
+    missing = {
+        digest.hex(): aid
+        for aid, digest in c.execute(
+            """SELECT atom_id,digest FROM ev_posting JOIN ev_atom USING(atom_id)
+            WHERE subject_id=? AND kind=? AND hits>1
+            AND witness_request_id IN (SELECT value FROM json_each(?))""",
+            (sid, kind, json.dumps([r[0] for r in removed])),
+        )
+    }
+    if not missing:
+        return
+    output = kind == OUTPUT_ANCHOR
+    field, order = ("out_z", "ASC") if output else ("body_z", "DESC")
+    for request, meta in c.execute(
+        f"""SELECT request_id,meta_json FROM rp_payload WHERE subject_id=? AND {field} IS NOT NULL
+        ORDER BY created_at {order},rowid {order}""",
+        (sid,),
+    ):
+        evidence = json.loads(meta)["_evidence"]
+        for key, *loc in evidence["out_anchors" if output else "in_hits"]:
+            if (aid := missing.pop(key, None)) is None:
+                continue
+            if output:
+                loc.insert(0, -2)
+            c.execute(
+                """UPDATE ev_posting SET witness_request_id=?,locator_json=?
+                WHERE subject_id=? AND atom_id=?""",
+                (request, json.dumps(loc), sid, aid),
+            )
+            if not missing:
+                return
+
+
 def trim(c: sqlite3.Connection, sid: int, now: float) -> None:
     pinned = {
         r[0]
@@ -28,19 +67,22 @@ def trim(c: sqlite3.Connection, sid: int, now: float) -> None:
         recent.setdefault(key, request)
         if len(recent) == 10:
             break
-    c.execute(
+    bodies = c.execute(
         """UPDATE rp_payload SET body_z=NULL WHERE subject_id=? AND body_z IS NOT NULL
-        AND request_id NOT IN (SELECT value FROM json_each(?))""",
+        AND request_id NOT IN (SELECT value FROM json_each(?)) RETURNING request_id""",
         (sid, json.dumps([*recent.values(), *pinned])),
-    )
+    ).fetchall()
+    _replace_witnesses(c, sid, ECHO_MATCH, bodies)
     cutoff = now - 30 * DAY
-    c.execute(
+    outputs = c.execute(
         """UPDATE rp_payload SET out_z=NULL WHERE subject_id=? AND out_z IS NOT NULL
         AND request_id NOT IN (SELECT value FROM json_each(?))
         AND request_id NOT IN (SELECT request_id FROM rp_payload WHERE subject_id=?
-            AND out_z IS NOT NULL AND created_at>=? ORDER BY created_at DESC,rowid DESC LIMIT 150)""",
+            AND out_z IS NOT NULL AND created_at>=? ORDER BY created_at DESC,rowid DESC LIMIT 150)
+        RETURNING request_id""",
         (sid, json.dumps(list(pinned)), sid, cutoff),
-    )
+    ).fetchall()
+    _replace_witnesses(c, sid, OUTPUT_ANCHOR, outputs)
     c.execute(
         """DELETE FROM ev_posting AS p WHERE subject_id=? AND EXISTS (
         SELECT 1 FROM ev_atom a WHERE a.atom_id=p.atom_id AND
@@ -71,7 +113,12 @@ def trim(c: sqlite3.Connection, sid: int, now: float) -> None:
 
 
 def _reserve(
-    c: sqlite3.Connection, pair: tuple[int, int], proof: dict, now: float
+    c: sqlite3.Connection,
+    pair: tuple[int, int],
+    proof: dict,
+    now: float,
+    *,
+    retriggered: bool = False,
 ) -> set[int]:
     changed: set[int] = set()
     code = proof["rule_code"]
@@ -89,9 +136,12 @@ def _reserve(
         (*pair, now),
     ).fetchone()
     if current:
-        if code.startswith("R") and (
+        upgrade = code.startswith("R") and (
             current["rule_code"].startswith("M")
             or (code == "R3" and current["rule_code"] != "R3")
+        )
+        if upgrade or (
+            retriggered and ids != (current["request_a"], current["request_b"])
         ):
             c.execute(
                 """UPDATE ev_pin SET rule_code=?,request_a=?,request_b=?,proof_json=?,created_at=?,expires_at=?
@@ -138,16 +188,19 @@ def maintain(c: sqlite3.Connection, sid: int) -> None:
 
     now = time.time()
     affected = {sid}
-    index = Index(c, sid, gateways=False)
-    proofs = {}
-    for pair in sorted(index.pairs):
-        if proof := next((h for h in index.evaluate(pair) if h.get("requests")), None):
-            proofs[pair] = proof
-
-    # The one-time import already owns the transaction, including its completion key.
+    # Read reviews and change pins under the same lock. Imports and manual
+    # reviews already own their transaction.
     with nullcontext() if c.in_transaction else c:
         if not c.in_transaction:
             c.execute("BEGIN IMMEDIATE")
+        index = Index(c, sid, gateways=False)
+        proofs = {}
+        for pair in sorted(index.pairs):
+            match = index.evaluate(pair)
+            if match.dismissed:
+                continue
+            if proof := next((h for h in match.hits if h.get("requests")), None):
+                proofs[pair] = proof
         for pin, a, b in c.execute(
             """SELECT pin_id,subject_a,subject_b FROM ev_pin WHERE (subject_a=? OR subject_b=?)
             AND released_at IS NULL AND expires_at>?""",
@@ -160,6 +213,8 @@ def maintain(c: sqlite3.Connection, sid: int) -> None:
                 c.execute("UPDATE ev_pin SET released_at=? WHERE pin_id=?", (now, pin))
                 affected.update(pair)
         for pair, proof in proofs.items():
-            affected.update(_reserve(c, pair, proof, now))
+            affected.update(
+                _reserve(c, pair, proof, now, retriggered=pair in index.dismissals)
+            )
         for subject in affected:
             trim(c, subject, now)

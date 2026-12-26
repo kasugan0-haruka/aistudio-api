@@ -239,10 +239,7 @@ def players(q, filter_by, limit, offset):
     for t in db.list_unified_tokens():
         info = stats[t["player_id"]]
         row = _player(t, groups.get(t["group_id"], groups["default"]), info)
-        summary = summaries.get(
-            t["player_id"],
-            evidence.summary({"strong": [], "suspected": [], "public_overlap": []}),
-        )
+        summary = summaries.get(t["player_id"], evidence.summary())
         row["evidence_summary"] = summary
         last_ip = row["last_ip"] or ""
         footprint_match = info.get("footprint_match") or (

@@ -129,7 +129,9 @@ def _align(
                 {
                     "left": lhs,
                     "right": rhs,
-                    "classification": highlights.get((lhs, rhs), tag),
+                    "classification": highlights.get((lhs, rhs), tag)
+                    if lhs is not None and rhs is not None
+                    else tag,
                 }
             )
         if i < len(a):

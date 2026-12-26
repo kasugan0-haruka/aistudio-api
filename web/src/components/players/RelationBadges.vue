@@ -7,7 +7,7 @@ const privacy = usePrivacyStore()
 
 <template>
   <div
-    v-if="summary"
+    v-if="summary && (summary.strong_peer_count || summary.suspected_peer_count || summary.pending_review_count || summary.shared_gateway_peer_count)"
     class="flex flex-wrap gap-1 text-[11px] font-medium"
     :title="privacy.screenshotMode ? undefined : summary.top_reasons.join(' · ')"
   >

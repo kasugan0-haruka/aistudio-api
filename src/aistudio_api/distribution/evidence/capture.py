@@ -18,10 +18,11 @@ def _strings(raw: str) -> Iterator[str]:
     except (ValueError, RecursionError):
         pass
     # The delivery cap may cut off a value or its closing braces. Skip object keys.
+    decoder = json.JSONDecoder()
     i = 0
     while (start := raw.find('"', i)) >= 0:
         try:
-            value, i = json.decoder.scanstring(raw, start + 1)
+            value, i = decoder.raw_decode(raw, start)
         except ValueError:
             # A trailing backslash or incomplete unicode escape needs clipping too.
             for cut in range(6):
@@ -58,9 +59,8 @@ def _parts(frame: dict) -> Iterator[tuple[int, str, str, object]]:
             fn = call.get("function") or {}
             if not thought(call) and not thought(fn):
                 yield idx, "tool", str(call.get("index", j)), fn.get("arguments")
-        if fn := message.get("function_call"):
-            if not thought(fn):
-                yield idx, "tool", "legacy", fn.get("arguments")
+        if (fn := message.get("function_call")) and not thought(fn):
+            yield idx, "tool", "legacy", fn.get("arguments")
     for n, candidate in enumerate(frame.get("candidates") or []):
         idx = int(candidate.get("index", n))
         content = candidate.get("content") or {}

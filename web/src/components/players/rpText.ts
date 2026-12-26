@@ -23,7 +23,9 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 function thought(value: Record<string, unknown>) {
-  return Boolean(value.thought || value.is_thought || value.isThought)
+  // Empty collections are false in Python.
+  return [value.thought, value.is_thought, value.isThought].some(flag =>
+    Array.isArray(flag) ? flag.length > 0 : record(flag) ? Object.keys(flag).length > 0 : Boolean(flag))
 }
 
 // JS defaults to UTF-16 ordering. Python sorts Unicode code points, even for keys.
@@ -53,7 +55,8 @@ function content(value: unknown): string {
   if (typeof value === 'string') return value
   if (Array.isArray(value)) return value.map(content).filter(Boolean).join('\n')
   if (!record(value) || thought(value)) return ''
-  const parts = [content(value.text), content(value.content), content(value.parts)]
+  const unpack = value.role === 'tool' ? argumentsText : content
+  const parts = [unpack(value.text), unpack(value.content), content(value.parts)]
   if (Array.isArray(value.tool_calls)) {
     for (const item of value.tool_calls) {
       if (!record(item) || thought(item)) continue

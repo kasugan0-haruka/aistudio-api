@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from ..store import distribution_store as db
 from . import archiver, network, rules, schema as s
 from .index import Index
-from .retention import trim
+from .retention import maintain, trim
 
 
 def barrier(*, strict: bool = False) -> None:
@@ -23,32 +23,16 @@ def barrier(*, strict: bool = False) -> None:
 
 
 def _groups() -> dict[str, list[dict]]:
-    return {"strong": [], "suspected": [], "public_overlap": []}
+    return {"strong": [], "suspected": [], "dismissed": [], "public_overlap": []}
 
 
 def peers(index: Index) -> dict[str, dict[str, list[dict]]]:
     result = defaultdict(_groups)
     for pair in sorted(index.pairs | index.shared.keys()):
-        hits = index.evaluate(pair) if pair in index.pairs else []
-        if not hits and not index.shared.get(pair):
+        match = index.evaluate(pair)
+        if not match.hits and not index.shared.get(pair):
             continue
-        group = (
-            "strong"
-            if any(h["rule_code"].startswith("R") for h in hits)
-            else "suspected"
-            if hits
-            else "public_overlap"
-        )
-        review = index.reviews.get(pair)
-        last_hit = max((max(h.get("window") or [0]) for h in hits), default=0)
-        pending = bool(hits) and (
-            not review
-            or not review["verdict"]
-            or (
-                review["verdict"] == "false_positive"
-                and last_hit > review["updated_at"]
-            )
-        )
+        group = "dismissed" if match.dismissed else match.level
         shared = sorted(index.shared.get(pair, ()))
         for owner, other in (pair, pair[::-1]):
             player = index.players[other]
@@ -58,24 +42,28 @@ def peers(index: Index) -> dict[str, dict[str, list[dict]]]:
                     "player_id": player.uid,
                     "display_name": display,
                     "discord_username": username,
-                    "level": group,
-                    "rule_codes": [h["rule_code"] for h in hits],
-                    "rules": hits,
+                    "level": match.level,
+                    "rule_codes": [h["rule_code"] for h in match.hits],
+                    "rules": match.hits,
                     "shared_gateways": shared,
-                    "review": review,
-                    "pending_review": pending,
+                    "review": match.review,
+                    "pending_review": match.pending_review,
+                    "dismissed": match.dismissed,
                 }
             )
     return result
 
 
-def summary(groups: dict) -> dict:
+def summary(groups: dict | None = None) -> dict:
+    if groups is None:
+        groups = _groups()
     matches = groups["strong"] + groups["suspected"]
     return {
         "strong_peer_count": len(groups["strong"]),
         "suspected_peer_count": len(groups["suspected"]),
+        "dismissed_peer_count": len(groups["dismissed"]),
         "shared_gateway_peer_count": sum(
-            bool(p["shared_gateways"]) for p in matches + groups["public_overlap"]
+            bool(p["shared_gateways"]) for group in groups.values() for p in group
         ),
         "top_reasons": list(
             dict.fromkeys(h["label"] for p in matches for h in p["rules"])
@@ -102,7 +90,7 @@ def _summaries(_path: Path, _generation: int) -> dict[str, dict]:
           WHERE o.total>1 AND g.subject_id<>p2.subject_id GROUP BY g.subject_id""",
             (s.KINDS["gateway_ip"],),
         ):
-            result.setdefault(index.players[sid].uid, summary(_groups()))[
+            result.setdefault(index.players[sid].uid, summary())[
                 "shared_gateway_peer_count"
             ] = count
         return result
@@ -148,12 +136,14 @@ def pool_peers(entries: list[dict]) -> None:
                         "display_name",
                         "discord_username",
                         "review",
+                        "pending_review",
+                        "dismissed",
                         "level",
                         "rule_codes",
                         "rules",
                     )
                 }
-                for p in groups["strong"] + groups["suspected"]
+                for p in groups["strong"] + groups["suspected"] + groups["dismissed"]
             ]
 
 
@@ -331,7 +321,7 @@ def compare(
         index = Index(c, selected={left_player_id, right_player_id})
         a, b = _pair(index, left_player_id, right_player_id)
         x, y = _snapshot(a, left_snapshot_id), _snapshot(b, right_snapshot_id)
-        hits = rules.evaluate(a, b, index.facts)
+        match = index.evaluate((a.sid, b.sid))
         groups = []
         for group, names in s.GROUPS.items():
             rows = []
@@ -357,14 +347,7 @@ def compare(
                 )
             groups.append({"group": group, "fields": rows})
         return {
-            "summary": {
-                "level": "strong"
-                if any(h["rule_code"].startswith("R") for h in hits)
-                else "suspected"
-                if hits
-                else "public_overlap",
-                "rules": hits,
-            },
+            "summary": {"level": match.level, "rules": match.hits},
             "groups": groups,
             "left_snapshot_id": x.get("snapshot_id"),
             "right_snapshot_id": y.get("snapshot_id"),
@@ -397,8 +380,10 @@ def compare(
                 ],
             },
             "rp_slots": {"left": slots(c, a.sid), "right": slots(c, b.sid)},
-            "recommendations": [h["requests"] for h in hits if h.get("requests")],
-            "review": index.reviews.get((min(a.sid, b.sid), max(a.sid, b.sid))),
+            "recommendations": [h["requests"] for h in match.hits if h.get("requests")],
+            "review": match.review,
+            "pending_review": match.pending_review,
+            "dismissed": match.dismissed,
         }
 
 
@@ -415,13 +400,30 @@ def review(left_player_id: str, right_player_id: str, verdict: str, note: str) -
         ]
         if len(ids) != 2:
             raise HTTPException(404, "请选择两个已观测的账号")
+        now = time.time()
+        dismissed = "[]"
+        if verdict == "false_positive":
+            index = Index(c, selected={left_player_id, right_player_id})
+            match = index.evaluate((ids[0], ids[1]))
+            dismissed = s.encode(sorted(match.tokens | match.dismissed_tokens))
+            c.execute(
+                """UPDATE ev_pin SET released_at=? WHERE subject_a=? AND subject_b=?
+                AND released_at IS NULL""",
+                (now, *ids),
+            )
+            for sid in ids:
+                trim(c, sid, now)
         result = dict(
             c.execute(
-                """INSERT INTO ev_review VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET
-            verdict=excluded.verdict,note=excluded.note,updated_at=excluded.updated_at RETURNING *""",
-                (*ids, verdict, note, time.time()),
+                """INSERT INTO ev_review(subject_a,subject_b,verdict,note,updated_at,dismissed_json)
+                VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET verdict=excluded.verdict,
+                note=excluded.note,updated_at=excluded.updated_at,dismissed_json=excluded.dismissed_json
+                RETURNING subject_a,subject_b,verdict,note,updated_at""",
+                (*ids, verdict, note, now, dismissed),
             ).fetchone()
         )
+        if verdict != "false_positive":
+            maintain(c, ids[0])
     archiver.write_gen += 1
     return result
 

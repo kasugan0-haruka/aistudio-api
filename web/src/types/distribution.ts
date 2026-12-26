@@ -180,7 +180,7 @@ export interface LotteryDisplaySettings {
 }
 
 export interface LotteryEntry {
-  pool_evidence_peers?: Array<Pick<EvidencePeerItem, 'player_id' | 'rule_codes' | 'rules' | 'display_name' | 'discord_username' | 'review'> & {
+  pool_evidence_peers?: Array<Omit<EvidencePeer, 'shared_gateways' | 'level'> & {
     level: 'strong' | 'suspected'
   }>
   pool_id: string
@@ -760,7 +760,7 @@ interface RelatedAccount {
 
 export interface PlayerDetailResponse {
   evidence_summary: EvidenceSummary
-  evidence_peers: Record<EvidenceLevel, EvidencePeerItem[]>
+  evidence_peers: EvidencePeers
   network_profiles: NetworkProfile[]
   environment_snapshots: Array<SnapshotMeta & { fields: Record<string, unknown>; observed: string[] }>
   rp_slots: RpSlotItem[]
@@ -1001,6 +1001,7 @@ export interface EvidenceRuleHit extends Frequency {
 export interface EvidenceSummary {
   strong_peer_count: number
   suspected_peer_count: number
+  dismissed_peer_count: number
   shared_gateway_peer_count: number
   top_reasons: string[]
   pending_review_count: number
@@ -1014,7 +1015,9 @@ export interface EvidenceReview {
   updated_at: number
 }
 
-export interface EvidencePeerItem {
+export type EvidencePeers = Record<EvidenceLevel | 'dismissed', EvidencePeer[]>
+
+export interface EvidencePeer {
   display_name: string | null
   discord_username: string | null
   player_id: string
@@ -1024,6 +1027,7 @@ export interface EvidencePeerItem {
   shared_gateways: string[]
   review?: EvidenceReview | null
   pending_review: boolean
+  dismissed: boolean
 }
 
 interface Observation {
@@ -1096,6 +1100,8 @@ export interface EvidenceComparison {
   rp_slots: Record<Side, RpSlotItem[]>
   recommendations: Array<Record<string, string>>
   review: EvidenceReview | null
+  pending_review: boolean
+  dismissed: boolean
 }
 
 export interface RpPayload {

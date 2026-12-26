@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import time
@@ -16,6 +17,7 @@ from . import schema as s, text as t
 from .archiver import Write
 
 MAX_BODY = 1536 * 1024
+_ESCAPES = re.compile(r'(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))+')
 
 
 def _body(clean: dict, raw: bytes | None = None) -> bytes:
@@ -69,15 +71,27 @@ def _novel(output: str, rows: list[t.Message], expanded: dict | None) -> list[li
         )
     if not candidates:
         return []
-    for msg in chain(rows, t.messages(expanded or {})):
-        source, _ = t.skeleton(msg.text)
+
+    def subtract(raw: str) -> None:
+        source, _ = t.skeleton(raw)
         for i, rolling in t.grams(source):
             if bucket := candidates.get(rolling):
                 bucket.discard(source[i : i + t.K])
                 if not bucket:
                     del candidates[rolling]
                     if not candidates:
-                        return []
+                        return
+
+    for msg in chain(rows, t.messages(expanded or {})):
+        subtract(msg.text)
+        if candidates and "\\" in msg.text:
+            # Pseudo-JSON may close a string mid-message. Decode one layer only
+            # for subtraction, never for the viewer's code-point offsets.
+            decoded = _ESCAPES.sub(lambda m: json.loads(f'"{m[0]}"'), msg.text)
+            if decoded != msg.text:
+                subtract(decoded)
+        if not candidates:
+            return []
     return [anchor for h, gram, anchor in anchors if gram in candidates.get(h, ())]
 
 
@@ -175,26 +189,81 @@ def _post(
             )
 
 
+def _filter_old_hits(
+    c: sqlite3.Connection, uid: str, old_hits: list[list], started: float
+) -> list[list]:
+    if not old_hits:
+        return []
+    digests = [bytes.fromhex(loc[0]) for loc in old_hits]
+    marks = ",".join("?" for _ in digests)
+    found = {
+        r[0].hex()
+        for r in c.execute(
+            f"""SELECT a.digest FROM ev_atom a WHERE a.kind=? AND a.digest IN ({marks})
+        AND EXISTS (SELECT 1 FROM ev_posting p JOIN ev_subject s USING(subject_id)
+        WHERE p.atom_id=a.atom_id AND s.account_uid<>? AND p.out_first_at<?)""",
+            (t.OUTPUT_ANCHOR, *digests, uid, started),
+        )
+    }
+    return [loc for loc in old_hits if loc[0] in found]
+
+
 def backfill(c: sqlite3.Connection) -> None:
-    for request, sid, uid, now, meta_json, body, out, flags in c.execute(
-        """SELECT request_id,subject_id,account_uid,created_at,meta_json,body_z,out_z,out_flags
+    keys = c.execute(
+        """SELECT request_id,subject_id,account_uid,created_at
         FROM rp_payload p JOIN ev_subject USING(subject_id) ORDER BY created_at,p.rowid"""
-    ):
+    ).fetchall()
+    for request, sid, uid, now in keys:
+        row = c.execute(
+            """SELECT meta_json,body_z,CASE WHEN body_z IS NOT NULL THEN out_z END,
+            out_z IS NOT NULL,out_flags FROM rp_payload WHERE request_id=?""",
+            (request,),
+        ).fetchone()
+        if row is None:
+            continue
+        meta_json, body, out, has_out, flags = row
         meta = json.loads(meta_json)
         old = meta.get("_evidence", {})
         started = old.get("started", meta.get("captured_at", now))
         ok = old.get(
             "ok", (meta.get("http_status") or 200) < 400 and not meta.get("deny_reason")
         )
-        rows = t.messages(json.loads(zlib.decompress(body))) if body else []
-        # Without the original input body we cannot prove an output 64-gram is novel.
-        output = zlib.decompress(out).decode() if (out and body) else ""
-        ev = _evidence(c, uid, started, ok, rows, output, flags)
-        meta["_evidence"] = ev
-        c.execute(
-            "UPDATE rp_payload SET meta_json=? WHERE request_id=?",
-            (s.encode(meta), request),
-        )
+        if body is None:
+            # The input rolled out. Only the original novelty check is available.
+            ev = {
+                "started": started,
+                "ok": ok,
+                "out_anchors": old.get("out_anchors", []) if has_out else [],
+                "in_hits": [],
+            }
+        else:
+            raw_body = zlib.decompress(body).decode()
+            has_prior = "out_anchors" in old and "in_hits" in old
+            unchanged_msgs = (
+                has_prior
+                and '"tool"' not in raw_body
+                and "NaN" not in raw_body
+                and "Infinity" not in raw_body
+            )
+            if unchanged_msgs and (not old["out_anchors"] or "\\\\" not in raw_body):
+                ev = {
+                    "started": started,
+                    "ok": ok,
+                    "out_anchors": old["out_anchors"]
+                    if has_out and ok and not flags & 2
+                    else [],
+                    "in_hits": _filter_old_hits(c, uid, old["in_hits"], started),
+                }
+            else:
+                rows = t.messages(json.loads(raw_body))
+                output = zlib.decompress(out).decode() if out is not None else ""
+                ev = _evidence(c, uid, started, ok, rows, output, flags)
+        if ev != old:
+            meta["_evidence"] = ev
+            c.execute(
+                "UPDATE rp_payload SET meta_json=? WHERE request_id=?",
+                (s.encode(meta), request),
+            )
         _post(c, sid, request, now, ev)
 
 
