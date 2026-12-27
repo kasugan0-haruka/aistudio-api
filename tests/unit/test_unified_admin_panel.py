@@ -1396,3 +1396,67 @@ async def test_public_pool_admin_and_capacity(panel, monkeypatch):
         assert carbon["liabilities"]["outstanding_total"] == 5
         cleared = await client.post(url + "/clear", json={"model": CARBON})
         assert cleared.json()["models"][0]["remaining"] == 0
+
+
+def test_equivalent_api_pricing_valuation(monkeypatch):
+    from aistudio_api.distribution import pricing
+
+    monkeypatch.setattr(
+        db,
+        "external_upstreams",
+        {"donor_4c": [{"model_id": "donor_4c", "target_model": CARBON}]},
+    )
+    rows = [
+        # Carbon > 200k long input (250k prompt, 50k cached -> 200k * $4 + 50k * $0.5 = $0.825)
+        # + output (8k comp + 2k reasoning = 10k * $12 = $0.12) => $0.945
+        {
+            "status": "ok",
+            "channel": "pg",
+            "base_model": CARBON,
+            "prompt_tokens": 250_000,
+            "cached_tokens": 50_000,
+            "completion_tokens": 8_000,
+            "reasoning_tokens": 2_000,
+            "total_tokens": 260_000,
+        },
+        # GE Hydrogen (pro tier <= 200k: 100k * $1.25 + 10k * $10 = $0.125 + $0.10 = $0.225)
+        {
+            "status": "ok",
+            "channel": "ge",
+            "base_model": "ge/gemini-4-hydrogen",
+            "prompt_tokens": 100_000,
+            "cached_tokens": 0,
+            "completion_tokens": 10_000,
+            "reasoning_tokens": 0,
+            "total_tokens": 110_000,
+        },
+        # External donor mapped to Carbon via target_model (50k * $2 + 5k * $12 = $0.10 + $0.06 = $0.16)
+        {
+            "status": "ok",
+            "channel": "ext",
+            "base_model": "donor_4c",
+            "prompt_tokens": 50_000,
+            "cached_tokens": 0,
+            "completion_tokens": 5_000,
+            "reasoning_tokens": 0,
+            "total_tokens": 55_000,
+        },
+        # Failed call should not be billed as delivered equivalent API value
+        {
+            "status": "error",
+            "channel": "ge",
+            "base_model": "ge/gemini-4-argon",
+            "prompt_tokens": 80_000,
+            "cached_tokens": 0,
+            "completion_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 80_000,
+        },
+    ]
+    summary = pricing.summarize_window_costs(rows, overrides={})
+    assert summary["pg_cost_usd"] == pytest.approx(0.945)
+    assert summary["ge_cost_usd"] == pytest.approx(0.225)
+    assert summary["ext_cost_usd"] == pytest.approx(0.16)
+    assert summary["equivalent_cost_usd"] == pytest.approx(1.33)
+    assert pricing.model_rates("chaos_mio的4c", {}) == (2.0, 4.0, 0.5, 12.0)
+    assert pricing.model_rates("gemini-4-neon", {}) == (0.30, 0.30, 0.075, 2.50)

@@ -816,6 +816,10 @@ export interface OverviewKpis {
   active_players: number
   charged_quota_total: number
   free_fault_total: number
+  equivalent_cost_usd?: number
+  pg_cost_usd?: number
+  ge_cost_usd?: number
+  ext_cost_usd?: number
   inflight_total: number
   pg_requests: number
   ge_requests: number

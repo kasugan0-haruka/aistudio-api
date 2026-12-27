@@ -101,6 +101,36 @@ const successRateColor = computed<'green' | 'amber' | 'red' | 'default'>(() => {
   return 'red'
 })
 
+function formatUsd(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return '$0.00'
+  if (val < 0.0001) return '<$0.0001'
+  if (val < 1) return `$${val.toFixed(4)}`
+  return `$${val.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`
+}
+
+const equivalentCostText = computed(() =>
+  formatUsd(kpis.value?.equivalent_cost_usd ?? 0)
+)
+
+const equivalentCostSubText = computed(() => {
+  const charged = (kpis.value?.charged_quota_total ?? 0).toLocaleString()
+  return `实扣 ${charged} 次`
+})
+
+const equivalentCostTooltip = computed(() => {
+  const k = kpis.value
+  if (!k) return '按官方 API 输入 / >200K 长上下文 / 缓存命中 / 输出（含思考）分档折算'
+  const pg = formatUsd(k.pg_cost_usd ?? 0)
+  const ge = formatUsd(k.ge_cost_usd ?? 0)
+  const ext = formatUsd(k.ext_cost_usd ?? 0)
+  const ok = k.success_requests || 0
+  const avg = ok > 0 ? formatUsd((k.equivalent_cost_usd ?? 0) / ok) : '$0.00'
+  return `PG ${pg} · GE ${ge} · 外部 ${ext} ｜ 均 ${avg}/成功次 · 实扣 ${(k.charged_quota_total ?? 0).toLocaleString()} 次 · 免扣 ${k.free_fault_total ?? 0} 次`
+})
+
 // 每小时柱状图归一化高度
 const maxHourlyTotal = computed(() => {
   const list = overview.value?.hourly_series || []
@@ -218,9 +248,10 @@ function openPlayerInspect(playerId: string | null | undefined) {
       </StatCard>
 
       <StatCard
-        label="玩家实扣额度"
-        :value="(kpis?.charged_quota_total ?? 0).toLocaleString()"
-        :sub-value="`免扣 ${kpis?.free_fault_total ?? 0} 次`"
+        label="等价 API 价值"
+        :value="equivalentCostText"
+        :sub-value="equivalentCostSubText"
+        :title="equivalentCostTooltip"
         color="amber"
       >
         <template #icon>

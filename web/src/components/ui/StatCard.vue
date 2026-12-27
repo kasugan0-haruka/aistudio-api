@@ -20,7 +20,7 @@ withDefaults(defineProps<Props>(), {
         <slot name="icon" />
       </span>
     </div>
-    <div class="flex items-baseline gap-2">
+    <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
       <div
         class="text-2xl font-bold tracking-tight tabular-nums truncate max-w-full"
         :class="{

@@ -16,6 +16,7 @@ from aistudio_api.distribution import (
     enforcer,
     issuance,
     players,
+    pricing,
 )
 from aistudio_api.distribution.store import distribution_store as db
 
@@ -343,6 +344,7 @@ def overview(window: Window = "quota_day", state=Depends(get_runtime_state)):
         f"PG {len(online_accounts)}/{len(all_accounts)} 号在线 · "
         f"{carbon_note} · GE 今日剩余 {ge['remaining_today']}/{ge['quota_daily']} 次"
     )
+    cost_summary = pricing.summarize_window_costs(rows)
     kpis = {
         "total_requests": count,
         "success_requests": count - errors,
@@ -351,6 +353,7 @@ def overview(window: Window = "quota_day", state=Depends(get_runtime_state)):
         "active_players": len(groups),
         "charged_quota_total": sum(-r["settlement_delta"] for r in rows),
         "free_fault_total": sum(r["settlement_status"] == "free_fault" for r in rows),
+        **cost_summary,
         "inflight_total": snap["inflight_total"],
         "pg_requests": sum(r["channel"] == "pg" for r in rows),
         "ge_requests": sum(r["channel"] == "ge" for r in rows),
