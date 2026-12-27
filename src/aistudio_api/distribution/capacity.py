@@ -74,6 +74,7 @@ class Preview(issuance.Reward):
     ttl_hours: issuance.OptionalTtlHours = 24
     draw_at: issuance.OptionalTimestamp = None
     exclude_pool_id: str | None = None
+    exclude_public_group_id: str | None = None
 
 
 def settings_update(params):
@@ -357,7 +358,6 @@ def supply(accounts, samples):
 
 
 def _obligations(now, exclude):
-    yield from public_pool.obligations(now)
     groups = {g["id"]: g for g in db.list_groups()}
     for token in db.list_unified_tokens():
         group = groups.get(token["group_id"], {})
@@ -375,11 +375,21 @@ def _obligations(now, exclude):
         for g in token.get("active_grants", []):
             if not g["is_exhausted"]:
                 yield "granted_unspent", g, 1
-    for pool in lottery.list_pools(include_entries_summary=False, tick=False):
+    for pool in lottery.list_pools(
+        include_entries_summary=False, tick=False, now_ts=now
+    ):
         if pool["id"] != exclude and pool["remaining_slots"]:
+            start = (
+                pool["draw_at"]
+                if pool["mode"] == "scheduled"
+                else max(now, pool["signup_start_at"] or 0)
+            )
+            if start < now:
+                continue
             yield (
                 "pending_lottery",
                 {
+                    "effective_start": start,
                     "allowed_models": pool["allowed_models"],
                     "quota_requests": pool["reward_total_requests"],
                     "model_quotas": pool["reward_model_quotas"],
@@ -403,18 +413,25 @@ def _is_multi_family_grant(reward) -> bool:
     return False
 
 
-def liabilities(model, rows, rewards):
+def liabilities(model, rows, rewards, reset=math.inf, next_reset=math.inf):
+    pending = 0
     amounts = {
         "granted_unspent": 0,
         "permanent_unspent": 0,
         "public_pool_unspent": 0,
         "shared_max_exposure": 0,
         "pending_lottery": 0,
+        "pending_schedule": 0,
         "pending_redeem": 0,
     }
     for kind, r, n in rewards:
         amount = issuance.exposure(r, model) * n
         if not amount:
+            continue
+        start = r.get("effective_start", 0)
+        if start >= reset:
+            if start < next_reset:
+                pending += amount
             continue
         if (
             kind in ("permanent_unspent", "granted_unspent")
@@ -429,6 +446,7 @@ def liabilities(model, rows, rewards):
     return dict(
         **amounts,
         outstanding_total=total,
+        next_window_pending=pending,
         player_consumed_today=consumed,
         redemption_rate=rate,
         expected_pressure_today=math.ceil(total * rate),
@@ -488,6 +506,10 @@ def _external_supply(slots, samples):
 
 
 def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
+    return _snapshot(state, k503, reserve_ratio, exclude)[0]
+
+
+def _snapshot(state, k503=None, reserve_ratio=None, exclude=None, preview_req=None):
     now = time.time()
     start = journal.window_start("quota_day", now)
     date, reset = quota_window(now)
@@ -507,8 +529,18 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
         reserve_ratio = params.reserve_ratio
     events = journal.window_events("quota_day", now)
     stats = account_stats(state)
-    rewards = list(_obligations(now, exclude))
+    stock, groups = public_pool.capacity_plan(
+        now, preview_req.exclude_public_group_id if preview_req else None
+    )
+    rewards = stock + list(_obligations(now, exclude))
+    commitments = rewards + list(public_pool.scheduled_obligations(groups, stock, now))
     ge = ge_state([r for r in events if r["channel"] == "ge"], now)
+    ge_reset = ge["next_reset_at"]
+    windows = {
+        "pg": (reset, quota_window(reset + 1)[1]),
+        "ge": (ge_reset, journal.ge_quota_window(ge_reset + 1)[1]),
+        "ext": (math.inf, math.inf),
+    }
     models = []
     attention = set()
     external = {}
@@ -516,10 +548,14 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
         external.setdefault(slot["model_id"], []).append(slot)
     shared_models = {
         r["allowed_models"][0]
-        for kind, r, _ in rewards
-        if kind == "public_pool_unspent"
+        for kind, r, _ in commitments
+        if kind in ("public_pool_unspent", "pending_schedule")
         and not r["allowed_models"][0].startswith("ge/")
     }
+    if preview_req and preview_req.method == "public_pool_topup":
+        shared_models.update(
+            m for m in preview_req.model_quotas if not m.startswith("ge/")
+        )
     for model in (
         *MODELS,
         *sorted(shared_models.difference(MODELS, external)),
@@ -576,7 +612,7 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
             if not accounts and model not in shared_models:
                 continue
             s = supply(accounts, samples)
-        debt = liabilities(model, rows, rewards)
+        debt = liabilities(model, rows, commitments, *windows[channel])
         evaluation = evaluate(
             s["effective_remaining"],
             reserve_ratio,
@@ -599,7 +635,7 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
         sum(r.get("inflight", 0) for r in stats.values()),
     )
     ext = external_channel.ext_inflight_count()
-    return {
+    snap = {
         "as_of": now,
         "k503": k503,
         "reserve_ratio": reserve_ratio,
@@ -618,6 +654,7 @@ def snapshot(state, k503=None, reserve_ratio=None, exclude=None):
         "attention_accounts_count": len(attention),
         "models": models,
     }
+    return snap, rewards, groups, windows
 
 
 def calibrate(state, req):
@@ -670,8 +707,37 @@ def calibrate(state, req):
     return {"ok": True}
 
 
+def _future_rewards(rewards, groups, start, end):
+    for kind, r, n in rewards:
+        if kind == "pending_lottery":
+            if start <= r["effective_start"] < end:
+                yield kind, r, n
+        elif r.get("expires_at") is None or r["expires_at"] > start:
+            yield kind, r, n
+    yield from public_pool.scheduled_obligations(groups, rewards, start, end)
+
+
+def _full_capacity(model):
+    supply = model["supply"]
+    if model["channel"] == "ge":
+        return supply["request_limit_total"], 0
+    p75 = supply["p75_tokens_per_call"]
+    calls = [
+        min(a["req_limit"], a["tok_limit"] // p75)
+        if p75 and a["tok_limit"]
+        else a["req_limit"]
+        for a in model["accounts"]
+        if a["status"] in ("healthy", "locked", "cooldown")
+    ]
+    return sum(calls), sum(calls) // max(1, len(calls))
+
+
 def preview(state, req):
-    snap = snapshot(state, exclude=req.exclude_pool_id)
+    snap, rewards, groups, windows = _snapshot(
+        state,
+        exclude=req.exclude_pool_id,
+        preview_req=req,
+    )
     reset = snap["pg_reset"]
     start = max(snap["as_of"], req.draw_at or 0)
     end = (
@@ -684,20 +750,44 @@ def preview(state, req):
     if end <= start:
         raise HTTPException(400, "到期时间必须晚于发放时间")
     fractions = {}
+    future = {}
     notes = []
     targets = []
     warnings = []
-    reward = req.model_dump()
+    requested = reward = req.model_dump()
+    # The group editor sends target levels. Only unfilled slots add new liability.
+    topup = req.method == "public_pool_topup"
+    if topup:
+        remaining = public_pool.remaining_at(rewards, start)
+        reward = dict(
+            requested,
+            model_quotas={
+                model: max(0, target - remaining[model])
+                for model, target in req.model_quotas.items()
+            },
+        )
     for m in snap["models"]:
         per = issuance.exposure(reward, m["model"])
-        if not per:
+        if not per and not (topup and issuance.exposure(requested, m["model"])):
             continue
         channel = m["channel"]
         if channel == "ext":
             fractions[channel] = 1
         elif channel not in fractions:
-            boundary = snap["ge_status"] if channel == "ge" else reset
-            fraction = min(1, max(0, boundary["next_reset_at"] - start) / (end - start))
+            boundary, following = windows[channel]
+            if start >= boundary:
+                p0, p1 = boundary, following
+                if start >= following:
+                    if channel == "ge":
+                        p0, p1 = journal.ge_quota_window(start)
+                    else:
+                        p0, p1 = (
+                            journal.window_start("quota_day", start),
+                            quota_window(start)[1],
+                        )
+                future[channel] = list(_future_rewards(rewards, groups, p0, p1))
+                boundary = p1
+            fraction = min(1, max(0, boundary - start) / (end - start))
             fractions[channel] = fraction
             if fraction < 1:
                 title = (
@@ -706,18 +796,24 @@ def preview(state, req):
                     else f"PG {reset['hour']:02d}:{reset['minute']:02d}"
                 )
                 notes.append(
-                    f"距离 {title} 重置约 {boundary['seconds_remaining'] / 3600:.1f} 小时，约 {fraction:.0%} 落在当前周期，{1 - fraction:.0%} 结转"
+                    f"生效后约 {(boundary - start) / 3600:.1f} 小时到 {title} 重置，约 {fraction:.0%} 落在生效周期，{1 - fraction:.0%} 结转"
                 )
         fraction = fractions[channel]
         s, d = m["supply"], m["liabilities"]
-        existing = d["outstanding_total"]
+        if channel in future:
+            cap, average = _full_capacity(m)
+            existing = sum(
+                issuance.exposure(r, m["model"]) * n for _, r, n in future[channel]
+            )
+        else:
+            cap, average = s["effective_remaining"], s["single_account_avg_effective"]
+            existing = d["outstanding_total"]
         new = req.recipient_count * per
         total = existing + new
         expected = math.ceil((existing + new * fraction) * d["redemption_rate"])
-        cap = s["effective_remaining"]
         ev = evaluate(cap, snap["reserve_ratio"], total, expected)
         margin = ev["safe_capacity"] - total
-        count = max(0, ev["safe_capacity"] - existing) // per
+        count = max(0, ev["safe_capacity"] - existing) // per if per else 0
         if margin < 0:
             warnings.append(f"{m['display_name']} 超出安全容量 {-margin} 次")
         targets.append(
@@ -736,7 +832,7 @@ def preview(state, req):
                 "after_safe_to_issue": margin,
                 "max_safe_recipients": count,
                 "additional_safe_recipients": max(0, count - req.recipient_count),
-                "n_minus_1_account_margin": margin - s["single_account_avg_effective"]
+                "n_minus_1_account_margin": margin - average
                 if m["channel"] == "pg"
                 else margin,
                 "verdict": ev["verdict"],
@@ -751,6 +847,12 @@ def preview(state, req):
         warning = "有效期不足一小时且超出安全容量，可能集中排队"
     return {
         "projected_issuance": req.recipient_count * issuance.remaining(reward),
+        "evaluates_next_period": bool(future),
+        "period_note": (
+            f"{'、'.join(c.upper() for c in future)} 生效时间在重置后，已按新配额日满血算力和该周期承诺独立预演，不占用今日剩余额度。"
+            if future
+            else None
+        ),
         "crosses_reset": bool(notes),
         "today_window_fraction": min(fractions.values(), default=1),
         "cross_reset_note": "。".join(notes) or None,

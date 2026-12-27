@@ -23,8 +23,10 @@ from aistudio_api.distribution import (
     diagnostics,
     enforcer,
     ge_channel,
+    issuance,
     lottery,
     players,
+    public_pool,
 )
 from aistudio_api.distribution.store import distribution_store as db
 from aistudio_api.infrastructure.config import resolve_tier_quota_limits
@@ -705,6 +707,8 @@ async def test_ge_ledger_history_and_fault_compensation(panel, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_ge_admin_cache_and_pending_obligations(panel, monkeypatch):
+    now = journal.ge_quota_window(time.time())[0] + 3600
+    monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setenv("AISTUDIO_GE_BASE_URL", "http://ge.local.test")
     monkeypatch.setenv("AISTUDIO_GE_ADMIN_KEY", "mock-admin")
     monkeypatch.setattr(capacity, "_ge_cache", (None, 0, None))
@@ -1396,6 +1400,251 @@ async def test_public_pool_admin_and_capacity(panel, monkeypatch):
         assert carbon["liabilities"]["outstanding_total"] == 5
         cleared = await client.post(url + "/clear", json={"model": CARBON})
         assert cleared.json()["models"][0]["remaining"] == 0
+
+
+async def test_pool_group_actions_and_conflicts(panel, monkeypatch):
+    now = lottery.quota_day_end(time.time()) - 1800
+    monkeypatch.setattr(time, "time", lambda: now)
+    url = API + "/public-pool"
+    neon = "gemini-4-neon"
+    group = {
+        "name": "4C / 4N",
+        "models": [CARBON, neon],
+        "daily_amount": 12,
+        "model_amounts": {neon: 5},
+        "auto_drop_enabled": True,
+    }
+    async with panel as client:
+        conflict = await client.put(
+            url,
+            json={"groups": [group, {"name": "重复", "models": [CARBON + "-流式"]}]},
+        )
+        assert conflict.status_code == 400 and "不能同时属于" in conflict.text
+        for bad in [
+            {"drop_time_bjt": "24:00"},
+            {"drop_time_bjt": "8:01"},
+            {"id": "a/b"},
+            {"model_amounts": {"other": 3}},
+        ]:
+            assert (
+                await client.put(url, json={"groups": [{**group, **bad}]})
+            ).status_code == 400
+        data = (await client.put(url, json={"groups": [group]})).json()
+        saved = data["groups"][0]
+        assert saved["drop_time_bjt"] == "16:01" and not saved["last_drop_date"]
+        group_url = url + "/groups/" + saved["id"]
+        assert (await client.post(url + "/groups/missing/topup")).status_code == 404
+        for model, n in [(CARBON, 4), (neon, 7), ("other", 2)]:
+            assert (
+                await client.post(url + "/add", json={"model": model, "amount": n})
+            ).is_success
+        for _ in range(2):
+            data = (await client.post(group_url + "/topup")).json()
+            assert {r["model"]: r["remaining"] for r in data["models"]} == {
+                CARBON: 12,
+                neon: 7,
+                "other": 2,
+            }
+            assert not data["groups"][0]["last_drop_date"]
+        data = (await client.post(group_url + "/clear")).json()
+        assert {r["model"]: r["remaining"] for r in data["models"]} == {
+            CARBON: 0,
+            neon: 0,
+            "other": 2,
+        }
+        now += 1860
+        data = (await client.get(url)).json()
+        assert {r["model"]: r["remaining"] for r in data["models"]} == {
+            CARBON: 12,
+            neon: 5,
+        }
+        assert (
+            data["groups"][0]["last_drop_date"]
+            == datetime.fromtimestamp(now, journal.BJT).date().isoformat()
+        )
+
+
+def test_capacity_isolates_quota_days_and_previews_net_topup(panel, monkeypatch):
+    reset = lottery.quota_day_end(time.time())
+    now = reset - 3600
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(capacity, "_ge_admin", lambda: None)
+    stats = {
+        "spent": {"today_models": {CARBON: {"requests": 149}}},
+        "locked": {"model_cooldowns": {CARBON: 99999}},
+        "cooling": {"model_cooldowns": {CARBON: 60}},
+        "offline": {"offline": True},
+        "disabled": {"enabled": False},
+        "expired": {"session_expired": True},
+        "verify": {"needs_verification": True},
+    }
+    monkeypatch.setattr(
+        capacity,
+        "account_stats",
+        lambda state: {k: dict(v, tier="Ultra") for k, v in stats.items()},
+    )
+    diagnostics.append_usage_record(
+        channel="pg",
+        model=CARBON,
+        caller="Yu",
+        account_id="spent",
+        protocol="openai",
+        stream=False,
+        status="ok",
+        http_status=200,
+        duration_ms=1,
+        total_tokens=200000,
+    )
+    public_pool.add(public_pool.Credit(model=CARBON, amount=11, expires_at=reset))
+    public_pool.add(public_pool.Credit(model=CARBON, amount=4, expires_at=None))
+    for expiry in [reset, reset + 86400]:
+        issuance.create_code(
+            issuance.Campaign(**REWARD, max_claims=1, expires_at=expiry)
+        )
+        issuance.direct(
+            issuance.Direct(**REWARD, player_identifiers=[USER], expires_at=expiry)
+        )
+    before = capacity.snapshot(runtime_state)["models"][0]
+    assert before["liabilities"]["outstanding_total"] == 35
+    group = public_pool.PublicPoolGroup(
+        name="自动", models=[CARBON], daily_amount=40, auto_drop_enabled=True
+    )
+    public_pool.configure(public_pool.Settings(groups=[group]))
+    params = {
+        "title": "预排",
+        "winner_count": 3,
+        "reward_total_requests": 10,
+        "allowed_models": [CARBON],
+        "draw_at": reset + 60,
+    }
+    scheduled = lottery.create_pool(params)
+    lottery.create_pool(
+        {**params, "mode": "instant", "signup_start_at": reset, "winner_count": 1}
+    )
+    lottery.create_pool({**params, "draw_at": reset + 86400, "winner_count": 5})
+    after = capacity.snapshot(runtime_state)["models"][0]
+    assert after["evaluation"] == before["evaluation"]
+    assert after["liabilities"] == {
+        **before["liabilities"],
+        "next_window_pending": 30 + 10 + 36,
+    }
+    assert after["liabilities"]["pending_lottery"] == 0
+    payload = {
+        "allowed_models": [CARBON],
+        "recipient_count": 1,
+        "draw_at": reset + 60,
+        "ttl_hours": 1,
+    }
+    preview = capacity.preview(
+        runtime_state, capacity.Preview(**payload, quota_requests=20)
+    )
+    assert preview["evaluates_next_period"] and preview["period_note"]
+    assert preview["today_window_fraction"] == 1
+    (target,) = preview["targets"]
+    assert target["effective_remaining"] == 300  # 3 accounts x min(150, 20M / 200k)
+    assert target["existing_outstanding"] == 4 + 5 + 5 + 76
+    assert target["after_safe_to_issue"] == 160 and target["verdict"] == "green"
+    edited = capacity.preview(
+        runtime_state,
+        capacity.Preview(
+            **payload,
+            method="public_pool_topup",
+            model_quotas={CARBON: 40},
+            exclude_public_group_id=group.id,
+        ),
+    )
+    assert edited["projected_issuance"] == 36
+    assert edited["targets"][0]["existing_outstanding"] == 54
+    assert edited["targets"][0]["projected_outstanding"] == 90
+    edited = capacity.preview(
+        runtime_state,
+        capacity.Preview(**payload, quota_requests=20, exclude_pool_id=scheduled["id"]),
+    )
+    assert edited["targets"][0]["existing_outstanding"] == 60
+    far = capacity.preview(
+        runtime_state,
+        capacity.Preview(**{**payload, "draw_at": reset + 86400}, quota_requests=20),
+    )
+    assert far["targets"][0]["existing_outstanding"] == 4 + 50 + 36
+    group.drop_time_bjt = "15:30"
+    public_pool.configure(public_pool.Settings(groups=[group]))
+    today = capacity.snapshot(runtime_state)["models"][0]["liabilities"]
+    assert today["pending_schedule"] == 25 and today["outstanding_total"] == 60
+    assert today["next_window_pending"] == 40
+
+
+def test_channel_reset_boundaries_are_independent(panel, monkeypatch):
+    reset = lottery.quota_day_end(time.time())
+    now = reset - 3600
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(
+        capacity, "account_stats", lambda state: {"one": {"tier": "Ultra"}}
+    )
+    monkeypatch.setattr(
+        capacity,
+        "_ge_admin",
+        lambda: {
+            "quota_daily": 180,
+            "used_today": 178,
+            "remaining_today": 2,
+            "inflight": 0,
+            "next_reset_at": reset - 1800,
+        },
+    )
+    donor = "donor-carbon"
+    monkeypatch.setattr(
+        capacity.external_channel,
+        "slots",
+        lambda: [
+            {
+                "model_id": donor,
+                "status": "ok",
+                "max_requests": 90,
+                "used_requests": 50,
+                "max_tokens": 0,
+                "used_tokens": 0,
+                "inflight": 0,
+            }
+        ],
+    )
+    models = [CARBON, "ge/" + CARBON, donor]
+    lottery.create_pool(
+        {
+            "title": "多渠道",
+            "draw_at": reset - 900,
+            "allowed_models": models,
+            "reward_total_requests": 10,
+        }
+    )
+    snap = {
+        r["channel"]: r["liabilities"]
+        for r in capacity.snapshot(runtime_state)["models"]
+        if r["model"] in [CARBON, "ge/*", donor]
+    }
+    assert (
+        snap["ge"]["pending_lottery"] == 0 and snap["ge"]["next_window_pending"] == 10
+    )
+    for channel in ["pg", "ext"]:
+        assert (
+            snap[channel]["pending_lottery"] == 10
+            and snap[channel]["next_window_pending"] == 0
+        )
+    data = capacity.preview(
+        runtime_state,
+        capacity.Preview(
+            allowed_models=models,
+            recipient_count=1,
+            quota_requests=10,
+            draw_at=reset - 900,
+        ),
+    )
+    assert data["evaluates_next_period"]
+    assert {r["channel"]: r["effective_remaining"] for r in data["targets"]} == {
+        "pg": 150,
+        "ge": 180,
+        "ext": 40,
+    }
+    assert all(r["existing_outstanding"] == 10 for r in data["targets"])
 
 
 def test_equivalent_api_pricing_valuation(monkeypatch):

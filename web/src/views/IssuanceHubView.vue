@@ -1395,6 +1395,18 @@ function verdictPill(verdict: string) {
                 <td class="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                   <span class="text-gray-700">{{ row.liabilities.pending_lottery }} 次</span>
                   <div
+                    v-if="row.liabilities.pending_schedule > 0"
+                    class="text-[10px] text-sky-700"
+                  >
+                    +自动补齐 {{ row.liabilities.pending_schedule }} 次
+                  </div>
+                  <div
+                    v-if="row.liabilities.next_window_pending > 0"
+                    class="text-[10px] text-gray-500"
+                  >
+                    下周期已排 {{ row.liabilities.next_window_pending }} 次
+                  </div>
+                  <div
                     v-if="row.liabilities.pending_redeem > 0"
                     class="text-[10px] text-purple-600"
                   >

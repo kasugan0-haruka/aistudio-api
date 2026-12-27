@@ -433,6 +433,8 @@ export interface CapacityModelLiabilities {
   permanent_unspent: number
   shared_max_exposure: number
   pending_lottery: number
+  pending_schedule: number
+  next_window_pending: number
   pending_redeem: number
   public_pool_unspent: number
   outstanding_total: number
@@ -527,6 +529,7 @@ export interface IssuancePreviewPayload {
   expires_at?: number | string | null
   draw_at?: number | string | null
   exclude_pool_id?: string | null
+  exclude_public_group_id?: string | null
 }
 
 export interface IssuancePreviewTarget {
@@ -550,6 +553,8 @@ export interface IssuancePreviewTarget {
 
 export interface IssuancePreviewResponse {
   projected_issuance: number
+  evaluates_next_period: boolean
+  period_note: string | null
   crosses_reset: boolean
   today_window_fraction: number
   cross_reset_note: string | null
@@ -1144,9 +1149,28 @@ export interface PoolLimits {
   max_concurrency: number
 }
 
+export interface PublicClaimPolicy {
+  window_minutes: number
+  window_limit: number
+  hold_limit: number
+}
+
+export interface PublicPoolGroup extends PublicClaimPolicy {
+  id: string
+  name: string
+  models: string[]
+  auto_drop_enabled: boolean
+  drop_time_bjt: string
+  daily_amount: number
+  model_amounts: Record<string, number>
+  last_drop_date: string
+}
+
 export interface PublicPoolSettings extends PoolLimits {
   enabled: boolean
   model_limits: Record<string, PoolLimits>
+  groups: PublicPoolGroup[]
+  ungrouped_policy: PublicClaimPolicy
 }
 
 export interface PublicPool extends PublicPoolSettings {

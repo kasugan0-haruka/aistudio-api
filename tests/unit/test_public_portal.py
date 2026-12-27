@@ -78,8 +78,15 @@ def portal():
         model = "gemini-4-carbon"
         pool = {
             "enabled": True,
-            "models": [{"model": model, "remaining": 4}],
-            "claim_quota": {"remaining": 3, "limit": 7},
+            "models": [
+                {
+                    "model": model,
+                    "remaining": 4,
+                    "group_name": "主力模型",
+                    "claim_quota": {"remaining": 3, "limit": 5, "window_minutes": 12},
+                    "holding": None,
+                }
+            ],
             "donatable": [],
             "notes": [
                 {
@@ -109,7 +116,7 @@ def portal():
                 route.fulfill(json=status)
             elif path.endswith("/claim/public-pool/claim"):
                 assert route.request.post_data_json == {"model": model, "amount": 3}
-                pool["claim_quota"]["remaining"] = 0
+                pool["models"][0]["claim_quota"]["remaining"] = 0
                 pool["models"][0]["remaining"] = 1
                 route.fulfill(json={"status": status})
             elif path.endswith("/claim/public-pool/donate"):
@@ -139,7 +146,9 @@ def test_portal_claim_expansion(portal):
     page.evaluate("appStatus.public_pool.models[0].remaining = 3; renderPublicPool()")
     assert row.get_attribute("aria-expanded") == "true"
     page.get_by_role("button", name="领 3 次").click()
-    page.wait_for_function("appStatus.public_pool.claim_quota.remaining === 0")
+    page.wait_for_function(
+        "appStatus.public_pool.models[0].claim_quota.remaining === 0"
+    )
     assert page.get_by_role("button", name="领 1 次").is_disabled()
     assert row.get_attribute("aria-expanded") == "true"
     row.click()
@@ -158,7 +167,7 @@ def test_portal_claim_holding_space_and_guest_hint(portal):
       renderPublicPool()
     }""")
     hint = page.locator(".public-claim small")
-    assert "主力模型已持有 9 / 10 次" in hint.inner_text()
+    assert "主力模型 · 12 分钟余 3/5 次 · 组内已持有 9/10 次" in hint.inner_text()
     assert page.get_by_role("button", name="领 1 次").is_enabled()
     assert page.get_by_role("button", name="领 3 次").is_disabled()
     page.evaluate("""() => {
@@ -167,8 +176,15 @@ def test_portal_claim_holding_space_and_guest_hint(portal):
     }""")
     assert page.locator(".public-claim button:disabled").count() == 2
     page.evaluate("appStatus.verified = false; renderPublicPool()")
-    assert "10 分钟限领 7 次" in hint.inner_text()
+    assert "12 分钟限领 5 次 · 组内最多持有 10 次" in hint.inner_text()
     assert "已持有" not in hint.inner_text()
+    page.evaluate("""() => {
+      appStatus.verified = true
+      Object.assign(appStatus.public_pool.models[0], {claim_quota: null, holding: null})
+      renderPublicPool()
+    }""")
+    assert "当前分组不限领取频率与持有上限" in hint.inner_text()
+    assert page.get_by_role("button", name="领 3 次").is_enabled()
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -423,7 +439,6 @@ def test_portal_cold_mobile_discord_glass_and_rain_webgl():
             "public_pool": {
                 "enabled": True,
                 "models": [{"model": "gemini-4-carbon", "remaining": 4}],
-                "claim_quota": {"remaining": 3, "limit": 7},
                 "donatable": [],
                 "notes": [
                     {
@@ -636,7 +651,6 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
             "public_pool": {
                 "enabled": True,
                 "models": [{"model": "gemini-4-carbon", "remaining": 4}],
-                "claim_quota": {"remaining": 3, "limit": 10},
                 "donatable": [],
                 "notes": [
                     {

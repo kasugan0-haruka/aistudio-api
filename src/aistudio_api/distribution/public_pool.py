@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+import re
+import secrets
 import time
 import unicodedata
+from collections import Counter
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
@@ -13,24 +18,13 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from aistudio_api.application.model_catalog import ModelCatalog
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+from aistudio_api.infrastructure.utils.logger import get_logger
 
 from . import call_journal, enforcer, ge_channel, issuance, lottery
 from .store import distribution_store as db
 
-CLAIM_QUOTA_LIMIT = 7
-CLAIM_WINDOW_SECONDS = 600
+logger = get_logger("distribution.public_pool")
 FAST_FULL_SECONDS = 60.0
-_MAIN_MODELS = frozenset(
-    prefix + model
-    for prefix in ("", "ge/")
-    for model in (
-        "gemini-4-carbon",
-        "gemini-4-neon",
-        "gemini-4-hydrogen",
-        "gemini-helium",
-    )
-)
-_HOLD_LIMITS = {"主力模型": 10, "其它模型": 20}
 ClaimWindow = Literal["quota_day", "24h", "7d", "all"]
 _FORBIDDEN_MODEL_CHARS = frozenset("*?[]\\#%\"'`<>")
 _FIELD_LABELS = {
@@ -102,9 +96,60 @@ class Limits(BaseModel):
     max_concurrency: issuance.Amount = 0
 
 
+class ClaimPolicy(BaseModel):
+    window_minutes: issuance.Amount = 0
+    window_limit: issuance.Amount = 0
+    hold_limit: issuance.Amount = 0
+
+
+class PublicPoolGroup(ClaimPolicy, str_strip_whitespace=True):
+    id: str = Field(
+        default_factory=lambda: "pgrp_" + secrets.token_hex(8),
+        pattern=r"^[a-zA-Z0-9_-]+$",
+    )
+    name: str = Field(min_length=1, max_length=40)
+    models: list[Model] = Field(default_factory=list)
+    auto_drop_enabled: bool = False
+    drop_time_bjt: str = "16:01"
+    daily_amount: issuance.Amount = 0
+    model_amounts: dict[Model, issuance.Amount] = Field(default_factory=dict)
+    last_drop_date: str = ""
+
+    @field_validator("drop_time_bjt")
+    @classmethod
+    def valid_time(cls, value):
+        if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+            raise ValueError("自动补齐时间请填写北京时间 00:00 至 23:59")
+        return value
+
+    @model_validator(mode="after")
+    def check_models(self):
+        self.models = list(dict.fromkeys(self.models))
+        if self.model_amounts.keys() - set(self.models):
+            raise ValueError(f"「{self.name}」只能设置本组模型的单独条数")
+        return self
+
+
 class Settings(Limits):
     enabled: bool = True
     model_limits: dict[Model, Limits] = Field(default_factory=dict)
+    groups: list[PublicPoolGroup] = Field(default_factory=list)
+    ungrouped_policy: ClaimPolicy = Field(default_factory=ClaimPolicy)
+
+    @model_validator(mode="after")
+    def unique_groups(self):
+        ids, owners = set(), {}
+        for group in self.groups:
+            if group.id in ids:
+                raise ValueError("公共池分组 ID 不能重复")
+            ids.add(group.id)
+            for model in group.models:
+                if model in owners:
+                    raise ValueError(
+                        f"模型 {model} 不能同时属于「{owners[model]}」和「{group.name}」两个分组"
+                    )
+                owners[model] = group.name
+        return self
 
 
 class Credit(BaseModel):
@@ -139,18 +184,47 @@ class Claim(BaseModel):
 
 
 def _settings(conn):
-    return (
-        issuance.setting(conn, "public_pool", Settings().model_dump())
-        if conn
-        else Settings().model_dump()
+    values = issuance.setting(conn, "public_pool", {}) if conn else {}
+    return {**Settings().model_dump(), **values}
+
+
+def _save_settings(conn, values):
+    conn.execute(
+        "INSERT OR REPLACE INTO admin_settings VALUES('public_pool',?)",
+        (json.dumps(values),),
     )
 
 
-def configure(req: Settings):
-    with enforcer._ENFORCER_LOCK:
-        with db.connect() as conn:
-            changed = _settings(conn)["enabled"] != req.enabled
-        issuance.save_setting("public_pool", req.model_dump())
+def _today_drop(group, local):
+    hour, minute = map(int, group["drop_time_bjt"].split(":"))
+    return local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+
+def configure(req: Settings, *, now_ts: float | None = None):
+    with enforcer._ENFORCER_LOCK, db.connect() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        local = datetime.fromtimestamp(
+            time.time() if now_ts is None else now_ts, lottery.BJT
+        )
+        old = _settings(conn)
+        changed = old["enabled"] != req.enabled
+        previous = {g["id"]: g for g in old["groups"]}
+        values = req.model_dump()
+        for group in values["groups"]:
+            prior = previous.get(group["id"], {})
+            # The scheduler owns this marker, even when saving a stale browser draft.
+            group["last_drop_date"] = prior.get("last_drop_date", "")
+            if (
+                group["auto_drop_enabled"]
+                and (
+                    not prior.get("auto_drop_enabled")
+                    or prior["drop_time_bjt"] != group["drop_time_bjt"]
+                    or (changed and req.enabled)
+                )
+                and local > _today_drop(group, local)
+            ):
+                group["last_drop_date"] = local.date().isoformat()
+        _save_settings(conn, values)
     if changed:
         ge_channel.sync_keys_to_ge()
 
@@ -172,12 +246,97 @@ def add_in_tx(conn, req: Credit):
 
 def clear(model: str):
     with enforcer._ENFORCER_LOCK, db.connect() as conn, conn:
+        _clear_models(conn, [model], time.time())
+
+
+def _clear_models(conn, models, now):
+    conn.executemany(
+        """UPDATE public_batches SET revoked_at=? WHERE model=? AND revoked_at IS NULL
+        AND used<amount AND (expires_at IS NULL OR expires_at>?)""",
+        [(now, model, now) for model in models],
+    )
+
+
+def _deltas(group, remaining):
+    for model in group["models"]:
+        target = group["model_amounts"].get(model, group["daily_amount"])
+        if target > remaining.get(model, 0):
+            yield model, target - remaining.get(model, 0)
+
+
+def _topup(conn, groups, now):
+    remaining = {
+        m: row["total"] - row["used"] for m, row in _balances(conn, now).items()
+    }
+    end = lottery.quota_day_end(now)
+    batches = [
+        (m, delta, now, end) for g in groups for m, delta in _deltas(g, remaining)
+    ]
+    conn.executemany(
+        "INSERT INTO public_batches(model,amount,created_at,expires_at) VALUES(?,?,?,?)",
+        batches,
+    )
+    return any(m.startswith("ge/") for m, *_ in batches)
+
+
+def update_group_stock(group_id: str, *, clear: bool = False):
+    with enforcer._ENFORCER_LOCK, db.connect() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         now = time.time()
-        conn.execute(
-            """UPDATE public_batches SET revoked_at=? WHERE model=? AND revoked_at IS NULL
-            AND used<amount AND (expires_at IS NULL OR expires_at>?)""",
-            (now, model, now),
+        group = next(
+            (g for g in _settings(conn)["groups"] if g["id"] == group_id), None
         )
+        if not group:
+            raise HTTPException(404, "未找到公共池分组")
+        if clear:
+            _clear_models(conn, group["models"], now)
+            return
+        sync = _topup(conn, [group], now)
+    if sync:
+        ge_channel.sync_keys_to_ge()
+
+
+def _due_groups(values, local):
+    return [
+        g
+        for g in values["groups"]
+        if values["enabled"]
+        and g["auto_drop_enabled"]
+        and g["last_drop_date"] != local.date().isoformat()
+        and local >= _today_drop(g, local)
+    ]
+
+
+def tick_public_pool_scheduler(now_ts: float | None = None):
+    with enforcer._ENFORCER_LOCK:
+        now = time.time() if now_ts is None else now_ts
+        local = datetime.fromtimestamp(now, lottery.BJT)
+        # No store creation or write transaction on an idle portal poll.
+        with db.portal_reader("admin_settings") as conn:
+            if not conn or not _due_groups(_settings(conn), local):
+                return []
+        with db.connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            values = _settings(conn)
+            due = _due_groups(values, local)
+            if not due:
+                return []
+            sync = _topup(conn, due, now)
+            for group in due:
+                group["last_drop_date"] = local.date().isoformat()
+            _save_settings(conn, values)
+    if sync:
+        ge_channel.sync_keys_to_ge()
+    return [g["id"] for g in due]
+
+
+async def public_pool_scheduler_loop():
+    while True:
+        await asyncio.sleep(5)
+        try:
+            await asyncio.to_thread(tick_public_pool_scheduler)
+        except Exception:
+            logger.exception("公共池自动补齐失败")
 
 
 def limits():
@@ -195,21 +354,77 @@ def _batches(conn, now, model, amount):
     ).fetchall()
 
 
-def obligations(now):
-    with db.connect() as conn:
-        active = _balances(conn, now).values()
-    for row in active:
-        if row["total"] == row["used"]:
-            continue
-        yield (
+def capacity_plan(now, exclude_group_id=None):
+    # Stock and the daily marker must describe the same side of a scheduler tick.
+    with enforcer._ENFORCER_LOCK, db.connect() as conn:
+        conn.execute("BEGIN")
+        values = _settings(conn)
+        active = conn.execute(
+            """SELECT model,expires_at,SUM(amount-used) AS remaining FROM public_batches
+               WHERE revoked_at IS NULL AND amount>used AND (expires_at IS NULL OR expires_at>?)
+               GROUP BY model,expires_at""",
+            (now,),
+        ).fetchall()
+    groups = [
+        g
+        for g in values["groups"]
+        if values["enabled"] and g["auto_drop_enabled"] and g["id"] != exclude_group_id
+    ]
+    stock = [
+        (
             "public_pool_unspent",
             {
                 "allowed_models": [row["model"]],
-                "quota_requests": row["total"] - row["used"],
+                "quota_requests": row["remaining"],
                 "model_quotas": {},
+                "expires_at": row["expires_at"],
             },
             1,
         )
+        for row in active
+    ]
+    return stock, groups
+
+
+def obligations(now):
+    return capacity_plan(now)[0]
+
+
+def remaining_at(rewards, ts):
+    remaining = Counter()
+    for kind, r, _ in rewards:
+        if kind == "public_pool_unspent" and (
+            r["expires_at"] is None or r["expires_at"] > ts
+        ):
+            remaining[r["allowed_models"][0]] += r["quota_requests"]
+    return remaining
+
+
+def scheduled_obligations(groups, rewards, start, end=None):
+    """Project the next top-up, or the daily runs inside a future quota window."""
+    local = datetime.fromtimestamp(start, lottery.BJT)
+    for group in groups:
+        drop = _today_drop(group, local)
+        if group["last_drop_date"] == local.date().isoformat() or (
+            end is not None and drop < local
+        ):
+            drop += timedelta(days=1)
+        ts = max(start, drop.timestamp())
+        while end is None or ts < end:
+            for model, delta in _deltas(group, remaining_at(rewards, ts)):
+                yield (
+                    "pending_schedule",
+                    {
+                        "allowed_models": [model],
+                        "quota_requests": delta,
+                        "model_quotas": {},
+                        "effective_start": ts,
+                    },
+                    1,
+                )
+            if end is None:
+                break
+            ts += 86400  # Beijing daily schedule, independent of Pacific DST.
 
 
 def _personal(conn, uid, now):
@@ -224,45 +439,63 @@ def _personal(conn, uid, now):
     ).fetchone()
 
 
-def _claim_quota(conn, uid, now):
-    limit, window = CLAIM_QUOTA_LIMIT, CLAIM_WINDOW_SECONDS
-    used, first = (0, None)
-    if conn and uid:
-        used, first = conn.execute(
-            """SELECT COALESCE(SUM(amount),0), MIN(claimed_at) FROM public_claims
-               WHERE discord_id=? AND claimed_at>?""",
-            (uid, now - window),
-        ).fetchone()
-    return {
-        "limit": limit,
-        "window_seconds": window,
-        "used": used,
-        "remaining": max(0, limit - used),
-        "reset_in_seconds": math.ceil(first + window - now) if first is not None else 0,
+def _claim_rules(conn, uid, now, settings, grants):
+    owners = {m: g["id"] for g in settings["groups"] for m in g["models"]}
+    policies = {g["id"]: g for g in settings["groups"]}
+    policies[None] = settings["ungrouped_policy"]
+    windows = {
+        gid: g["window_minutes"] * 60
+        for gid, g in policies.items()
+        if g["window_minutes"] and g["window_limit"]
     }
-
-
-def _holding_bucket(model):
-    return "主力模型" if model in _MAIN_MODELS else "其它模型"
-
-
-def _holdings(rows):
-    held = dict.fromkeys(_HOLD_LIMITS, 0)
-    for row in rows:
+    used, held = Counter(), Counter()
+    first = {}
+    if uid and windows:
+        for row in conn.execute(
+            """SELECT model, amount, claimed_at FROM public_claims
+               WHERE discord_id=? AND claimed_at>? AND claimed_at<=? ORDER BY claimed_at""",
+            (uid, now - max(windows.values()), now),
+        ):
+            gid = owners.get(row["model"])
+            if row["claimed_at"] > now - windows.get(gid, 0):
+                used[gid] += row["amount"]
+                first.setdefault(gid, row["claimed_at"])
+    for row in grants:
         if row.get("source_type") == "public_pool":
-            # Each claim grant covers one base model. Reservations are still held
-            # until settlement, so don't subtract them as finite_available does.
-            bucket = _holding_bucket(row["allowed_models"][0])
-            held[bucket] += max(0, row["quota_requests"] - row["used_requests"])
-    return {
-        bucket: {
-            "bucket": bucket,
-            "limit": limit,
-            "held": held[bucket],
-            "remaining": max(0, limit - held[bucket]),
+            # In-flight reservations are held until settlement.
+            gid = owners.get(row["allowed_models"][0])
+            held[gid] += max(0, row["quota_requests"] - row["used_requests"])
+
+    rules = {}
+    for gid, policy in policies.items():
+        name = policy.get("name", "未分组")
+        limit, cap = policy["window_limit"], policy["hold_limit"]
+        window = windows.get(gid)
+        rules[gid] = {
+            "group_id": gid,
+            "group_name": name,
+            "claim_quota": {
+                "window_minutes": policy["window_minutes"],
+                "window_seconds": window,
+                "limit": limit,
+                "used": used[gid],
+                "remaining": max(0, limit - used[gid]),
+                "reset_in_seconds": math.ceil(first[gid] + window - now)
+                if gid in first
+                else 0,
+            }
+            if window
+            else None,
+            "holding": {
+                "bucket": name,
+                "limit": cap,
+                "held": held[gid],
+                "remaining": max(0, cap - held[gid]),
+            }
+            if cap
+            else None,
         }
-        for bucket, limit in _HOLD_LIMITS.items()
-    }
+    return owners, rules
 
 
 def _credit_claim(conn, uid, model, amount, now, expires):
@@ -298,23 +531,25 @@ def claim(uid: str, req: Claim, *, client_ip: str = "", now_ts: float | None = N
     with enforcer._ENFORCER_LOCK, db.connect() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         now = time.time() if now_ts is None else now_ts
-        if not _settings(conn)["enabled"]:
+        settings = _settings(conn)
+        if not settings["enabled"]:
             raise HTTPException(400, "公共池已暂停")
         token = _personal(conn, uid, now)
         if not token:
             raise HTTPException(403, "需通过 Discord 验证，并使用启用中的专属密钥")
         if token["unlimited_quota"]:
             raise HTTPException(400, "当前专属密钥已是常驻畅享额度，无需领取公共池")
-        quota = _claim_quota(conn, uid, now)
-        if req.amount > quota["remaining"]:
+        grants = db._list_active_grants_in_conn(conn, uid, now)
+        owners, rules = _claim_rules(conn, uid, now, settings, grants)
+        rule = rules[owners.get(req.model)]
+        quota, holding = rule["claim_quota"], rule["holding"]
+        if quota and req.amount > quota["remaining"]:
             raise HTTPException(
                 429,
-                f"10 分钟内最多领取 {CLAIM_QUOTA_LIMIT} 次公共池额度，当前还可领 {quota['remaining']} 次"
+                f"「{rule['group_name']}」{quota['window_minutes']} 分钟内最多领取 {quota['limit']} 次公共池额度，当前还可领 {quota['remaining']} 次"
                 f"（约 {quota['reset_in_seconds']} 秒后恢复）",
             )
-        grants = db._list_active_grants_in_conn(conn, uid, now)
-        holding = _holdings(grants)[_holding_bucket(req.model)]
-        if req.amount > holding["remaining"]:
+        if holding and req.amount > holding["remaining"]:
             raise HTTPException(
                 400,
                 f"{holding['bucket']}公共池额度合计最多持有 {holding['limit']} 次，"
@@ -651,6 +886,8 @@ def _analyze_user_claims(uid: str, meta: dict[str, str], rows: list) -> dict:
         )
         prev_ts = ts
 
+    # Preserve the historical reporting threshold only for the claims audit API.
+    audit_amount, audit_seconds = 7, 600
     rounds: list[dict] = []
     last_full_end = -1
     for j, cur in enumerate(asc_items):
@@ -658,10 +895,10 @@ def _analyze_user_claims(uid: str, meta: dict[str, str], rows: list) -> dict:
         acc = 0
         start_idx: int | None = None
         for k in range(j, last_full_end, -1):
-            if cur_ts - float(asc_items[k]["claimed_at"]) >= CLAIM_WINDOW_SECONDS:
+            if cur_ts - float(asc_items[k]["claimed_at"]) >= audit_seconds:
                 break
             acc += int(asc_items[k]["amount"])
-            if acc >= CLAIM_QUOTA_LIMIT:
+            if acc >= audit_amount:
                 start_idx = k
                 break
         if start_idx is None:
@@ -671,7 +908,7 @@ def _analyze_user_claims(uid: str, meta: dict[str, str], rows: list) -> dict:
         fast_full = duration <= FAST_FULL_SECONDS
         continues_prev = last_full_end >= 0 and all(
             float(asc_items[m + 1]["claimed_at"]) - float(asc_items[m]["claimed_at"])
-            < CLAIM_WINDOW_SECONDS
+            < audit_seconds
             for m in range(last_full_end + 1, start_idx)
         )
         streak = (int(rounds[-1]["streak"]) + 1) if continues_prev else 1
@@ -852,12 +1089,14 @@ def _balances(conn, now):
 
 def snapshot(uid=None, *, admin=False, now_ts=None):
     now = time.time() if now_ts is None else now_ts
-    reader = db.connect() if admin else db.portal_reader("public_claims")
-    with enforcer._ENFORCER_LOCK, reader as conn:
+    with (
+        enforcer._ENFORCER_LOCK,
+        db.connect() if admin else db.portal_reader("public_claims") as conn,
+    ):
         settings = _settings(conn)
         result = {
             "enabled": settings["enabled"],
-            "claim_quota": _claim_quota(conn, uid, now),
+            "claim_quota": None,
             "models": [],
             "notes": [],
             "donatable": [],
@@ -866,9 +1105,13 @@ def snapshot(uid=None, *, admin=False, now_ts=None):
             return result
         if admin:
             result.update(settings, inflight=enforcer._public_inflight.get("*", 0))
+        rows = _sources(conn, uid, now) if uid and settings["enabled"] else []
+        owners, rules = _claim_rules(conn, uid, now, settings, rows)
+        result["claim_quota"] = rules[None]["claim_quota"]
         balances = _balances(conn, now)
         for model in sorted(
-            balances.keys()
+            (set(owners) if admin else set())
+            | balances.keys()
             | settings["model_limits"].keys()
             | {k for k, n in enforcer._public_inflight.items() if k != "*" and n}
         ):
@@ -876,6 +1119,7 @@ def snapshot(uid=None, *, admin=False, now_ts=None):
             row["inflight"] = enforcer._public_inflight.get(model, 0)
             row["remaining"] = row["total"] - row["used"]
             if admin or model in balances or model in settings["model_limits"]:
+                row.update(rules[owners.get(model)])
                 result["models"].append(row)
         if not admin:
             result["notes"] = [
@@ -886,10 +1130,7 @@ def snapshot(uid=None, *, admin=False, now_ts=None):
                     (now,),
                 )
             ]
-        if uid and settings["enabled"] and (rows := _sources(conn, uid, now)):
-            holdings = _holdings(rows)
-            for item in result["models"]:
-                item["holding"] = holdings[_holding_bucket(item["model"])]
+        if rows:
             for model in _candidates(rows, balances):
                 _, public_max, own_max = _funding(rows, model)
                 if public_max or own_max:

@@ -108,12 +108,15 @@ async def lifespan(_app: FastAPI):
         keepalive_loop(account_store=account_store, sleep_fn=asyncio.sleep)
     )
     lottery_task = asyncio.create_task(lottery_scheduler_loop())
+    pool_task = asyncio.create_task(public_pool.public_pool_scheduler_loop())
     ge_channel.sync_keys_to_ge()
 
     yield
     logger.info("正在关闭服务")
     bg_tasks: list[asyncio.Task[object]] = [
-        t for t in (tier_task, rotate_task, lottery_task) if t and not t.done()
+        t
+        for t in (tier_task, rotate_task, lottery_task, pool_task)
+        if t and not t.done()
     ]
     for bg_task in bg_tasks:
         bg_task.cancel()

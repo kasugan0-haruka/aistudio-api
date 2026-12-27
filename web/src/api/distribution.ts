@@ -94,6 +94,10 @@ export const distributionApi = {
   clearPublicCredit: (model: string) => request<PublicPool>('/api/distribution/public-pool/clear', {
     method: 'POST', body: JSON.stringify({ model }),
   }),
+  topupPublicGroup: (id: string) =>
+    request<PublicPool>(`/api/distribution/public-pool/groups/${encodeURIComponent(id)}/topup`, { method: 'POST' }),
+  clearPublicGroup: (id: string) =>
+    request<PublicPool>(`/api/distribution/public-pool/groups/${encodeURIComponent(id)}/clear`, { method: 'POST' }),
   getPublicClaims: (window: PublicClaimWindow = 'quota_day', q = '', model = '') =>
     request<PublicClaimsResponse>(
       '/api/distribution/public-pool/claims' + buildQueryString({ window, q, model })

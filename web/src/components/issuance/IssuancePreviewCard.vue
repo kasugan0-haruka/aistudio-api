@@ -166,6 +166,17 @@ defineExpose({ refresh: runPreview })
       v-else-if="preview"
       class="space-y-3.5"
     >
+      <div
+        v-if="preview.evaluates_next_period"
+        class="p-3 rounded-xl border border-cyan-200 bg-cyan-50 text-xs text-cyan-900 leading-relaxed"
+      >
+        <strong class="flex items-center gap-1.5">
+          <CalendarClock class="w-4 h-4" />
+          按目标配额日重置后的满血算力预演
+        </strong>
+        {{ preview.period_note }}
+      </div>
+
       <!-- Overall Verdict Banner -->
       <div
         class="p-3 rounded-xl border flex items-center justify-between gap-2"
@@ -212,10 +223,10 @@ defineExpose({ refresh: runPreview })
         <div class="flex items-center justify-between font-semibold">
           <span class="inline-flex items-center gap-1.5">
             <CalendarClock class="w-3.5 h-3.5 text-indigo-600" />
-            <span>跨 16:00 重置周期分摊</span>
+            <span>跨重置周期分摊</span>
           </span>
           <span class="font-mono text-[11px] text-indigo-700">
-            本周期承压 ≈{{ Math.round((preview.today_window_fraction || 0) * 100) }}%
+            生效周期承压 ≈{{ Math.round((preview.today_window_fraction || 0) * 100) }}%
           </span>
         </div>
         <p class="text-[11px] text-indigo-800/90 leading-relaxed">
@@ -339,7 +350,10 @@ defineExpose({ refresh: runPreview })
                 :class="t.after_safe_to_issue < 0 ? 'text-rose-600' : 'text-emerald-700'"
               >
                 {{ t.after_safe_to_issue }} 次
-                <span class="font-normal text-[11px] text-gray-500">
+                <span
+                  v-if="!payload.method.startsWith('public_pool')"
+                  class="font-normal text-[11px] text-gray-500"
+                >
                   ({{
                     t.additional_safe_recipients >= 0
                       ? `可再加 ${t.additional_safe_recipients} 人`

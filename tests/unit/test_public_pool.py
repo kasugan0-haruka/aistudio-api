@@ -128,7 +128,148 @@ def test_pool_alias_writes_use_primary_model(player, helium_catalog):
             assert [r[0] for r in rows] == [model]
 
 
+def configure_window():
+    pool.configure(
+        pool.Settings(
+            ungrouped_policy=pool.ClaimPolicy(window_minutes=10, window_limit=7)
+        )
+    )
+
+
+def test_legacy_pool_defaults_and_disabled_limits(player):
+    issuance.save_setting(
+        "public_pool",
+        {"enabled": True, "rpm_limit": 0, "max_concurrency": 14, "model_limits": {}},
+    )
+    data = pool.snapshot(admin=True)
+    assert data["groups"] == [] and data["max_concurrency"] == 14
+    assert data["ungrouped_policy"] == {
+        "window_minutes": 0,
+        "window_limit": 0,
+        "hold_limit": 0,
+    }
+    pool.add(pool.Credit(model=C, amount=30, expires_at=time.time() + 3600))
+    for _ in range(8):
+        claim(3)
+    item = pool.snapshot(UID)["models"][0]
+    assert item["group_id"] is None and item["group_name"] == "未分组"
+    assert item["claim_quota"] is item["holding"] is None
+    for minutes, limit in [(0, 1), (10, 0)]:
+        pool.configure(
+            pool.Settings(
+                groups=[
+                    pool.PublicPoolGroup(
+                        name="不限",
+                        models=[C],
+                        window_minutes=minutes,
+                        window_limit=limit,
+                    )
+                ]
+            )
+        )
+        claim(3)
+        assert pool.snapshot(UID)["models"][0]["claim_quota"] is None
+
+
+async def test_group_claim_status_and_shared_limits(player):
+    now = time.time()
+    group = pool.PublicPoolGroup(
+        name="双模型", models=[C, H, C], window_minutes=4, window_limit=4, hold_limit=5
+    )
+    assert group.models == [C, H] and group.id.startswith("pgrp_")
+    pool.configure(pool.Settings(groups=[group]))
+    other = "gemini-4-neon"
+    for model in [C, H, other]:
+        pool.add(pool.Credit(model=model, amount=12, expires_at=now + 3600))
+    claim(3, C, now_ts=now)
+    claim(1, H, now_ts=now)
+    claim(3, other, now_ts=now)
+    with pytest.raises(
+        HTTPException, match=r"双模型.*4 分钟内最多领取 4 次.*还可领 0 次.*约 1 秒"
+    ) as exc:
+        claim(1, C, now_ts=now + 239)
+    assert exc.value.status_code == 429
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        status = (await client.get("/claim/status")).json()["public_pool"]
+    items = {r["model"]: r for r in status["models"]}
+    for model in [C, H]:
+        item = items[model]
+        assert (item["group_id"], item["group_name"]) == (group.id, group.name)
+        quota = item["claim_quota"]
+        assert 0 < quota.pop("reset_in_seconds") <= 240
+        assert quota == {
+            "window_minutes": 4,
+            "window_seconds": 240,
+            "limit": 4,
+            "used": 4,
+            "remaining": 0,
+        }
+        assert item["holding"] == {
+            "bucket": group.name,
+            "limit": 5,
+            "held": 4,
+            "remaining": 1,
+        }
+    assert items[other]["claim_quota"] is items[other]["holding"] is None
+    with pytest.raises(
+        HTTPException, match=r"双模型.*最多持有 5 次.*已持有 4 次.*还可领 1 次"
+    ) as exc:
+        claim(3, H, now_ts=now + 240)
+    assert exc.value.status_code == 400
+    claim(1, H, now_ts=now + 240)
+
+
+def test_scheduled_topup_and_no_retroactive_drop(player, monkeypatch):
+    reset = lottery.quota_day_end(time.time())
+    drop = reset + 60
+    ge = "ge/" + C
+    synced = []
+    monkeypatch.setattr(ge_channel, "sync_keys_to_ge", lambda: synced.append(True))
+    group = pool.PublicPoolGroup(
+        name="每日",
+        models=[C, H, ge],
+        daily_amount=8,
+        model_amounts={H: 4, ge: 2},
+        auto_drop_enabled=True,
+    )
+    settings = pool.Settings(groups=[group])
+    pool.configure(settings, now_ts=reset - 600)
+    pool.add(pool.Credit(model=C, amount=3, expires_at=None))
+    pool.add(pool.Credit(model=H, amount=2, expires_at=reset))
+    assert pool.tick_public_pool_scheduler(drop - 1) == []
+    status = routes_claim.build_claim_status(req(player), now_ts=drop)["public_pool"]
+    assert {r["model"]: r["remaining"] for r in status["models"]} == {C: 8, H: 4, ge: 2}
+    assert synced == [True]
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM public_batches WHERE created_at=?", (drop,)
+        ).fetchall()
+        assert {r["model"]: r["amount"] for r in rows} == {C: 5, H: 4, ge: 2}
+        assert all(r["expires_at"] == reset + 86400 for r in rows)
+    claim(3, now_ts=drop + 1)
+    pool.configure(settings, now_ts=drop + 2)
+    assert pool.tick_public_pool_scheduler(drop + 3) == []
+    stock = pool.snapshot(admin=True, now_ts=drop + 3)["models"]
+    assert next(r for r in stock if r["model"] == C)["remaining"] == 5
+    # Changing the hour or enabling an overdue group never backfills that evening.
+    late = reset + 9000
+    new = pool.PublicPoolGroup(
+        name="晚场", models=["gemini-4-neon"], daily_amount=9, auto_drop_enabled=True
+    )
+    settings.groups.append(new)
+    pool.configure(settings, now_ts=late)
+    assert pool.tick_public_pool_scheduler(late) == []
+    assert all(g["last_drop_date"] for g in pool.limits()["groups"])
+    new.drop_time_bjt = "18:00"
+    pool.configure(settings, now_ts=late + 86400)
+    assert pool.tick_public_pool_scheduler(late + 86400) == [group.id]
+    assert pool.tick_public_pool_scheduler(late + 2 * 86400) == [group.id, new.id]
+
+
 def test_claim_split_merge_rolling_quota_and_return(player):
+    configure_window()
     now = lottery.quota_day_end(time.time())
     end = now + 86400
     early = now + 3600
@@ -168,15 +309,19 @@ def test_claim_split_merge_rolling_quota_and_return(player):
         claim(now_ts=now + 599)
     assert err.value.status_code == 429 and "约 1 秒" in err.value.detail
     assert balance()["remaining"] == 14
-    assert pool.snapshot(UID, now_ts=now + 600)["claim_quota"] == {
+    assert pool.snapshot(UID, now_ts=now + 600)["models"][0]["claim_quota"] == {
         "limit": 7,
         "window_seconds": 600,
+        "window_minutes": 10,
         "used": 6,
         "remaining": 1,
         "reset_in_seconds": 1,
     }
     claim(now_ts=now + 600)
-    assert pool.snapshot(UID, now_ts=now + 1200)["claim_quota"]["remaining"] == 7
+    assert (
+        pool.snapshot(UID, now_ts=now + 1200)["models"][0]["claim_quota"]["remaining"]
+        == 7
+    )
 
 
 def test_claim_after_revocation_uses_new_grant_and_records_ip(player):
@@ -187,7 +332,8 @@ def test_claim_after_revocation_uses_new_grant_and_records_ip(player):
     claim(3)
     (new,) = db.list_active_grants_for_user(UID)
     assert new["id"] != old["id"] and new["quota_requests"] == 3
-    assert pool.snapshot(UID)["claim_quota"]["used"] == 4
+    assert pool.snapshot(UID)["models"][0]["claim_quota"] is None
+    assert pool.list_claims("all")["total_amount"] == 4
     with db.connect() as conn:
         assert (
             conn.execute(
@@ -210,6 +356,11 @@ def test_main_holding_shared_across_pg_ge_including_reservations(player):
         for prefix in ("", "ge/")
         for name in (C, H, "gemini-4-neon", "gemini-helium")
     ]
+    pool.configure(
+        pool.Settings(
+            groups=[pool.PublicPoolGroup(name="主力模型", models=models, hold_limit=10)]
+        )
+    )
     for model in models:
         pool.add(pool.Credit(model=model, amount=10, expires_at=now + 3600))
     claim(3, C, now_ts=now)
@@ -225,14 +376,14 @@ def test_main_holding_shared_across_pg_ge_including_reservations(player):
     )
     assert next(r for r in status["donatable"] if r["model"] == C)["public_max"] == 2
     with pytest.raises(
-        HTTPException, match="主力模型.*10 次.*已持有 10 次.*还可领 0 次.*放回"
+        HTTPException, match=r"主力模型.*10 次.*已持有 10 次.*还可领 0 次.*放回"
     ) as err:
         claim(1, "ge/" + H, now_ts=now + 600)
     assert err.value.status_code == 400
     with pytest.raises(HTTPException, match="额度不足"):
         gift(3)
     gift(2)
-    with pytest.raises(HTTPException, match="已持有 8 次.*还可领 2 次"):
+    with pytest.raises(HTTPException, match=r"已持有 8 次.*还可领 2 次"):
         claim(3, H, now_ts=now + 600)
     lease.settle(True)
     claim(3, H, now_ts=now + 600)
@@ -242,6 +393,12 @@ def test_main_holding_shared_across_pg_ge_including_reservations(player):
 def test_other_holding_shared_with_custom_models_and_independent_of_main(player):
     now = time.time()
     pg, ge, custom = "gemini-4-argon", "ge/gemini-4-argon", "donor/gemini-4-carbon"
+    pool.configure(
+        pool.Settings(
+            groups=[pool.PublicPoolGroup(name="主力模型", models=[C], hold_limit=10)],
+            ungrouped_policy=pool.ClaimPolicy(hold_limit=20),
+        )
+    )
     for model in (pg, ge, custom, C):
         pool.add(pool.Credit(model=model, amount=25, expires_at=now + 7200))
     for offset, model in [(0, pg), (600, ge)]:
@@ -251,12 +408,12 @@ def test_other_holding_shared_with_custom_models_and_independent_of_main(player)
         claim(n, custom, now_ts=now + 1200)
     now += 1800
     with pytest.raises(
-        HTTPException, match="其它模型.*20 次.*已持有 19 次.*还可领 1 次"
+        HTTPException, match=r"未分组.*20 次.*已持有 19 次.*还可领 1 次"
     ) as err:
         claim(3, ge, now_ts=now)
     assert err.value.status_code == 400
     claim(1, custom, now_ts=now)
-    with pytest.raises(HTTPException, match="已持有 20 次.*还可领 0 次"):
+    with pytest.raises(HTTPException, match=r"已持有 20 次.*还可领 0 次"):
         claim(1, pg, now_ts=now)
     claim(3, C, now_ts=now)
     space = {
@@ -270,6 +427,7 @@ def test_other_holding_shared_with_custom_models_and_independent_of_main(player)
 
 
 def test_holding_excludes_expired_revoked_and_personal_grants(player):
+    pool.configure(pool.Settings(ungrouped_policy=pool.ClaimPolicy(hold_limit=10)))
     now = time.time()
     issuance.direct(
         issuance.Direct(player_identifiers=[UID], quota_requests=50, allowed_models=[C])
@@ -299,7 +457,7 @@ def test_claim_validation_rollback_and_concurrency(player):
     pool.configure(pool.Settings(enabled=False))
     with pytest.raises(HTTPException, match="公共池已暂停"):
         claim()
-    pool.configure(pool.Settings())
+    configure_window()
     db.update_unified_token(player, {"unlimited_quota": True})
     with pytest.raises(HTTPException, match="常驻畅享"):
         claim()
@@ -317,7 +475,7 @@ def test_claim_validation_rollback_and_concurrency(player):
         assert sorted(executor.map(attempt, range(5))) == [200, 200, 429, 429, 429]
     claim()
     assert balance()["remaining"] == 1 and balance(H)["remaining"] == 14
-    assert pool.snapshot(UID)["claim_quota"]["used"] == 7
+    assert pool.snapshot(UID)["models"][0]["claim_quota"]["used"] == 7
 
 
 def test_public_notes_migration_only_once(player):
@@ -594,6 +752,7 @@ def test_mixed_gift_returns_public_first_and_records_only_personal_share(player)
 
 
 def test_repeated_returns_preserve_quota_panel_totals_and_real_usage(player):
+    configure_window()
     pool.add(pool.Credit(model=C, amount=3, expires_at=time.time() + 3600))
     for _ in range(2):
         claim()
@@ -667,6 +826,7 @@ def test_donor_guard(player, invalid):
 
 @pytest.mark.asyncio
 async def test_claim_donate(player):
+    configure_window()
     db.update_unified_token(player, {"quota_requests": 2, "allowed_models": [C]})
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -688,7 +848,7 @@ async def test_claim_donate(player):
         )
         assert response.status_code == 200
         data = response.json()["status"]["public_pool"]
-        assert data["claim_quota"]["remaining"] == 6
+        assert data["models"][0]["claim_quota"]["remaining"] == 6
         assert data["donatable"] == [
             {"model": C, "max": 2, "public_max": 1, "own_max": 1}
         ]
@@ -697,7 +857,7 @@ async def test_claim_donate(player):
         response = await client.post(url, json=back)
         assert response.status_code == 200
         status = response.json()["status"]
-        assert status["public_pool"]["claim_quota"]["remaining"] == 6
+        assert status["public_pool"]["models"][0]["claim_quota"]["remaining"] == 6
         assert not status["active_keys"][0]["active_grants"]
         assert (await client.post(url, json=back)).status_code == 400
         assert db.get_managed_token(player)["used_requests"] == 1

@@ -1666,7 +1666,6 @@ function renderPublicPool() {
     }
   }
   if (!pool.enabled) return;
-  const quota = pool.claim_quota;
   const unverified = statusLoaded && (!appStatus.authenticated || !appStatus.verified);
   const unlimited = appStatus.active_keys.some(k => k.source === 'user' && k.unlimited_quota);
   const reason = unlimited ? '专属密钥已是常驻畅享额度，无需领取' : appStatus.key_disabled ? '当前专属密钥已停用' : '';
@@ -1676,12 +1675,18 @@ function renderPublicPool() {
     toggle.setAttribute('aria-expanded', String(open));
     box.inert = !open;
     setText(toggle.lastElementChild, '余 ' + item.remaining + ' 次');
-    const holding = item.holding;
-    const space = holding ? ` · ${holding.bucket}已持有 ${holding.held} / ${holding.limit} 次` : '';
-    const hint = unverified ? '验证身份后可领 · 10 分钟限领 7 次'
-      : `10 分钟领取余量 ${quota.remaining} / ${quota.limit} 次${space}${holding?.remaining === 0 ? '，请先使用或放回' : ''}`;
-    setText($('small', box), reason || hint);
-    const available = unverified ? quota.limit : Math.min(quota.remaining, holding?.remaining ?? Infinity);
+    const { claim_quota: quota, holding } = item;
+    const hint = [item.group_name || '未分组'];
+    if (unverified) hint.push('验证身份后可领');
+    if (quota) hint.push(unverified
+      ? `${quota.window_minutes} 分钟限领 ${quota.limit} 次`
+      : `${quota.window_minutes} 分钟余 ${quota.remaining}/${quota.limit} 次`);
+    if (holding) hint.push(unverified
+      ? `组内最多持有 ${holding.limit} 次`
+      : `组内已持有 ${holding.held}/${holding.limit} 次${holding.remaining === 0 ? '，请先使用或放回' : ''}`);
+    if (!quota && !holding) hint.push('当前分组不限领取频率与持有上限');
+    setText($('small', box), reason || hint.join(' · '));
+    const available = Math.min(quota?.remaining ?? Infinity, holding?.remaining ?? Infinity);
     for (const btn of box.querySelectorAll('button')) {
       btn.disabled = poolBusy || !!reason || Math.min(item.remaining, available) < Number(btn.value);
     }

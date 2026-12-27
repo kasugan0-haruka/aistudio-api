@@ -338,6 +338,7 @@ async def get_available_models_catalog(
 
 @router.get("/public-pool")
 def get_public_pool():
+    public_pool.tick_public_pool_scheduler()
     return public_pool.snapshot(admin=True)
 
 
@@ -356,6 +357,18 @@ def add_public_credit(req: public_pool.Credit):
 @router.post("/public-pool/clear")
 def clear_public_credit(req: public_pool.Clear):
     public_pool.clear(req.model)
+    return get_public_pool()
+
+
+@router.post("/public-pool/groups/{group_id}/topup")
+def topup_public_group(group_id: str):
+    public_pool.update_group_stock(group_id)
+    return get_public_pool()
+
+
+@router.post("/public-pool/groups/{group_id}/clear")
+def clear_public_group(group_id: str):
+    public_pool.update_group_stock(group_id, clear=True)
     return get_public_pool()
 
 

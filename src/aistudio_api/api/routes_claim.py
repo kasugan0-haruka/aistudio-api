@@ -389,7 +389,9 @@ def _negotiate_portal_encoding(accept_enc: str | None) -> str | None:
         elif coding == "*":
             star_q = q if star_q is None else max(star_q, q)
     eff_gzip = gzip_q if gzip_q is not None else (star_q if star_q is not None else 0.0)
-    eff_ident = ident_q if ident_q is not None else (star_q if star_q is not None else 1.0)
+    eff_ident = (
+        ident_q if ident_q is not None else (star_q if star_q is not None else 1.0)
+    )
     if eff_gzip <= 0.0 and eff_ident <= 0.0:
         return None
     if eff_gzip > 0.0 and eff_gzip >= eff_ident:
@@ -413,7 +415,9 @@ def _etag_matches(header_val: str | None, etag: str) -> bool:
     return False
 
 
-def _cached_portal_text_gzip(candidate: Path, st_mtime_ns: int, st_size: int) -> tuple[str, bytes]:
+def _cached_portal_text_gzip(
+    candidate: Path, st_mtime_ns: int, st_size: int
+) -> tuple[str, bytes]:
     key = str(candidate)
     with _portal_gzip_lock:
         hit = _portal_gzip_cache.get(key)
@@ -429,7 +433,9 @@ def _cached_portal_text_gzip(candidate: Path, st_mtime_ns: int, st_size: int) ->
     return etag, gz
 
 
-def _serve_portal_static(relative_path: str, request: Request | None = None) -> Response:
+def _serve_portal_static(
+    relative_path: str, request: Request | None = None
+) -> Response:
     root = _PORTAL_DIR.resolve()
     candidate = (root / relative_path).resolve()
     suffix = candidate.suffix.lower()
@@ -462,7 +468,11 @@ def _serve_portal_static(relative_path: str, request: Request | None = None) -> 
             if _etag_matches(request.headers.get("if-none-match"), etag):
                 return Response(
                     status_code=304,
-                    headers={"Cache-Control": cache_control, "ETag": etag, "Vary": "Accept-Encoding"},
+                    headers={
+                        "Cache-Control": cache_control,
+                        "ETag": etag,
+                        "Vary": "Accept-Encoding",
+                    },
                 )
             return Response(
                 content=gz,
@@ -477,25 +487,31 @@ def _serve_portal_static(relative_path: str, request: Request | None = None) -> 
         resp = FileResponse(candidate, media_type=media_type, stat_result=st)
         resp.headers["Cache-Control"] = cache_control
         resp.headers["Vary"] = "Accept-Encoding"
-        if _etag_matches(request.headers.get("if-none-match"), resp.headers.get("etag", "")):
+        if _etag_matches(
+            request.headers.get("if-none-match"), resp.headers.get("etag", "")
+        ):
             return Response(
                 status_code=304,
                 headers={
                     k: v
                     for k, v in resp.headers.items()
-                    if k.lower() in ("cache-control", "etag", "last-modified", "expires", "vary")
+                    if k.lower()
+                    in ("cache-control", "etag", "last-modified", "expires", "vary")
                 },
             )
         return resp
     resp = FileResponse(candidate, media_type=media_type, stat_result=st)
     resp.headers["Cache-Control"] = cache_control
-    if request is not None and _etag_matches(request.headers.get("if-none-match"), resp.headers.get("etag", "")):
+    if request is not None and _etag_matches(
+        request.headers.get("if-none-match"), resp.headers.get("etag", "")
+    ):
         return Response(
             status_code=304,
             headers={
                 k: v
                 for k, v in resp.headers.items()
-                if k.lower() in ("cache-control", "etag", "last-modified", "expires", "vary")
+                if k.lower()
+                in ("cache-control", "etag", "last-modified", "expires", "vary")
             },
         )
     return resp
@@ -550,8 +566,9 @@ def build_claim_status(
     user_info: dict[str, str] | None = None
     user_roles: list[str] = []
 
+    public_pool.tick_public_pool_scheduler(now_ts=now)
     if user_record is not None and uid is not None:
-        # Only verified requests advance draws before loading keys. Guests are read-only.
+        # Only verified requests advance lottery draws before loading keys.
         lottery.tick_lottery_scheduler(now_ts=now)
         user_info = {
             "discord_id": user_record["discord_id"],
@@ -642,7 +659,9 @@ async def claim_portal_page(request: Request) -> Response:
                 headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
             )
         else:
-            resp = FileResponse(index_file, media_type="text/html; charset=utf-8", stat_result=st)
+            resp = FileResponse(
+                index_file, media_type="text/html; charset=utf-8", stat_result=st
+            )
             resp.headers["Vary"] = "Accept-Encoding"
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     else:
