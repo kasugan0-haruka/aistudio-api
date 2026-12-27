@@ -8,8 +8,27 @@ import time
 import zlib
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 
 from . import network, rules, schema as s, snapshots, text
+
+
+@lru_cache(maxsize=8192)
+def _decode_snapshot(
+    raw_z: bytes,
+) -> tuple[dict, list[str], frozenset[str], str]:
+    data = json.loads(zlib.decompress(raw_z))
+    core_raw = snapshots.core(data)
+    core_hex = s.digest(core_raw).hex() if core_raw else ""
+    return data, list(data), frozenset(network.exits(data)), core_hex
+
+
+@lru_cache(maxsize=16384)
+def _decode_turn_evidence(
+    raw_meta: str,
+) -> tuple[dict, tuple[list, ...], tuple[list, ...]]:
+    ev = json.loads(raw_meta)["_evidence"]
+    return ev, tuple(ev["in_hits"]), tuple(ev["out_anchors"])
 
 
 @dataclass
@@ -136,29 +155,51 @@ class Index:
                     for other in owners[aid]:
                         self.pairs.add((min(other, sid), max(other, sid)))
                     owners[aid].append(sid)
-            # Start with receiver postings globally. With a focus, look up both
-            # directions through the subject and (kind,digest) indexes.
-            directions = [(text.ECHO_MATCH, text.OUTPUT_ANCHOR)]
-            if focus is not None:
-                directions.append((text.OUTPUT_ANCHOR, text.ECHO_MATCH))
-            for mine, other in directions:
-                origin = "a" if mine == text.OUTPUT_ANCHOR else "b"
-                for x, y in c.execute(
-                    f"""SELECT DISTINCT p.subject_id,q.subject_id FROM ev_posting p
-                    JOIN ev_atom a ON a.atom_id=p.atom_id
-                    JOIN ev_atom b ON b.digest=a.digest AND b.kind=?
-                    JOIN ev_posting q ON q.atom_id=b.atom_id
-                    WHERE a.kind=? AND {origin}.owner_count BETWEEN 1 AND 2
-                    AND p.subject_id<>q.subject_id {"AND p.subject_id=?" if focus is not None else ""}""",
-                    (other, mine, *(() if focus is None else (focus,))),
+            # Start with rare ECHO_MATCH atoms so SQLite never scans all 1M OUTPUT_ANCHORs.
+            if focus is None:
+                echo_pairs = c.execute(
+                    """SELECT DISTINCT p.subject_id, q.subject_id
+                    FROM ev_atom a
+                    CROSS JOIN ev_atom b ON b.kind=? AND b.digest=a.digest
+                    CROSS JOIN ev_posting p ON p.atom_id=a.atom_id
+                    CROSS JOIN ev_posting q ON q.atom_id=b.atom_id
+                    WHERE a.kind=? AND a.owner_count>0 AND b.owner_count BETWEEN 1 AND 2
+                    AND p.subject_id<>q.subject_id""",
+                    (text.OUTPUT_ANCHOR, text.ECHO_MATCH),
+                ).fetchall()
+            else:
+                echo_pairs = c.execute(
+                    """SELECT DISTINCT p.subject_id, q.subject_id
+                    FROM ev_posting p
+                    CROSS JOIN ev_atom a ON a.atom_id=p.atom_id
+                    CROSS JOIN ev_atom b ON b.kind=? AND b.digest=a.digest
+                    CROSS JOIN ev_posting q ON q.atom_id=b.atom_id
+                    WHERE p.subject_id=? AND a.kind=? AND b.owner_count BETWEEN 1 AND 2
+                    AND q.subject_id<>p.subject_id
+                    UNION
+                    SELECT DISTINCT q.subject_id, p.subject_id
+                    FROM ev_atom a
+                    CROSS JOIN ev_atom b ON b.kind=? AND b.digest=a.digest
+                    CROSS JOIN ev_posting q ON q.atom_id=b.atom_id
+                    CROSS JOIN ev_posting p ON p.atom_id=a.atom_id
+                    WHERE a.kind=? AND a.owner_count>0 AND b.owner_count BETWEEN 1 AND 2
+                    AND q.subject_id=? AND p.subject_id<>q.subject_id""",
+                    (
+                        text.OUTPUT_ANCHOR,
+                        focus,
+                        text.ECHO_MATCH,
+                        text.OUTPUT_ANCHOR,
+                        text.ECHO_MATCH,
+                        focus,
+                    ),
+                ).fetchall()
+            for x, y in echo_pairs:
+                if pool is not None and (
+                    self.players[x].uid not in pool or self.players[y].uid not in pool
                 ):
-                    if pool is not None and (
-                        self.players[x].uid not in pool
-                        or self.players[y].uid not in pool
-                    ):
-                        continue
-                    self.pairs.add((min(x, y), max(x, y)))
-                    text_players.update((x, y))
+                    continue
+                self.pairs.add((min(x, y), max(x, y)))
+                text_players.update((x, y))
             needed = {i for pair in self.pairs for i in pair}
             if focus is not None and gateways:
                 needed.add(focus)
@@ -192,9 +233,12 @@ class Index:
             "SELECT * FROM ev_snapshot WHERE subject_id IN (SELECT value FROM json_each(?)) ORDER BY last_at DESC,snapshot_id DESC",
             args,
         ):
-            data = json.loads(zlib.decompress(r["raw_z"]))
+            cached_data, observed_keys, snap_exits, core_hex = _decode_snapshot(
+                bytes(r["raw_z"])
+            )
+            data = cached_data.copy()
             # Pre-upgrade snapshots have no auxiliary exit postings.
-            proxies.update(network.exits(data))
+            proxies.update(snap_exits)
             for name in ("gateway_ip", "cn_direct_ip", "ipv6"):
                 ip = data.get(name)
                 if ip and ip not in hosts:
@@ -214,15 +258,38 @@ class Index:
                         )
                     },
                     "fields": data,
-                    "observed": list(data),
+                    "observed": list(observed_keys),
+                    "_core_hex": core_hex,
                 }
             )
-        for r in c.execute(
-            """SELECT p.*,a.kind,a.digest,a.raw_value,a.owner_count FROM ev_posting p
-                JOIN ev_atom a USING(atom_id) WHERE p.subject_id IN (SELECT value FROM json_each(?))""",
-            args,
-        ):
-            player = self.players[r["subject_id"]]
+        if focus is None and selected is None:
+            rule_kinds = (
+                *(s.KINDS[k] for k in ("cookie_did", "storage_did", "etag_did")),
+                *(s.KINDS[k] for k in network.DIRECT),
+                snapshots.CORE,
+                snapshots.EXTRA,
+                text.ECHO_MATCH,
+            )
+            posting_rows = c.execute(
+                """SELECT p.subject_id,p.first_at,p.last_at,p.out_first_at,p.hour_ring,
+                          a.kind,a.digest,a.raw_value,a.owner_count
+                FROM ev_atom a CROSS JOIN ev_posting p ON p.atom_id=a.atom_id
+                WHERE a.kind IN (?,?,?,?,?,?,?,?) AND a.owner_count>0""",
+                rule_kinds,
+            )
+        else:
+            posting_rows = c.execute(
+                """SELECT p.subject_id,p.first_at,p.last_at,p.out_first_at,p.hour_ring,
+                          a.kind,a.digest,a.raw_value,a.owner_count
+                FROM ev_posting p JOIN ev_atom a USING(atom_id)
+                WHERE p.subject_id IN (SELECT value FROM json_each(?)) AND a.kind<>?""",
+                (*args, text.OUTPUT_ANCHOR),
+            )
+        for r in posting_rows:
+            sid = r["subject_id"]
+            if sid not in needed:
+                continue
+            player = self.players[sid]
             kind = r["kind"]
             h = r["digest"].hex()
             counts[kind, h] = r["owner_count"]
@@ -245,12 +312,23 @@ class Index:
                     "last_at": r["last_at"],
                     "times": s.times(r["hour_ring"]),
                 }
-            if kind == text.OUTPUT_ANCHOR:
-                player.generated[h] = r["out_first_at"]
             elif kind == text.ECHO_MATCH:
                 player.received.add(h)
         if not text_players:
             return
+        for sid, out_first_at, raw_digest, owner_count in c.execute(
+            """SELECT q.subject_id, q.out_first_at, b.digest, b.owner_count
+            FROM ev_atom a
+            CROSS JOIN ev_atom b ON b.kind=? AND b.digest=a.digest
+            CROSS JOIN ev_posting q ON q.atom_id=b.atom_id
+            WHERE a.kind=? AND a.owner_count>0 AND b.owner_count BETWEEN 1 AND 2""",
+            (text.OUTPUT_ANCHOR, text.ECHO_MATCH),
+        ):
+            if sid not in text_players:
+                continue
+            h = raw_digest.hex()
+            counts[text.OUTPUT_ANCHOR, h] = owner_count
+            self.players[sid].generated[h] = out_first_at
         now = time.time()
         for request, sid, end, raw_meta, has_body, has_output in c.execute(
             """SELECT request_id,subject_id,created_at,meta_json,body_z IS NOT NULL,
@@ -261,13 +339,31 @@ class Index:
             AND (body_z IS NOT NULL OR out_z IS NOT NULL) ORDER BY created_at DESC,rowid DESC""",
             (now - 30 * s.DAY, now, s.encode(sorted(text_players))),
         ):
-            ev = json.loads(raw_meta)["_evidence"]
-            if not has_body:
-                ev["in_hits"] = []
-            if not has_output:
-                ev["out_anchors"] = []
-            ev.update(id=request, at=ev["started"], end=end)
-            self.players[sid].turns.append(ev)
+            player = self.players[sid]
+            base_ev, raw_in, raw_out = _decode_turn_evidence(raw_meta)
+            if selected is None:
+                in_hits = (
+                    [x for x in raw_in if x[0] in player.received] if has_body else []
+                )
+                out_anchors = (
+                    [x for x in raw_out if x[0] in player.generated]
+                    if has_output
+                    else []
+                )
+                if not in_hits and not out_anchors:
+                    continue
+            else:
+                in_hits = list(raw_in) if has_body else []
+                out_anchors = list(raw_out) if has_output else []
+            ev = base_ev.copy()
+            ev.update(
+                id=request,
+                at=base_ev["started"],
+                end=end,
+                in_hits=in_hits,
+                out_anchors=out_anchors,
+            )
+            player.turns.append(ev)
 
     def evaluate(self, pair: tuple[int, int]) -> Assessment:
         if 0 in pair:  # A known account without any observations.

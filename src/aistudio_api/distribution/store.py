@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, overload
 
@@ -300,6 +301,7 @@ def normalize_client_ip(value: str | None) -> str:
         return "unknown"
 
 
+@lru_cache(maxsize=16384)
 def is_player_ip(value: str | None) -> bool:
     """内网地址可关联，回环、未指定及其他占位地址不可关联。"""
     try:

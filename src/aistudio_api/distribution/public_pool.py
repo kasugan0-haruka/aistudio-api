@@ -134,7 +134,11 @@ class Settings(Limits):
     enabled: bool = True
     model_limits: dict[Model, Limits] = Field(default_factory=dict)
     groups: list[PublicPoolGroup] = Field(default_factory=list)
-    ungrouped_policy: ClaimPolicy = Field(default_factory=ClaimPolicy)
+    ungrouped_policy: ClaimPolicy = Field(
+        default_factory=lambda: ClaimPolicy(
+            window_minutes=10, window_limit=7, hold_limit=10
+        )
+    )
 
     @model_validator(mode="after")
     def unique_groups(self):

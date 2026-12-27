@@ -144,15 +144,24 @@ def test_legacy_pool_defaults_and_disabled_limits(player):
     data = pool.snapshot(admin=True)
     assert data["groups"] == [] and data["max_concurrency"] == 14
     assert data["ungrouped_policy"] == {
-        "window_minutes": 0,
-        "window_limit": 0,
-        "hold_limit": 0,
+        "window_minutes": 10,
+        "window_limit": 7,
+        "hold_limit": 10,
     }
     pool.add(pool.Credit(model=C, amount=30, expires_at=time.time() + 3600))
-    for _ in range(8):
-        claim(3)
+    claim(3)
     item = pool.snapshot(UID)["models"][0]
     assert item["group_id"] is None and item["group_name"] == "未分组"
+    assert (
+        item["claim_quota"]["limit"] == 7
+        and item["claim_quota"]["remaining"] == 4
+        and item["holding"]["limit"] == 10
+        and item["holding"]["held"] == 3
+    )
+    pool.configure(pool.Settings(ungrouped_policy=pool.ClaimPolicy()))
+    for _ in range(7):
+        claim(3)
+    item = pool.snapshot(UID)["models"][0]
     assert item["claim_quota"] is item["holding"] is None
     for minutes, limit in [(0, 1), (10, 0)]:
         pool.configure(
@@ -212,7 +221,12 @@ async def test_group_claim_status_and_shared_limits(player):
             "held": 4,
             "remaining": 1,
         }
-    assert items[other]["claim_quota"] is items[other]["holding"] is None
+    assert (
+        items[other]["claim_quota"]["limit"] == 7
+        and items[other]["claim_quota"]["used"] == 3
+        and items[other]["holding"]["limit"] == 10
+        and items[other]["holding"]["held"] == 3
+    )
     with pytest.raises(
         HTTPException, match=r"双模型.*最多持有 5 次.*已持有 4 次.*还可领 1 次"
     ) as exc:
@@ -332,7 +346,7 @@ def test_claim_after_revocation_uses_new_grant_and_records_ip(player):
     claim(3)
     (new,) = db.list_active_grants_for_user(UID)
     assert new["id"] != old["id"] and new["quota_requests"] == 3
-    assert pool.snapshot(UID)["models"][0]["claim_quota"] is None
+    assert pool.snapshot(UID)["models"][0]["claim_quota"]["used"] == 4
     assert pool.list_claims("all")["total_amount"] == 4
     with db.connect() as conn:
         assert (
@@ -1006,6 +1020,13 @@ async def test_list_claims_grouping_intervals_no_ip_and_red_flags(player):
 
     other = "gemini-4-argon"
     pool.add(pool.Credit(model=other, amount=200, expires_at=base + 86400))
+    pool.configure(
+        pool.Settings(
+            ungrouped_policy=pool.ClaimPolicy(
+                window_minutes=10, window_limit=7, hold_limit=20
+            )
+        )
+    )
 
     # UID 1 快速领满 7 次，隔一笔散领后在其它模型慢速领满 7 次。
     for offset, amt, mdl in [

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from collections import defaultdict
 from functools import lru_cache
@@ -96,18 +97,30 @@ def _summaries(_path: Path, _generation: int) -> dict[str, dict]:
         return result
 
 
+_summary_lock = threading.Lock()
+
+
 def summaries(q: str) -> tuple[dict[str, dict], set[str]]:
-    barrier()
-    result = _summaries(db.db_path(), archiver.write_gen)
+    if not archiver.flush(0.25 if q else 1.5):
+        s.logger.warning("观测归档刷新超时，继续读取已提交的数据")
+    with _summary_lock:
+        result = _summaries(db.db_path(), archiver.write_gen)
     matches: set[str] = set()
     if q:
         q = q.casefold()
+        ascii_or_caseless = q.isascii() or q == q.upper()
+        atom_filter = "AND instr(lower(a.raw_value), ?)>0" if ascii_or_caseless else ""
+        params = (len(s.FIELDS), q) if ascii_or_caseless else (len(s.FIELDS),)
         with s.read_only() as c:
             for uid, raw in c.execute(
-                """SELECT account_uid,raw_value FROM ev_posting JOIN ev_atom USING(atom_id)
-                JOIN ev_subject USING(subject_id) WHERE kind<? AND witness_snapshot_id IS NOT NULL
-                AND EXISTS(SELECT 1 FROM ev_snapshot WHERE snapshot_id=witness_snapshot_id AND subject_id=ev_posting.subject_id)""",
-                (len(s.FIELDS),),
+                f"""SELECT s.account_uid, a.raw_value
+                FROM ev_atom a
+                CROSS JOIN ev_posting p ON p.atom_id=a.atom_id
+                CROSS JOIN ev_subject s ON s.subject_id=p.subject_id
+                WHERE a.kind>=0 AND a.kind<? AND a.owner_count>0 {atom_filter}
+                AND p.witness_snapshot_id IS NOT NULL
+                AND EXISTS(SELECT 1 FROM ev_snapshot snap WHERE snap.snapshot_id=p.witness_snapshot_id AND snap.subject_id=p.subject_id)""",
+                params,
             ):
                 value = json.loads(raw)
                 if any(

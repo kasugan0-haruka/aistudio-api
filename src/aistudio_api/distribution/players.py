@@ -168,22 +168,49 @@ def _stats(uid=None, query=""):
                 "WHERE discord_id=? OR (COALESCE(discord_id,'')='' AND caller=?)"
             )
             call_params = (uid, label)
-        for r in conn.execute(
-            f"""SELECT discord_id, CASE WHEN COALESCE(discord_id,'')='' THEN caller END AS legacy,
-                MAX(started_at),
-                SUM(CASE WHEN started_at >= (CASE WHEN channel='ge' THEN ? ELSE ? END) THEN -json_extract(event_json,'$.settlement_delta') ELSE 0 END),
-                SUM(CASE WHEN started_at>=? AND json_extract(event_json,'$.status')!='ok' THEN 1 ELSE 0 END)
-                FROM call_events {call_clause} GROUP BY discord_id,legacy""",
-            (ge_start, start, now - 86400, *call_params),
-        ):
-            owner = r[0] or labels.get(r[1])
-            if owner:
-                stats = values[owner]
-                stats.update(
-                    last=max(r[2], stats.get("last", 0)),
-                    used=stats.get("used", 0) + (r[3] or 0),
-                    errors=stats.get("errors", 0) + r[4],
-                )
+            for r in conn.execute(
+                f"""SELECT discord_id, CASE WHEN COALESCE(discord_id,'')='' THEN caller END AS legacy,
+                    MAX(started_at),
+                    SUM(CASE WHEN started_at >= (CASE WHEN channel='ge' THEN ? ELSE ? END) THEN -json_extract(event_json,'$.settlement_delta') ELSE 0 END),
+                    SUM(CASE WHEN started_at>=? AND json_extract(event_json,'$.status')!='ok' THEN 1 ELSE 0 END)
+                    FROM call_events {call_clause} GROUP BY discord_id,legacy""",
+                (ge_start, start, now - 86400, *call_params),
+            ):
+                owner = r[0] or labels.get(r[1])
+                if owner:
+                    stats = values[owner]
+                    stats.update(
+                        last=max(r[2], stats.get("last", 0)),
+                        used=stats.get("used", 0) + (r[3] or 0),
+                        errors=stats.get("errors", 0) + r[4],
+                    )
+        else:
+            # Covering-index scan for all-time last_used_at without touching event_json pages.
+            for r in conn.execute(
+                "SELECT discord_id, MAX(started_at) FROM call_events WHERE COALESCE(discord_id,'')<>'' GROUP BY discord_id"
+            ):
+                values[r[0]]["last"] = r[1]
+            for r in conn.execute(
+                "SELECT caller, MAX(started_at) FROM call_events WHERE COALESCE(discord_id,'')='' GROUP BY caller"
+            ):
+                owner = labels.get(r[0])
+                if owner:
+                    values[owner]["last"] = max(r[1], values[owner].get("last", 0))
+            cutoff = min(ge_start, start, now - 86400)
+            for r in conn.execute(
+                """SELECT discord_id, CASE WHEN COALESCE(discord_id,'')='' THEN caller END AS legacy,
+                    SUM(CASE WHEN started_at >= (CASE WHEN channel='ge' THEN ? ELSE ? END) THEN -json_extract(event_json,'$.settlement_delta') ELSE 0 END),
+                    SUM(CASE WHEN started_at>=? AND json_extract(event_json,'$.status')!='ok' THEN 1 ELSE 0 END)
+                    FROM call_events WHERE started_at>=? GROUP BY discord_id,legacy""",
+                (ge_start, start, now - 86400, cutoff),
+            ):
+                owner = r[0] or labels.get(r[1])
+                if owner:
+                    stats = values[owner]
+                    stats.update(
+                        used=stats.get("used", 0) + (r[2] or 0),
+                        errors=stats.get("errors", 0) + r[3],
+                    )
         for r in conn.execute(
             f"SELECT discord_id,SUM(used_requests) FROM token_grants {clause} GROUP BY discord_id",
             params,
@@ -237,33 +264,36 @@ def players(q, filter_by, limit, offset):
     summaries, matches = evidence.summaries(q)
     rows = []
     for t in db.list_unified_tokens():
-        info = stats[t["player_id"]]
-        row = _player(t, groups.get(t["group_id"], groups["default"]), info)
-        summary = summaries.get(t["player_id"], evidence.summary())
-        row["evidence_summary"] = summary
-        last_ip = row["last_ip"] or ""
+        uid = t["player_id"]
+        info = stats[uid]
+        group = groups.get(t["group_id"], groups["default"])
+        last_ip = info.get("last_ip") or ""
         footprint_match = info.get("footprint_match") or (
             ip == last_ip if ip != "unknown" else q in last_ip
         )
+        display_name = t["discord_display_name"] or t["name"]
         if (
             q
             and q not in t["name"].casefold()
             and not footprint_match
-            and t["player_id"] not in matches
+            and uid not in matches
             and not any(
-                q in str(row[k] or "").casefold()
-                for k in (
-                    "display_name",
-                    "player_id",
-                    "discord_username",
-                    "discord_id",
-                    "group_id",
-                    "group_name",
-                    "key_suffix",
+                q in str(val or "").casefold()
+                for val in (
+                    display_name,
+                    uid,
+                    t["discord_username"],
+                    t["discord_id"],
+                    group["id"],
+                    group["name"],
+                    t["key"][-4:],
                 )
             )
         ):
             continue
+        row = _player(t, group, info)
+        summary = summaries.get(uid, evidence.summary())
+        row["evidence_summary"] = summary
         if {
             "all": True,
             "disabled": not row["enabled"],

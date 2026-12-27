@@ -99,27 +99,40 @@ function compareSelected() {
 }
 
 let seq = 0
+let listAbort: AbortController | null = null
+
 async function fetchPlayers() {
+  listAbort?.abort()
+  const controller = new AbortController()
+  listAbort = controller
   const current = ++seq
   playersLoading.value = true
   try {
-    const res = await distributionApi.listPlayers({
-      q: playerQuery.value.trim(),
-      filter: playerFilter.value,
-      limit: pageSize,
-      offset: (currentPage.value - 1) * pageSize,
-    })
+    const res = await distributionApi.listPlayers(
+      {
+        q: playerQuery.value.trim(),
+        filter: playerFilter.value,
+        limit: pageSize,
+        offset: (currentPage.value - 1) * pageSize,
+      },
+      controller.signal
+    )
     if (current !== seq) return
     players.value = res.items || []
     playersTotal.value = res.total || 0
   } catch (err: unknown) {
-    if (current === seq) toast.error(err instanceof Error ? err.message : '加载玩家账本失败')
+    if (controller.signal.aborted || current !== seq) return
+    toast.error(err instanceof Error ? err.message : '加载玩家账本失败')
   } finally {
-    if (current === seq) playersLoading.value = false
+    if (current === seq) {
+      playersLoading.value = false
+      if (listAbort === controller) listAbort = null
+    }
   }
 }
 
 watch(playerQuery, () => {
+  listAbort?.abort()
   seq++
   clearTimeout(searchTimer)
   searchTimer = setTimeout(() => {
@@ -196,6 +209,7 @@ async function ensureCatalogLoaded() {
 usePolling(
   async () => {
     if (activeSubView.value === 'players') {
+      if (playersLoading.value) return
       await fetchPlayers()
     } else {
       await fetchGroups()
@@ -204,6 +218,11 @@ usePolling(
   12000,
   { key: 'players_view_poll' }
 )
+
+onUnmounted(() => {
+  clearTimeout(searchTimer)
+  listAbort?.abort()
+})
 
 function onGlobalRefresh() {
   void fetchPlayers()

@@ -141,7 +141,7 @@ function createGroup() {
   draft.value.groups.push({
     id, name: '模型分组 ' + (draft.value.groups.length + 1), models: [],
     auto_drop_enabled: false, drop_time_bjt: '16:01', daily_amount: 50,
-    model_amounts: {}, window_minutes: 0, window_limit: 0, hold_limit: 0, last_drop_date: '',
+    model_amounts: {}, window_minutes: 10, window_limit: 7, hold_limit: 10, last_drop_date: '',
   })
   selectedId.value = id
   dirty.value = true

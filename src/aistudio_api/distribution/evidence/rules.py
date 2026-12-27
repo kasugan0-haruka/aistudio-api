@@ -178,28 +178,46 @@ class _Matches:
 
 
 def _terminal(left: Player, right: Player, facts: Facts, matches: _Matches) -> None:
-    for a, b in product(left.snapshots, right.snapshots):
-        x, y = a["fields"], b["fields"]
-        core = env.core(x)
-        if not core or core != env.core(y):
+    if not left.snapshots or not right.snapshots:
+        return
+    right_by_core: dict[str, list[dict]] = defaultdict(list)
+    for b in right.snapshots:
+        key = b.get("_core_hex")
+        if key is None:
+            core_raw = env.core(b["fields"])
+            key = s.digest(core_raw).hex() if core_raw else ""
+        if key:
+            right_by_core[key].append(b)
+    if not right_by_core:
+        return
+    for a in left.snapshots:
+        key = a.get("_core_hex")
+        if key is None:
+            core_raw = env.core(a["fields"])
+            key = s.digest(core_raw).hex() if core_raw else ""
+        if not key or key not in right_by_core:
             continue
-        key = s.digest(core).hex()
         k = facts.count(env.CORE, key)
-        if not (2 <= k <= 8 and _desktop(x) and _desktop(y)):
+        x = a["fields"]
+        if not (2 <= k <= 8 and _desktop(x)):
             continue
-        marks = _personal(x, y, k, facts)
-        if marks:
-            matches.add(
-                "M2",
-                {
-                    "k": k,
-                    "n": facts.n((*env.HARDWARE, *env.RENDER)),
-                    "markers": marks,
-                    "snapshots": [a["snapshot_id"], b["snapshot_id"]],
-                    "window": [a["last_at"], b["last_at"]],
-                },
-                {f"M2:{key}"},
-            )
+        for b in right_by_core[key]:
+            y = b["fields"]
+            if not _desktop(y):
+                continue
+            marks = _personal(x, y, k, facts)
+            if marks:
+                matches.add(
+                    "M2",
+                    {
+                        "k": k,
+                        "n": facts.n((*env.HARDWARE, *env.RENDER)),
+                        "markers": marks,
+                        "snapshots": [a["snapshot_id"], b["snapshot_id"]],
+                        "window": [a["last_at"], b["last_at"]],
+                    },
+                    {f"M2:{key}"},
+                )
 
 
 def _fixed_ips(player: Player, facts: Facts) -> dict[tuple[str, str], set[float]]:

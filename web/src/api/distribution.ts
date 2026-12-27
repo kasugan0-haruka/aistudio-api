@@ -445,14 +445,14 @@ export const distributionApi = {
     )
   },
 
-  listPlayers(query: PlayersListQuery = {}): Promise<PlayersListResponse> {
+  listPlayers(query: PlayersListQuery = {}, signal?: AbortSignal): Promise<PlayersListResponse> {
     const qs = buildQueryString({
       q: query.q,
       filter: query.filter,
       limit: query.limit ?? 200,
       offset: query.offset ?? 0,
     })
-    return request<PlayersListResponse>(`/api/distribution/players${qs}`)
+    return request<PlayersListResponse>(`/api/distribution/players${qs}`, { signal })
   },
 
   getPlayerDetail(playerId: string): Promise<PlayerDetailResponse> {
