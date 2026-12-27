@@ -996,3 +996,211 @@ def test_portal_mobile_slim_vertical_list_scroll_and_desktop_preserved():
             desk_ctx.close()
         finally:
             browser.close()
+
+
+def test_portal_copy_fallback_and_manual_reveal():
+    playwright = pytest.importorskip("playwright.sync_api")
+    portal_dir = PORTAL.parent
+    mime = {
+        ".html": "text/html; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".webp": "image/webp",
+        ".jpg": "image/jpeg",
+        ".woff2": "font/woff2",
+    }
+    full_key = "sk-kasu-secretfullkey0000001geSR"
+    with playwright.sync_playwright() as pw:
+        chrome = Path(pw.chromium.executable_path)
+        if not chrome.exists():
+            chrome = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+        if not chrome.exists():
+            pytest.skip("Chromium required for portal rendering")
+        browser = pw.chromium.launch(
+            executable_path=chrome, headless=True, args=["--use-angle=d3d11"]
+        )
+        ctx = browser.new_context(
+            viewport={"width": 390, "height": 844},
+            device_scale_factor=2,
+            is_mobile=True,
+            has_touch=True,
+        )
+        page = ctx.new_page()
+        page.set_default_timeout(5000)
+        status = {
+            "verified": True,
+            "authenticated": True,
+            "base_url": "https://pg.kasugano-haruka.com/v1",
+            "primary_key": full_key,
+            "key_disabled": False,
+            "pools": [
+                {
+                    "id": "p-won",
+                    "title": "已中签测试池",
+                    "mode": "scheduled",
+                    "status": "drawn",
+                    "winner_count": 5,
+                    "won_count": 5,
+                    "my_entry": {
+                        "status": "won",
+                        "issued_key": full_key,
+                        "issued_key_active": True,
+                    },
+                }
+            ],
+            "public_pool": {"enabled": False, "models": [], "donatable": [], "notes": []},
+            "active_keys": [
+                {
+                    "source": "user",
+                    "key": full_key,
+                    "allowed_models": ["*"],
+                    "quota_requests": 10,
+                }
+            ],
+        }
+
+        def handle(route):
+            url = route.request.url.split("?", 1)[0]
+            if url == "http://portal.test/claim":
+                route.fulfill(path=PORTAL, content_type=mime[".html"])
+            elif url.endswith("/claim/status"):
+                route.fulfill(json=status)
+            elif "/claim/" in url:
+                rel = url.split("/claim/", 1)[1]
+                fp = (portal_dir / rel).resolve()
+                if fp.is_file() and portal_dir.resolve() in fp.parents:
+                    route.fulfill(
+                        path=fp,
+                        content_type=mime.get(
+                            fp.suffix.lower(), "application/octet-stream"
+                        ),
+                    )
+                    return
+                route.abort()
+            else:
+                route.abort()
+
+        page.route("**/*", handle)
+        try:
+            page.goto("http://portal.test/claim")
+            page.wait_for_function(
+                "document.documentElement.classList.contains('ready') && document.getElementById('api-key').dataset.value",
+                timeout=6000,
+            )
+
+            # 1) Simulate WebView where navigator.clipboard.writeText rejects (NotAllowedError),
+            #    verifying silent fallback to execCommand('copy') copies the full unmasked key.
+            page.evaluate("""() => {
+              window.__copiedViaExec = [];
+              document.addEventListener('copy', () => {
+                const el = document.activeElement;
+                const val = (el && 'value' in el)
+                  ? el.value.slice(el.selectionStart || 0, el.selectionEnd || 0)
+                  : String(window.getSelection?.() || '');
+                window.__copiedViaExec.push(val);
+              });
+              Object.defineProperty(navigator, 'clipboard', {
+                configurable: true,
+                value: {
+                  writeText: () => Promise.reject(new DOMException('Write permission denied', 'NotAllowedError')),
+                },
+              });
+            }""")
+            height_before = page.locator("#copy-key").bounding_box()["height"]
+            page.locator("#copy-key").click()
+            page.wait_for_function(
+                "document.getElementById('copy-key').hasAttribute('data-copied')"
+            )
+            fallback_res = page.evaluate("""() => ({
+              copiedList: window.__copiedViaExec,
+              hasFailed: document.getElementById('copy-key').hasAttribute('data-failed'),
+              hasManual: document.getElementById('copy-key').hasAttribute('data-manual'),
+              stateText: document.querySelector('#copy-key .cp-state').textContent,
+              maskedDisplay: document.getElementById('api-key').textContent,
+            })""")
+            assert fallback_res["copiedList"] == [full_key]
+            assert fallback_res["hasFailed"] is False
+            assert fallback_res["hasManual"] is False
+            assert fallback_res["stateText"] == "已复制"
+            assert "•" in fallback_res["maskedDisplay"]
+
+            # Also verify modal <dialog> top-layer #won-key copy works via execCommand fallback
+            page.locator("#tab-draw").click()
+            page.wait_for_function("!animatingView()", timeout=4000)
+            page.locator('#pool-list .draw-card[data-pool-id="p-won"]').click()
+            page.wait_for_function("document.getElementById('draw-detail').open === true")
+            page.locator("#won-key").click()
+            modal_res = page.evaluate("""() => ({
+              copiedList: window.__copiedViaExec,
+              wonText: document.getElementById('won-key').textContent,
+            })""")
+            assert modal_res["copiedList"] == [full_key, full_key]
+            assert "已复制" in modal_res["wonText"]
+
+            # 2) Simulate extreme browser where BOTH clipboard.writeText AND execCommand('copy') fail:
+            #    verifying #won-key reveals & selects text, and home #copy-key opens selectable readonly input.
+            page.evaluate("document.execCommand = () => false")
+            page.evaluate(
+                "document.getElementById('won-key').textContent = maskKey(appStatus.primary_key)"
+            )
+            page.locator("#won-key").click()
+            won_manual = page.evaluate("""() => ({
+              text: document.getElementById('won-key').textContent,
+              selected: String(window.getSelection?.() || ''),
+              userSelect: getComputedStyle(document.getElementById('won-key')).userSelect,
+            })""")
+            assert won_manual["text"] == full_key
+            assert won_manual["selected"] == full_key
+            assert won_manual["userSelect"] == "text"
+
+            page.locator("#close-draw").click()
+            page.wait_for_function("document.getElementById('draw-detail').open === false")
+            page.locator("#tab-home").click()
+            page.wait_for_function("!animatingView()", timeout=4000)
+
+            page.locator("#copy-key").click()
+            page.wait_for_function(
+                "document.getElementById('copy-key').hasAttribute('data-manual')"
+            )
+            height_manual = page.locator("#copy-key").bounding_box()["height"]
+            assert abs(height_manual - height_before) <= 1.5
+            manual_res = page.evaluate("""() => {
+              const input = document.querySelector('#copy-key .cp-manual');
+              return {
+                hidden: input.hidden,
+                readOnly: input.readOnly,
+                value: input.value,
+                selStart: input.selectionStart,
+                selEnd: input.selectionEnd,
+                userSelect: getComputedStyle(input).userSelect,
+                stateText: document.querySelector('#copy-key .cp-state').textContent,
+                codeDisplay: getComputedStyle(document.getElementById('api-key')).display,
+              };
+            }""")
+            assert manual_res["hidden"] is False
+            assert manual_res["readOnly"] is True
+            assert manual_res["value"] == full_key
+            assert manual_res["selStart"] == 0
+            assert manual_res["selEnd"] == len(full_key)
+            assert manual_res["userSelect"] == "text"
+            assert manual_res["stateText"] == "请长按复制"
+            assert manual_res["codeDisplay"] == "none"
+
+            # Tapping outside dismisses manual mode, wipes plaintext value from DOM, and restores masked key
+            page.mouse.click(10, 10)
+            after_dismiss = page.evaluate("""() => {
+              const panel = document.getElementById('copy-key');
+              const input = panel.querySelector('.cp-manual');
+              return {
+                hasManual: panel.hasAttribute('data-manual'),
+                hidden: input.hidden,
+                value: input.value,
+                maskedText: document.getElementById('api-key').textContent,
+              };
+            }""")
+            assert after_dismiss["hasManual"] is False
+            assert after_dismiss["hidden"] is True
+            assert after_dismiss["value"] == ""
+            assert "•" in after_dismiss["maskedText"]
+        finally:
+            browser.close()
+
